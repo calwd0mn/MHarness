@@ -4,9 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
 import { rawSessionHistorySchema } from "@mharness/session/contracts";
 import { createEventSessionApp } from "./app.ts";
+import { openTestSqlite } from "./test-support/sqlite.ts";
 
 for (const cancelled of [false, true]) test(
   cancelled ? "正式 pre-step 摘要期间取消，结束 Turn 且不开启 Step"
@@ -44,22 +45,23 @@ for (const cancelled of [false, true]) test(
   } });
   source.append({ type: "step/end", data: { turn: 1, step: 1 } });
   source.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  const seed = new SqliteSessionPersistence(database);
+  const seed = await openTestSqlite(database);
   try {
-    const writer = await seed.create(header);
+    const writer = await seed.persistence.create(header);
     await writer.append(source.snapshot().events);
+    await writer.close();
   } finally {
     await seed.close();
   }
 
-  const observer = new SqliteSessionPersistence(database, { readOnly: true });
+  const observer = await openTestSqlite(database, { readOnly: true });
   let markEntered!: (signal: AbortSignal | null | undefined) => void;
   const entered = new Promise<AbortSignal | null | undefined>(resolve => { markEntered = resolve; });
   let release!: () => void;
   const released = new Promise<void>(resolve => { release = resolve; });
   let app: Awaited<ReturnType<typeof createEventSessionApp>> | undefined;
   try {
-    const reader = await observer.open(header.sessionId, "read");
+    const reader = await observer.persistence.open(header.sessionId, "read");
     assert.ok(reader);
     const calls: { key: string | null; body: { max_tokens?: number; messages: { content: string }[] }; types: string[] }[] = [];
     app = await createEventSessionApp(database, false, undefined, { modelFetch: async (_url, init) => {
@@ -216,11 +218,11 @@ test("正式 DeepSeek 工具续答保留推理及配对结果", async () => {
     assert.match(history, /查询完成/);
     assert.doesNotMatch(history, /fake-tool-key/);
     await app.close();
-    const { SqliteSessionPersistence, Session } = await import("@mharness/session/server");
+    const { Session } = await import("@mharness/session/server");
     const { rebuildRequestContext } = await import("./agent/request-context.ts");
-    const store = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+    const store = await openTestSqlite(join(dir, "events.sqlite"));
     try {
-      const read = await store.open(sessionId, "read");
+      const read = await store.persistence.open(sessionId, "read");
       assert.ok(read);
       const events = await read.read();
       const settlements = events.filter((event) => event.type === "assistant/message" || event.type === "assistant/attempt");

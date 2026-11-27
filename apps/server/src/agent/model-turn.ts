@@ -15,11 +15,12 @@ import { ToolRegistry } from "../tools/registry.ts";
 import { runToolBatch } from "../tools/batch.ts";
 import { appendToolResult } from "../tools/result-event.ts";
 import { createTurnCompactionOperations, type TurnCompactionOperations, type TurnCompactionSettlement } from "./turn-compaction.ts";
+import { CompactionCheckpointError } from "./compaction-lifecycle.ts";
 
 /** 供会话观察层同步发布的内部模型帧和执行错误。 */
 export type ExecutionNotice = AssistantStreamFrame | { type: "agent/error"; turn: number; message: string };
 
-/** 一次已受理 Turn 的运行上下文。publish 同步交付实时通知，blockStorage 阻止故障后继续受理。 */
+/** 一次已受理 Turn 的运行上下文。publish 同步交付实时通知。 */
 export type ModelTurnContext = {
   /** 已接受本轮输入并绑定持久化检查点的会话。 */
   session: Session;
@@ -31,24 +32,12 @@ export type ModelTurnContext = {
   signal: AbortSignal;
   /** 同步交付实时通知；事件日志由 Session 独立发布。 */
   publish: (notice: ExecutionNotice) => void;
-  /** 检查点失败时阻止会话继续受理新任务。 */
-  blockStorage: (error: unknown) => void;
-  /** 即时读取存储准入；省略时视为开放。 */
-  storageOpen?: () => boolean;
-  /** 获取首次会话存储故障，盒装值可包含 undefined。 */
-  storageFailure?: () => { readonly value: unknown } | undefined;
   /** 当前 Agent 在原 Turn 占用内执行的摘要结算。 */
   settleCompaction?: TurnCompactionSettlement;
 };
 /** 等待点可见的本步上下文，不包含模型凭据。 */
 export type StepHookContext = Readonly<{
   session: Session; turn: number; step: number; signal: AbortSignal;
-  /** 即时读取会话存储准入；本轮首次通过 hook 报告待核对后，即使普通 flush 完成核对也保持关闭。 */
-  storageOpen: () => boolean;
-  /** 报告压缩写入待核对的原始错误；本轮保留首次报告并跳过普通持久收尾。 */
-  blockStorage: (error: unknown) => void;
-  /** 获取本轮锁存或会话已知的首个存储故障，盒装值可包含 undefined。 */
-  storageFailure?: () => { readonly value: unknown } | undefined;
   /** 已固定并冻结的可记录路由、生成参数、system 和 tools。 */
   header: Readonly<StepSnapshot["header"]>;
 }>;
@@ -64,7 +53,7 @@ export type ModelTurnOptions = {
   tools?: () => readonly ModelTool[];
   /** 开步前等待，可用本步固定的压缩操作。AbortError 表示取消，其他拒绝终止本轮。 */
   preStep?: (context: StepHookContext, operations: TurnCompactionOperations) => Promise<void>;
-  /** 超限 Attempt 已实时结算并落盘后决定是否重试。存储开放时普通拒绝保留原失败，AbortError 表示取消。失败信息为独立只读副本，压缩操作绑定原 Step。 */
+  /** 超限 Attempt 已实时结算并落盘后决定是否重试。普通拒绝保留原失败，AbortError 表示取消，持久化检查点故障以 fail-closed 中止本轮。失败信息为独立只读副本，压缩操作绑定原 Step。 */
   recoverOverflow?: (context: StepHookContext & { readonly failure: Readonly<{ code: string; message: string }> }, operations: TurnCompactionOperations) => Promise<boolean>;
   /** 每轮最多发起的模型步数，须为正安全整数；默认使用集中配置。 */
   maxSteps?: number;
@@ -86,10 +75,10 @@ type Content = (
  * 未配置工具注册表时工具调用追加 TOOL_NOT_STARTED 并以 blocked 结束；耗尽步数时不再派发。
  * 已完成批次中的成功结束意向使 Turn 以 completed 结束，不再请求模型续答。
  * 副作用或未知工具超时以及只读超时预算耗尽时以对应错误码结束；只读预算跨 Step 累计，每轮重置。
- * 已取消时不进入下一步；否则先固定模型配置并等待 preStep，检查存储准入后开步。
- * 每次请求在检查点后重新检查准入和取消；检查点失败优先于同时发生的取消。
+ * 已取消时不进入下一步；否则先固定模型配置并等待 preStep 后开步。
+ * 每次请求在检查点后重新检查取消；检查点失败优先于同时发生的取消。
  * 超限恢复回调等待失败 Attempt 落盘后才可运行，获准后在原 Step 重建请求并再次检查点。
- * 等待点报告压缩写入待核对后，以首次错误拒绝并保留未闭合的 Step 和 Turn。
+ * 压缩或修剪持久化检查点失败时 fail-closed 发出 agent/error 并关闭已打开的 Step 和 Turn，不再发起后续模型或工具调用。
  * @param options - Runtime、每步配置及可选等待和恢复回调。
  * @returns 可注入 Agent 的异步驱动；取消信号传给等待点、模型请求和工具批次。
  * @throws 步数或只读超时上限不是正安全整数时抛出 RangeError。
@@ -111,21 +100,9 @@ export function createModelTurnDriver(
     step: initialStep,
     signal,
     publish,
-    blockStorage,
-    storageOpen = () => true,
-    storageFailure: getStorageFailure,
     settleCompaction,
   }) => {
     let step = initialStep;
-    let hookStorageFailure: { error: unknown } | undefined;
-    const blockHookStorage = (error: unknown) => {
-      if (hookStorageFailure) return;
-      hookStorageFailure = { error };
-      if (storageOpen()) blockStorage(error);
-    };
-    const assertHookStorage = () => {
-      if (hookStorageFailure) throw hookStorageFailure.error;
-    };
     const timeoutBudget = { count: 0, max: maxReadOnlyTimeouts };
     let turnReason:
       | { kind: "completed" | "max-tokens" | "blocked" }
@@ -144,30 +121,28 @@ export function createModelTurnDriver(
         const storageFailure = (error: unknown) => {
           storageFailed = true;
           if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && (error.code === "ERR_SQLITE_ERROR" || /^SQLITE_[A-Z0-9_]{1,40}$/.test(error.code))) storageCode = error.code;
-          blockStorage(error);
         };
         try {
           const fixed = prepareRequest.snapshot();
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
           const hookContext: StepHookContext = Object.freeze({
             session, turn, step, signal, header: fixed.header,
-            storageOpen: () => hookStorageFailure === undefined && storageOpen(), blockStorage: blockHookStorage,
-            storageFailure: () => hookStorageFailure ? { value: hookStorageFailure.error } : getStorageFailure?.(),
           });
           const operations = createTurnCompactionOperations(hookContext, fixed, options.runtime, settleCompaction);
           try {
             await options.preStep?.(hookContext, operations);
           } catch (error) {
-            assertHookStorage();
-            if (storageOpen() && error instanceof Error && error.name === "AbortError") {
+            if (error instanceof CompactionCheckpointError) {
+              storageFailure(error.cause);
+              throw error;
+            }
+            if (error instanceof Error && error.name === "AbortError") {
               turnReason = { kind: "aborted", reason: "user" };
               break;
             }
             throw error;
           }
-          assertHookStorage();
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
-          if (!storageOpen()) throw new Error("存储准入已关闭");
           session.append({ type: "step/start", data: { turn, step } });
           stepOpen = true;
           let overflowRetries = 0;
@@ -179,7 +154,6 @@ export function createModelTurnDriver(
               storageFailure(error);
               throw error;
             }
-            if (!storageOpen()) throw new Error("存储准入已关闭");
             if (signal.aborted) {
               session.append({
                 type: "assistant/attempt",
@@ -297,27 +271,21 @@ export function createModelTurnDriver(
                 storageFailure(error);
                 throw error;
               }
-              if (!storageOpen()) {
-                const failure = getStorageFailure?.();
-                const error = failure ? failure.value : new Error("超限恢复检查点的存储准入已关闭");
-                storageFailure(error);
-                throw error;
-              }
               if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
               let approved = false;
               try {
                 approved = await options.recoverOverflow(Object.freeze({ ...hookContext, failure: Object.freeze({ ...finish.failure }) }), operations);
               } catch (error) {
-                assertHookStorage();
-                if (!storageOpen()) throw error;
+                if (error instanceof CompactionCheckpointError) {
+                  storageFailure(error.cause);
+                  throw error;
+                }
                 if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
                   turnReason = { kind: "aborted", reason: "user" };
                   break;
                 }
               }
-              assertHookStorage();
               if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
-              if (!storageOpen()) throw new Error("存储准入已关闭");
               if (approved) { overflowRetries++; continue; }
             }
             if (event.type === "assistant/message" && calls.length) {
@@ -356,8 +324,7 @@ export function createModelTurnDriver(
             }
             break;
           }
-        } catch (error) {
-          assertHookStorage();
+        } catch {
           if (!storageFailed && signal.aborted) {
             turnReason = { kind: "aborted", reason: "user" };
           } else {
@@ -369,7 +336,7 @@ export function createModelTurnDriver(
           }
         } finally {
           attempt?.abandon();
-          if (stepOpen && !hookStorageFailure) session.append({ type: "step/end", data: { turn, step } });
+          if (stepOpen) session.append({ type: "step/end", data: { turn, step } });
         }
         if (!continued) break;
         try {
@@ -389,7 +356,7 @@ export function createModelTurnDriver(
         }
       }
     } finally {
-      if (!hookStorageFailure) session.append({ type: "turn/end", data: { turn, reason: turnReason } });
+      session.append({ type: "turn/end", data: { turn, reason: turnReason } });
     }
   };
 }

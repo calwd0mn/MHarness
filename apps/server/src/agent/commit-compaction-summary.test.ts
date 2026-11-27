@@ -15,9 +15,8 @@ function fixture() {
   for (const [id, text] of [["old", "old context ".repeat(500)], ["tail", "tail marker"]]) {
     session.append({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
   }
-  let open = true;
-  const context = { session, turn: null, signal: new AbortController().signal, storageOpen: () => open, blockStorage: () => { open = false; } };
-  return { session, context, isOpen: () => open };
+  const context = { session, turn: null, signal: new AbortController().signal };
+  return { session, context };
 }
 
 function model(chunks: readonly StreamChunk[], onRequest: (request: ModelRequest) => void = () => {}) {
@@ -34,7 +33,7 @@ const output: readonly StreamChunk[] = [
 test("固定业务路由并原子提交摘要、检查点和终态", async () => {
   const { session, context } = fixture();
   const batches: string[][] = [];
-  session.bindCheckpoint(async () => {}, undefined, events => { batches.push(events.map(event => event.type)); });
+  session.bindCheckpoint(async () => {}, events => { batches.push(events.map(event => event.type)); });
   let request: ModelRequest | undefined;
   const runtime = model(output, (value) => { request = value; });
   const businessModel = runtime.prepare({ provider: "mock", model: "m", endpointId: "fixed", params: { reasoningEffort: "high", stop: ["secret"] } });
@@ -61,26 +60,29 @@ function deferred() {
 }
 
 for (const side of ["start", "success"] as const) {
-  test(`后台普通写入失败后 ${side} 不得越过关闭的准入`, async () => {
+  test(`后台写入失败后 ${side} 检查点返回 commit-checkpoint-failed 且批次保序留队`, async () => {
     const { session, context } = fixture();
     const entered = deferred();
     const release = deferred();
     const fault = new Error("后台写入失败");
     const reports: unknown[] = [];
     const records = [...session.snapshot().events];
-    let calls = 0;
     let writes = 0;
     let generated = 0;
+    let failWrites = true;
+    const targetWrite = side === "start" ? 1 : 2;
     const writer = new SessionWriter(session, {
       append: async (events) => {
-        if (++writes === (side === "start" ? 1 : 2)) { entered.resolve(); await release.promise; throw fault; }
+        writes++;
+        if (failWrites && writes >= targetWrite) {
+          if (writes === targetWrite) { entered.resolve(); await release.promise; }
+          throw fault;
+        }
         records.push(...events);
       },
       flush: async () => {},
       read: async () => records,
-      commitStaged: async (events) => { calls++; records.push(...events); return { status: "committed" }; },
-      reconcileStaged: async () => { throw new Error("unexpected reconciliation"); },
-    }, (error) => { reports.push(error); context.blockStorage(); });
+    }, { onError: (error) => { reports.push(error); } });
     const append = () => session.append({ type: "turn/start", data: { turn: 2 } });
     const runtime = new LlmRuntime({ mock: { async *generate() {
       generated++;
@@ -96,11 +98,13 @@ for (const side of ["start", "success"] as const) {
       const result = await work;
       assert.equal(result.status, "commit-checkpoint-failed");
       assert.equal(result.side, side);
-      assert.equal(calls, 0);
       assert.equal(generated, side === "start" ? 0 : 1);
       assert.deepEqual(reports, [fault]);
       assert.equal(session.snapshot().events.some(event => event.type === "compaction/summary"), side === "success");
-    } finally { release.resolve(); await writer.close(); }
+      failWrites = false;
+      await session.flush();
+      assert.deepEqual(records, session.snapshot().events);
+    } finally { failWrites = false; release.resolve(); await writer.close(); }
   });
 }
 
@@ -108,7 +112,7 @@ test("没有安全前缀时不准备模型或写入 start", async () => {
   const session = new Session({ sessionId: "empty", createdAt: 1 });
   const runtime = model(output);
   const businessModel = runtime.prepare({ provider: "mock", model: "m" });
-  const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => {} }, {
+  const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal }, {
     runtime: { prepare: () => { assert.fail("不应准备模型"); } }, businessModel, businessTools: [], retainTokens: 0,
   });
   assert.deepEqual(result, { status: "no-range" });
@@ -117,7 +121,7 @@ test("没有安全前缀时不准备模型或写入 start", async () => {
 
 for (const side of ["start", "success"] as const) {
   test(`${side} 检查点失败保留原错误、已接受批次及身份`, async () => {
-    const { session, context, isOpen } = fixture();
+    const { session, context } = fixture();
     const fault = new Error(side);
     let calls = 0;
     let generated = 0;
@@ -127,7 +131,6 @@ for (const side of ["start", "success"] as const) {
     assert.equal(result.status, "commit-checkpoint-failed");
     assert.equal(result.side, side);
     assert.equal(result.error, fault);
-    assert.equal(isOpen(), false);
     assert.equal(generated, side === "start" ? 0 : 1);
     assert.equal(session.snapshot().events.filter(event => event.type === "compaction/end").length, side === "start" ? 0 : 1);
   });
@@ -135,7 +138,7 @@ for (const side of ["start", "success"] as const) {
 
 test("DeepSeek 实际请求关闭推理并排除业务工具及停止序列", async () => {
   const { session, context } = fixture();
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   const bodies: Record<string, unknown>[] = [];
   const runtime = new LlmRuntime({ deepseek: createDeepSeekAdapter({ apiKey: "fake", fetch: async (_url, init) => {
     bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -168,8 +171,8 @@ for (const delta of [0, 4] as const) {
     assert.equal(weight(assistant.data.message), target + delta / 4);
     assert.ok(estimateSurfaceMessageTokens(businessModel, assistant.data.message, []) < target);
     assert.ok(estimateSurfaceMessageTokens(summaryModel, assistant.data.message, tools) < target);
-    session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
-    const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => {} }, { runtime, businessModel, businessTools: tools, retainTokens: 0, disableReasoningEffort: "none" });
+    session.bindCheckpoint(async () => {});
+    const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal }, { runtime, businessModel, businessTools: tools, retainTokens: 0, disableReasoningEffort: "none" });
     if (delta === 0) { assert.equal(result.status, "rejected"); assert.equal(result.reason, "not-smaller"); }
     else assert.equal(result.status, "succeeded");
   });
@@ -177,7 +180,7 @@ for (const delta of [0, 4] as const) {
 
 test("固定路由解析器在外部配置切换后仍使用原连接", async () => {
   const { session, context } = fixture();
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   const requests: ModelRequest[] = [];
   const runtimeA = model(output, (request) => requests.push(request));
   const runtimeB = model(output, () => assert.fail("不应使用切换后的连接"));
@@ -197,7 +200,7 @@ test("固定路由解析器在外部配置切换后仍使用原连接", async ()
 
 test("第二次摘要选中已提交 checkpoint 并要求更新先前摘要", async () => {
   const { session, context } = fixture();
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   const requests: ModelRequest[] = [];
   const runtime = model(output, (request) => requests.push(request));
   const options = { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 };
@@ -230,10 +233,10 @@ test("不同 Step 重用 callId 时选区和尾部各自保持工具配对", asy
     groups.push({ declaration, result });
   }
   session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   let request: ModelRequest | undefined;
   const runtime = model(output, (value) => { request = value; });
-  const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => {} }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
+  const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
   assert.equal(result.status, "succeeded");
   assert.match(JSON.stringify(request?.messages), /OLD_GROUP/);
   assert.match(JSON.stringify(request?.messages), /RESULT_1/);
@@ -247,7 +250,7 @@ test("不同 Step 重用 callId 时选区和尾部各自保持工具配对", asy
 test("已确认 start 后保留生成异常与结构化模型错误", async () => {
   for (const kind of ["throw", "finish"] as const) {
     const { session, context } = fixture();
-    session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+    session.bindCheckpoint(async () => {});
     const runtime = model(output);
     const businessModel = runtime.prepare({ provider: "mock", model: "m" });
     const fault = new Error("original generation error");
@@ -260,7 +263,7 @@ test("已确认 start 后保留生成异常与结构化模型错误", async () =
 });
 
 test("接受计量异常保留原身份及错误，不提交成功批次", async () => {
-  const { session, context, isOpen } = fixture();
+  const { session, context } = fixture();
   let commits = 0;
   session.bindCheckpoint(async () => { commits++; });
   const runtime = model(output);
@@ -273,17 +276,16 @@ test("接受计量异常保留原身份及错误，不提交成功批次", async
   assert.equal(result.error, fault);
   assert.ok(result.attempt.compactionId);
   assert.equal(commits, 1);
-  assert.equal(isOpen(), true);
 });
 
 test("选区中间节点被替换即使两端不变也不能提交", async () => {
   const session = new Session({ sessionId: "middle", createdAt: 1 });
   for (const id of ["first", "middle", "last", "tail"]) session.append({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text: id.repeat(1000) }] } });
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   const entered = deferred();
   const release = deferred();
   const runtime = new LlmRuntime({ mock: { async *generate() { entered.resolve(); await release.promise; yield* output; } } });
-  const context = { session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => {} };
+  const context = { session, turn: null, signal: new AbortController().signal };
   const task = commitCompactionSummary(context, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
   await entered.promise;
   session.append({ type: "user/message", surfaceOp: { op: "replace", start: 1, end: 1 }, sourceEventSeqs: [1], data: { id: "changed", role: "user", source: { kind: "compact", compactionId: "other" }, content: [{ type: "text", text: "changed" }] } });
@@ -295,7 +297,7 @@ test("选区中间节点被替换即使两端不变也不能提交", async () =>
 
 test("生成期间工具来源变化不改变业务计量，完整包装过大时拒绝", async () => {
   const { session, context } = fixture();
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+  session.bindCheckpoint(async () => {});
   const entered = deferred();
   const release = deferred();
   const runtime = new LlmRuntime({ mock: { async *generate() { entered.resolve(); await release.promise; yield { type: "block-start", index: 0, blockType: "text" }; yield { type: "block-end", index: 0, block: { type: "text", text: "x".repeat(6000) } }; yield { type: "finish", reason: { kind: "stop" } }; } } });
@@ -328,8 +330,8 @@ for (const delta of [0, 4] as const) {
     const old = session.append({ type: "user/message", surfaceOp: "append", data: { id: "old", role: "user", source: { kind: "user" }, turn: 1, requestId: "old", content: [{ type: "text", text: "x".repeat(oldLength) }] } });
     session.append({ type: "user/message", surfaceOp: "append", data: { id: "tail", role: "user", source: { kind: "user" }, turn: 1, requestId: "tail", content: [{ type: "text", text: "tail" }] } });
     assert.equal(weight(old.data), target + delta / 4);
-    session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
-    const context = { session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => {} };
+    session.bindCheckpoint(async () => {});
+    const context = { session, turn: null, signal: new AbortController().signal };
     const result = await commitCompactionSummary(context, { runtime, businessModel, businessTools: tools, retainTokens: 0 });
     if (delta === 0) { assert.equal(result.status, "rejected"); assert.equal(result.reason, "not-smaller"); }
     else assert.equal(result.status, "succeeded");
@@ -342,15 +344,14 @@ for (const [label, chunks, status, reason] of [
   ["取消终态", [{ type: "finish", reason: { kind: "aborted" } }], "model-not-completed", "aborted"],
 ] as const) {
   test(`${label}仅交接生成结论并保留 start`, async () => {
-    const { session, context, isOpen } = fixture();
-    session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+    const { session, context } = fixture();
+    session.bindCheckpoint(async () => {});
     const runtime = model(chunks);
     const result = await commitCompactionSummary(context, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
     assert.equal(result.status, status);
     if (result.status === "rejected") assert.equal(result.reason, reason);
     else if (result.status === "model-not-completed") assert.equal(result.finishReason.kind, reason);
     else assert.fail("错误结论类型不符");
-    assert.equal(isOpen(), true);
     assert.equal(session.snapshot().events.filter((event) => event.type === "compaction/start").length, 1);
     assert.equal(session.snapshot().events.filter((event) => event.type === "compaction/end").length, 0);
   });
@@ -361,7 +362,7 @@ for (const change of ["replace", "append"] as const) {
     const { session, context } = fixture();
     const entered = deferred();
     const release = deferred();
-    session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
+    session.bindCheckpoint(async () => {});
     const runtime = new LlmRuntime({ mock: { async *generate() { entered.resolve(); await release.promise; yield* output; } } });
     const task = commitCompactionSummary(context, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
     await entered.promise;
@@ -387,18 +388,14 @@ for (const side of ["start", "success"] as const) {
     const release = deferred();
     const records: ReturnType<typeof session.snapshot>["events"][number][] = [];
     const reports: unknown[] = [];
-    let calls = 0;
     let flushes = 0;
-    let open = true;
     const writer = new SessionWriter(session, {
       append: async (events) => { records.push(...events); },
       flush: async () => { if (++flushes === (side === "start" ? 1 : 2)) { entered.resolve(); await release.promise; } },
       read: async () => records,
-      commitStaged: async (events) => { calls++; records.push(...events); return { status: "committed" }; },
-      reconcileStaged: async () => { throw new Error("unexpected"); },
-    }, (error) => { reports.push(error); open = false; });
+    }, { onError: (error) => { reports.push(error); } });
     const runtime = model(output);
-    const task = commitCompactionSummary({ session, turn: null, signal: controller.signal, storageOpen: () => open, blockStorage: (error) => { reports.push(error); open = false; } }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
+    const task = commitCompactionSummary({ session, turn: null, signal: controller.signal }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
     await entered.promise;
     controller.abort(reason);
     release.resolve();
@@ -407,9 +404,7 @@ for (const side of ["start", "success"] as const) {
       assert.equal(result.status, "generation-failed");
       assert.equal(result.error, reason);
     } else assert.equal(result.status, "succeeded");
-    assert.equal(calls, 0);
     assert.deepEqual(reports, []);
-    assert.equal(open, true);
     await writer.close();
   });
 }
@@ -419,24 +414,18 @@ for (const side of ["start", "success"] as const) {
     const { session } = fixture();
     const fault = new Error("checkpoint failed");
     const records: ReturnType<typeof session.snapshot>["events"][number][] = [];
-    let open = true;
-    let calls = 0;
     let flushes = 0;
     const writer = new SessionWriter(session, {
       append: async (events) => { records.push(...events); },
       flush: async () => { if (++flushes === (side === "start" ? 1 : 2)) throw fault; },
       read: async () => records,
-      commitStaged: async (events) => { calls++; records.push(...events); return { status: "committed" }; },
-      reconcileStaged: async () => { throw new Error("unexpected"); },
-    }, () => {});
+    }, { onError: () => {} });
     const runtime = model(output);
-    const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal, storageOpen: () => open, blockStorage: () => { open = false; } }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
+    const result = await commitCompactionSummary({ session, turn: null, signal: new AbortController().signal }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
     assert.equal(result.status, "commit-checkpoint-failed");
     assert.equal(result.side, side);
     assert.equal(result.error, fault);
     assert.ok(result.attempt.compactionId);
-    assert.equal(open, false);
-    assert.equal(calls, 0);
     await writer.close().catch(() => {});
   });
 }

@@ -361,8 +361,7 @@ test("命令日志校验交错、引用与继承的身份且拒绝不污染前�
   assert.throws(() => session.append(done("one")));
   assert.throws(() => session.append(done("missing")));
   const before = session.snapshot();
-  session.bindCheckpoint(async () => {}, async (_events, finish) => { const result = { status: "committed" } as const; finish(result); return result; });
-  await assert.rejects(session.commitStaged(() => [done("two"), run("one")]));
+  assert.throws(() => session.appendBatch(() => [done("two"), run("one")]));
   assert.deepEqual(session.snapshot(), before);
   const fork = new Session({ sessionId: "child", createdAt: 100, isSeeded: true, parentSession: header.sessionId }, { seed: { kind: "fork", events: before.events } });
   assert.throws(() => fork.append(run("one")));

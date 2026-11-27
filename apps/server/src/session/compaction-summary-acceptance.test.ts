@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import Fastify from "fastify";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { followFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
-import { commitCompactionBatch } from "../agent/compaction-lifecycle.ts";
 import { selectModelCompactionPrefix } from "../agent/compaction-selection.ts";
 import { createRequestPreparer } from "../agent/request-context.ts";
 import { ReActAgent, type RunTurn } from "../agent/react-agent.ts";
@@ -68,13 +68,15 @@ for (const outcome of ["完成", "失败"] as const) test(`预先取消后仍接
 async function fixture(runTurn: RunTurn = async () => {}) {
   const dir = await mkdtemp(join(tmpdir(), "summary-acceptance-"));
   const path = join(dir, "session.sqlite");
-  const store = new SqliteSessionPersistence(path);
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const session = new Session({ sessionId: "summary", createdAt: 1 });
   const handle = await store.create(session.header);
   await handle.flush();
   const agent = new ReActAgent(session, runTurn, handle);
-  store.bindWriter(handle, session, (error) => agent.blockStorage(error));
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  handle.bind(session, { onError: () => {} });
+  const observerSqlite = await openTestSqlite(path, { readOnly: true });
+  const observer = observerSqlite.persistence;
   const reader = await observer.open("summary", "read");
   assert.ok(reader);
   session.append({ type: "turn/start", data: { turn: 1 } });
@@ -94,12 +96,11 @@ async function fixture(runTurn: RunTurn = async () => {}) {
   session.append({ type: "turn/start", data: { turn: 2 } });
   const tail = session.append({ type: "user/message", surfaceOp: "append", data: { id: "tail", role: "user", turn: 2, requestId: "tail", source: { kind: "user" }, content: [{ type: "text", text: "RETAINED_TAIL" }] } });
   session.append({ type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
-  const context = { session, storageOpen: () => agent.storageOpen, blockStorage: (error: unknown) => agent.blockStorage(error) };
-  const prune = await commitCompactionBatch(context, () => [
+  const context = { session };
+  session.appendBatch(() => [
     { type: "compaction/prune", data: { shadowedSeq: original.seq, beforeTokens: 1000 } },
     { type: "tool/result", surfaceOp: { op: "replace", start: original.seq, end: original.seq }, sourceEventSeqs: [original.seq], data: { ...original.data, message: { ...original.data.message, content: [{ type: "tool-result", toolCallId: "call", isError: false, content: ["PRUNED_RESULT"] }] } } },
   ]);
-  assert.equal(prune.status, "committed");
   await session.flush();
   const persisted = await reader.read();
   assert.deepEqual(persisted, session.snapshot().events);
@@ -114,7 +115,7 @@ async function fixture(runTurn: RunTurn = async () => {}) {
         try { await reader.close(); }
         finally {
           try { await handle.close(); }
-          finally { await observer.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+          finally { await observerSqlite.close(); await sqlite.close(); await rm(dir, { recursive: true, force: true }); }
         }
       }
     } };
@@ -238,7 +239,7 @@ for (const kind of ["manual", "turn"] as const) test(`SQLite 摘要身份与用�
   }
 });
 
-for (const mode of ["成功", "回滚", "提交结果未知"] as const) test(`SQLite 摘要批次的原子可见性与传输：${mode}`, { timeout: 15000 }, async (t) => {
+for (const mode of ["成功", "回滚"] as const) test(`SQLite 摘要批次的原子可见性与传输：${mode}`, { timeout: 15000 }, async (t) => {
   const f = await fixture();
   const firstController = new AbortController();
   const reconnectController = new AbortController();
@@ -261,7 +262,7 @@ for (const mode of ["成功", "回滚", "提交结果未知"] as const) test(`SQ
   const businessTools: readonly ModelTool[] = [{ name: "read", inputSchema: {} }];
   const preparer = createRequestPreparer({ runtime, config: () => ({ provider: "mock", model: "business" }), systemPrompt: () => "BUSINESS_SYSTEM", tools: () => businessTools });
   const fixed = preparer.snapshot();
-  let writer: DatabaseSync | undefined; let enabled = false; let failRead = false; let hits = 0;
+  let writer: DatabaseSync | undefined; let enabled = false; let hits = 0;
   const failure = new Error("目标摘要提交故障");
   const sqlObserver = new DatabaseSync(f.path, { readOnly: true });
   const execute = DatabaseSync.prototype.exec;
@@ -283,15 +284,10 @@ for (const mode of ["成功", "回滚", "提交结果未知"] as const) test(`SQ
         assert.equal(f.session.replaceGeneration, generation + 1);
         if (mode === "回滚") throw failure;
         execute.call(this, sql);
-        if (mode === "提交结果未知") { failRead = true; throw failure; }
         return;
       }
     }
     execute.call(this, sql);
-  });
-  const prepareMock = t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
-    if (failRead && sql.startsWith("SELECT header_json, inherited_count, event_count")) { failRead = false; throw new Error("核对读取故障"); }
-    return prepare.call(this, sql);
   });
   const beforeSurface = f.session.deriveSurfaceNodes();
   const generation = f.session.replaceGeneration;
@@ -321,12 +317,13 @@ for (const mode of ["成功", "回滚", "提交结果未知"] as const) test(`SQ
       assert.equal(result.status, "commit-checkpoint-failed");
       assert.equal(result.side, "success");
       assert.equal(result.error, failure);
-      assert.equal(f.agent.storageOpen, false);
       assert.equal(notifications.length, 3);
       const live = f.session.snapshot().events.slice(-3);
       for (const event of live) assert.deepEqual(await bounded(first.next(), t.signal), { type: "event", event });
       assert.equal(f.session.replaceGeneration, generation + 1);
-      assert.equal(persisted.length, f.persisted.length + (mode === "回滚" ? 1 : 4));
+      assert.equal(persisted.length, f.persisted.length + 1);
+      await f.session.flush();
+      assert.deepEqual(await f.reader.read(), f.session.snapshot().events);
       return;
     }
     assert.equal(result.status, "succeeded"); assert.ok(result.status === "succeeded");
@@ -380,7 +377,7 @@ for (const mode of ["成功", "回滚", "提交结果未知"] as const) test(`SQ
     assert.match(JSON.stringify(business.input.messages), /RETAINED_TAIL/);
     assert.doesNotMatch(JSON.stringify(business.input.messages), /ORIGINAL_PRIVATE_RESULT|PRUNED_RESULT/);
   } finally {
-    enabled = false; release.resolve(); firstController.abort(); reconnectController.abort(); execMock.mock.restore(); prepareMock.mock.restore(); sqlObserver.close();
+    enabled = false; release.resolve(); firstController.abort(); reconnectController.abort(); execMock.mock.restore(); sqlObserver.close();
     // fetch 取消后仍可能留下本地连接，测试服务器关闭前需主动释放。
     app.server.closeAllConnections();
     try { await app.close(); } finally { await f.close(); }

@@ -142,7 +142,7 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     const drive = createModelTurnDriver({ runtime, config: () => config, systemPrompt: () => prompt, tools: () => tools });
     const run = (turn: number) => drive({
       session, turn, step: 1, signal: new AbortController().signal,
-      publish: () => {}, blockStorage: () => assert.fail("检查点失败"),
+      publish: () => {},
     });
     await run(1);
     assert.equal(requests[0]?.effectiveParams.temperature, 0.2);
@@ -179,7 +179,7 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     const resumed = new Session(resumedHandle.header, { seed: { kind: "restore", events: priorEvents, inheritedEventCount: 0 } });
     resumedHandle.bind(resumed);
     await drive({ session: resumed, turn: 6, step: 1, signal: new AbortController().signal,
-      publish: () => {}, blockStorage: () => assert.fail("检查点失败") });
+      publish: () => {} });
     await resumed.flush();
     await resumedHandle.close();
     const read = await store.open("s", "read");
@@ -298,13 +298,12 @@ test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次"
     assert.ok(agent);
     await agent.waitForIdle();
     assert.equal(calls, 0);
-    assert.equal(agent.storageOpen, false);
     assert.deepEqual(notices, ["本轮执行失败"]);
     const ends = agent.session.snapshot().events.filter((event) => event.type === "turn/end");
     assert.equal(ends.length, 1);
     assert.deepEqual(ends[0]?.data.reason, { kind: "error", error: { code: "ERR_SQLITE_ERROR", message: "本轮执行失败" } });
     db.exec("DROP TRIGGER reject_events");
-    await agent.recoverStorage();
+    await agent.session.flush();
     const read = await store.open("s", "read");
     assert.ok(read);
     assert.deepEqual(await read.read(), agent.session.snapshot().events);

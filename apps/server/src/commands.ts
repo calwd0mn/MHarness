@@ -6,6 +6,7 @@ import type { SessionDirectory } from "./session/directory.ts";
 import { sessionParamsSchema, type CompactRequest, type CompactResponse, type PromptRequest, type PromptResponse } from "@mharness/session/contracts";
 import { AgentManager } from "./agent/manager.ts";
 import { AgentError } from "./agent/react-agent.ts";
+import { CompactionCheckpointError } from "./agent/compaction-lifecycle.ts";
 import type { CompactionSettlementResult } from "./agent/settle-compaction-summary.ts";
 import type { CommitCompactionSummaryOptions } from "./agent/commit-compaction-summary.ts";
 
@@ -152,38 +153,22 @@ export class SessionCommandController {
       return { commandId, result: { kind: "error", text } };
     }
     return agent.runMaintenance(async signal => {
-      const requireStorage = () => {
-        if (!agent.storageOpen) throw new AgentError("storage_blocked");
-      };
       const writeDone = async (result: { kind: "success"; text?: string; sourceEventSeq?: number } | { kind: "error"; text: string }) => {
-        requireStorage();
-        try {
-          session.append({ type: "command/done", data: { commandId, ...result } });
-          await session.flush();
-          requireStorage();
-        } catch (cause) {
-          if (agent.storageOpen) agent.blockStorage(cause);
-          throw new AgentError("storage_blocked", { cause });
-        }
+        session.append({ type: "command/done", data: { commandId, ...result } });
+        await session.flush();
       };
-      requireStorage();
       session.append({ type: "command/run", data: run });
       let result: CompactionSettlementResult;
       try {
         result = await agent.settleCompaction({
           session, signal, turn: null, identity: { compactionId, sourceCommandId: commandId },
-          storageOpen: () => agent.storageOpen, blockStorage: error => agent.blockStorage(error),
         }, prepare());
       } catch (original) {
-        if (agent.storageOpen) {
+        if (!(original instanceof CompactionCheckpointError)) {
           try { await writeDone({ kind: "error", text: signal.aborted ? "压缩已取消" : "压缩失败" }); }
           catch { /* 命令处理器原错仍是调用方可观察的失败。 */ }
         }
         throw original;
-      }
-      if (result.status === "unsettled") {
-        if (result.source.status !== "commit-checkpoint-failed" && result.original.present) throw result.original.value;
-        throw new AgentError("storage_blocked", { cause: result.storageFailure?.value });
       }
       if (result.status === "no-range") {
         await writeDone({ kind: "success", text: "No compactable history yet." });

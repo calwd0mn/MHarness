@@ -34,7 +34,6 @@ export function registerApprovalRoutes(app: FastifyInstance, path: string, persi
           : await approvals.respond(sessionId, approvalId, body.data.outcome, events);
       } catch (error) {
         if (!(error instanceof ApprovalCheckpointError)) throw error;
-        agent?.blockStorage(error.cause);
         const latest = await handle.read();
         if (!latest.some((event) => event.type === "approval/decided" && event.data.id === approvalId)) throw error;
         result = await approvals.respond(sessionId, approvalId, body.data.outcome, latest);

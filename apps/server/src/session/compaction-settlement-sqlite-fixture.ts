@@ -59,7 +59,6 @@ export function injectCompactionSqliteFault(t: TestContext, target: CompactionSq
         throw failure;
       }
     }
-    if (this === writer && sql === "ROLLBACK" && held && target.mode === "rolled-back") throw failure;
     return execute.call(this, sql);
   });
   const prepareMock = t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {

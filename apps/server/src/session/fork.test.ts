@@ -450,7 +450,7 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   assert.deepEqual(surface.map(node => node.seq), [10, 4]);
   assert.equal(child.session.replaceGeneration, 1);
   for (let i = 0; i < 2; i++) {
-    await child.recoverStorage();
+    await child.session.flush();
     assert.deepEqual(child.session.snapshot().events, expectedChildEvents);
     assert.deepEqual(await childReader.read(), expectedChildEvents);
     assert.deepEqual(child.session.deriveMessages(), expectedMessages);
@@ -493,7 +493,7 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   assert.deepEqual(recovered.session.deriveSurfaceNodes(), surface);
   assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
   assert.equal(recovered.session.replaceGeneration, 1);
-  for (let i = 0; i < 2; i++) await recovered.recoverStorage();
+  for (let i = 0; i < 2; i++) await recovered.session.flush();
   const reader = await reopened.open(childId, "read"); assert.ok(reader);
   try { assert.deepEqual(await reader.read(), expectedChildEvents); } finally { await reader.close(); }
   assert.deepEqual(recovered.session.snapshot().events, expectedChildEvents);
@@ -567,7 +567,7 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
         assert.equal(reader.inheritedEventCount, cut);
         assert.deepEqual(await reader.read(), expected);
         for (let i = 0; i < 2; i++) {
-          await child.recoverStorage();
+          await child.session.flush();
           assert.deepEqual(child.session.snapshot().events, expected);
           assert.deepEqual(await reader.read(), expected);
           assert.deepEqual(child.session.deriveMessages(), expectedMessages);
@@ -612,7 +612,7 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
     assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
     assert.equal(recovered.session.replaceGeneration, 0);
     for (let i = 0; i < 2; i++) {
-      await recovered.recoverStorage();
+      await recovered.session.flush();
       assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
     }
     assert.deepEqual(recovered.session.snapshot().events, child.expected);

@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { LlmFinishReason, ModelTool } from "../model/adapter.ts";
 import type { LlmRuntime, PreparedModel } from "../model/runtime.ts";
 import { estimateSurfaceMessageTokens } from "../model/token-meter.ts";
-import { AgentError } from "./react-agent.ts";
-import { flushCompaction, runCompactionAttempt, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
+import { runCompactionAttempt, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
 import { revalidateCompactionSelection, selectCompactionPrefix, type CompactionSelection } from "./compaction-selection.ts";
 import { acceptCompactionSummary, buildCompactionSummaryRequest } from "./compaction-summary.ts";
 
@@ -35,10 +34,10 @@ export type CommitCompactionSummaryResult =
 
 /**
  * 在调用方持有的占用内生成一次摘要，并在前缀有效时同步接受整个成功批次，随后等待持久化检查点。
- * @param context - 会话、存储准入及占用所有者的取消信号；存储故障时同步关闭准入。
+ * @param context - 会话及占用所有者的取消信号。
  * @param options - 同一业务快照的固定模型、工具、路由解析器和保留预算。
  * @returns 无选区、带身份的失败交接或已确认提交的摘要序号；不负责失败终态或恢复。
- * @throws start 前的准入、取消、捕获、准备及本地构建错误以原值拒绝。
+ * @throws 取消、捕获、准备及本地构建错误以原值拒绝。
  */
 export async function commitCompactionSummary(context: CompactionAttemptContext, options: CommitCompactionSummaryOptions): Promise<CommitCompactionSummaryResult> {
   const tools = structuredClone(options.businessTools);
@@ -81,7 +80,6 @@ export async function commitCompactionSummary(context: CompactionAttemptContext,
   let cancelled = false;
   const checkCancellation = () => { if (context.signal.aborted) { cancelled = true; context.signal.throwIfAborted(); } };
   try {
-    if (!context.storageOpen() || context.session.stagedOccupied) throw new AgentError("storage_blocked");
     const events = context.session.appendBatch((firstSeq) => {
       checkCancellation();
       if (!revalidateCompactionSelection(context.session, chosen)) throw conflict;
@@ -98,9 +96,8 @@ export async function commitCompactionSummary(context: CompactionAttemptContext,
     return { status: "success-commit-failed", attempt, error, ...(cancelled ? { cancelled: true } : {}) };
   }
   try {
-    await flushCompaction(context);
+    await context.session.flush();
   } catch (error) {
-    context.blockStorage(error);
     return { status: "commit-checkpoint-failed", side: "success", attempt, error };
   }
   return { status: "succeeded", attempt, summarySeq };

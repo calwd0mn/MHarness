@@ -4,16 +4,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Session, SqliteSessionPersistence, readPersistedSessionHistory, type SessionAppendInput } from "@mharness/session/server";
+import { Session, readPersistedSessionHistory, type SessionAppendInput } from "@mharness/session/server";
 import { followFrameSchema, rawSessionEventFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
-import { commitCompactionBatch, runCompactionAttempt, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
+import { runCompactionAttempt, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
 import { LlmRuntime } from "../model/runtime.ts";
-import { LlmError } from "../model/adapter.ts";
 import { AgentManager } from "./manager.ts";
-import { createModelTurnDriver, type StepHookContext } from "./model-turn.ts";
+import { createModelTurnDriver } from "./model-turn.ts";
 import { followSession } from "../session/follow.ts";
-import { AgentError, type RunTurn } from "./react-agent.ts";
+import { type RunTurn } from "./react-agent.ts";
 import { SessionWriter } from "../../../../packages/session/src/writer.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
 const summaryInput = { systemPrompt: "摘要", messages: [], tools: [] } as const;
 function summaryModel(onCall: () => void = () => {}) {
@@ -35,10 +35,9 @@ function deferred<TResult>() {
 }
 
 for (const stage of ["checkpoint", "port"] as const) {
-  test(`真实写入器的 ${stage} 错误携带已接受 start 的身份并关闭准入`, async () => {
+  test(`真实写入器的 ${stage} 错误携带已接受 start 的身份且不调用模型`, async () => {
     const session = new Session({ sessionId: stage, createdAt: 1 });
     const fault = new Error(stage);
-    let blocked: unknown;
     let calls = 0;
     const persisted: ReturnType<Session["snapshot"]>["events"][number][] = [];
     const writer = new SessionWriter(session, {
@@ -49,13 +48,12 @@ for (const stage of ["checkpoint", "port"] as const) {
       read: async () => persisted,
       flush: async () => { if (stage === "checkpoint") throw fault; },
     });
-    const result = await runCompactionAttempt({
-      session, turn: null, signal: new AbortController().signal,
-      storageOpen: () => blocked === undefined, blockStorage: error => { blocked = error; },
-    }, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }));
+    const result = await runCompactionAttempt(
+      { session, turn: null, signal: new AbortController().signal },
+      () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
+    );
     assert.equal(result.status, "start-not-confirmed");
     assert.equal(result.error, fault);
-    assert.equal(blocked, fault);
     assert.equal(calls, 0);
     assert.equal(session.seq, 1);
     assert.deepEqual(session.snapshot().events[0]?.data, result.attempt);
@@ -63,48 +61,14 @@ for (const stage of ["checkpoint", "port"] as const) {
   });
 }
 
-for (const status of ["committed", "rolled-back", "pending-reconciliation"] as const) {
-  test(`暂存端口已接收后取消不覆盖 ${status} 结果`, async () => {
-    const session = new Session({ sessionId: `late-${status}`, createdAt: 1 });
-    const controller = new AbortController();
-    const entered = deferred<void>();
-    const release = deferred<void>();
-    const fault = new Error(status);
-    const records: ReturnType<typeof session.snapshot>["events"][number][] = [];
-    let open = true;
-    const writer = new SessionWriter(session, {
-      append: async (events) => { records.push(...events); },
-      flush: async () => {},
-      read: async () => records,
-      commitStaged: async (events) => {
-        entered.resolve();
-        await release.promise;
-        if (status === "committed") { records.push(...events); return { status }; }
-        return { status, error: fault };
-      },
-      reconcileStaged: async () => ({ status: "rolled-back", error: fault }),
-    }, () => {});
-    const context = { session, storageOpen: () => open, blockStorage: () => { open = false; } };
-    const operation = commitCompactionBatch(context, () => [{ type: "compaction/start", data: { compactionId: "late", turn: null } }], { beforeSubmit: () => controller.signal.throwIfAborted() });
-    await entered.promise;
-    controller.abort(new Error("late cancellation"));
-    release.resolve();
-    const result = await operation;
-    assert.equal(result.status, status);
-    if (result.status !== "committed") assert.equal(result.error, fault);
-    assert.equal(open, status !== "pending-reconciliation");
-    assert.equal(session.snapshot().events.length, status === "committed" ? 1 : 0);
-    await writer.close();
-  });
-}
-
 async function persistedAgent(testContext: TestContext, runTurn: RunTurn) {
   const dir = await mkdtemp(join(tmpdir(), "compact-agent-"));
   const path = join(dir, "db.sqlite");
-  const store = new SqliteSessionPersistence(path);
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const manager = new AgentManager(store, runTurn);
   testContext.after(async () => {
-    try { await manager.close(); } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }
+    try { await manager.close(); } finally { await sqlite.close(); await rm(dir, { recursive: true, force: true }); }
   });
   const header = { sessionId: "s", createdAt: 1 };
   const seed = new Session(header);
@@ -187,7 +151,7 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         context.session.appendBatch((firstSeq) => cancel
           ? [{ type: "compaction/end", data: { ...result.attempt, status: "cancelled", reason: "user" } }]
           : batch(firstSeq, result.attempt, { start: 1, end: 1 }));
-         await context.session.flush();
+        await context.session.flush();
       };
       const { path, manager, agent, read } = await persistedAgent(testContext, createModelTurnDriver({
         runtime, config: () => ({ provider: "business", model: "m" }), systemPrompt: () => "业务",
@@ -218,8 +182,7 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
           operation = agent.waitForIdle();
         } else {
           operation = agent.runMaintenance((signal) => summarize({
-            session: agent.session, turn: null, signal, storageOpen: () => agent.storageOpen,
-            blockStorage: (error) => agent.blockStorage(error),
+            session: agent.session, turn: null, signal,
           }));
         }
         const signal = await Promise.race([
@@ -229,7 +192,6 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         monitor.mock.restore();
         assert.equal(startCommitChecked, true);
         assert.equal(signal, hookSignal);
-        assert.equal(agent.session.stagedOccupied, false);
         assert.equal(agent.state, inTurn ? "running" : "maintenance");
         const before = (await read())?.records.map(({ event }) => event);
         const start = before?.at(-1);
@@ -292,13 +254,13 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
   }
 }
 
-test("同步捕获后抢占 start，确认后 Adapter 仅使用已捕获值", async () => {
+test("同步捕获后写入 start，确认后 Adapter 仅使用已捕获值", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
   const commit = deferred<void>();
   session.bindCheckpoint(async () => { await commit.promise; });
   let system = "captured";
   let captures = 0;
-  let atCaptureMicrotask: { occupied: boolean; seq: number } | undefined;
+  let atCaptureMicrotask: number | undefined;
   const sent: string[] = [];
   const prepared = new LlmRuntime({ mock: {
     async *generate(request) {
@@ -307,11 +269,11 @@ test("同步捕获后抢占 start，确认后 Adapter 仅使用已捕获值", as
     },
   } }).prepare({ provider: "mock", model: "m" });
   const operation = runCompactionAttempt(
-    { session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => assert.fail() },
+    { session, turn: null, signal: new AbortController().signal },
     () => {
       captures++;
       queueMicrotask(() => {
-        atCaptureMicrotask = { occupied: session.stagedOccupied, seq: session.seq };
+        atCaptureMicrotask = session.seq;
         system = "changed";
       });
       return { kind: "ready", input: Object.freeze({ systemPrompt: system, messages: [], tools: [] }), model: prepared };
@@ -320,7 +282,7 @@ test("同步捕获后抢占 start，确认后 Adapter 仅使用已捕获值", as
   try {
     await Promise.resolve();
     assert.equal(system, "changed");
-    assert.deepEqual(atCaptureMicrotask, { occupied: false, seq: 1 });
+    assert.equal(atCaptureMicrotask, 1);
     assert.deepEqual(sent, []);
   } finally { commit.resolve(); }
   const result = await operation;
@@ -333,56 +295,28 @@ test("同步捕获后抢占 start，确认后 Adapter 仅使用已捕获值", as
   assert.deepEqual(events[0]?.data, result.attempt);
 });
 
-test("无范围、捕获异常和预先取消都不暂存 start", async () => {
+test("无范围、捕获异常和预先取消都不追加 start", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
   const controller = new AbortController();
   let captures = 0;
-  let stages = 0;
+  let flushes = 0;
   const failure = new Error("capture failed");
-  const context = { session, turn: null, signal: controller.signal, storageOpen: () => true, blockStorage: () => assert.fail() };
+  const context = { session, turn: null, signal: controller.signal };
   const capture = () => {
     captures++;
     return { kind: "no-range" } as const;
   };
-  session.bindCheckpoint(async () => {}, async () => { stages++; throw new Error("unexpected staged write"); });
+  session.bindCheckpoint(async () => { flushes++; });
   assert.deepEqual(await runCompactionAttempt(context, capture), { status: "no-range" });
   await assert.rejects(runCompactionAttempt(context, () => { throw failure; }), (error) => error === failure);
   controller.abort(failure);
   await assert.rejects(runCompactionAttempt(context, capture), (error) => error === failure);
-  assert.deepEqual({ captures, stages, events: session.seq }, { captures: 1, stages: 0, events: 0 });
-});
-
-test("等待 start 确认期间关闭准入，确认后不消费模型流", async () => {
-  const session = new Session({ sessionId: "blocked-before-model", createdAt: 1 });
-  const commit = deferred<void>();
-  const entered = deferred<void>();
-  let open = true;
-  let adapterCalls = 0;
-  const prepared = summaryModel(() => { adapterCalls++; });
-  session.bindCheckpoint(async () => { entered.resolve(); await commit.promise; });
-  const operation = runCompactionAttempt(
-    { session, turn: null, signal: new AbortController().signal, storageOpen: () => open, blockStorage: () => { open = false; } },
-    () => ({ kind: "ready", input: summaryInput, model: prepared }),
-  );
-  await entered.promise;
-  assert.equal(adapterCalls, 0);
-  open = false;
-  commit.resolve();
-  const result = await operation;
-  assert.equal(result.status, "start-not-confirmed");
-  assert.ok(result.error instanceof Error && "code" in result.error && result.error.code === "storage_blocked");
-  assert.equal(adapterCalls, 0);
-  assert.deepEqual(session.snapshot().events.map((event) => event.type), ["compaction/start"]);
-  assert.deepEqual(session.snapshot().events[0]?.data, result.attempt);
+  assert.deepEqual({ captures, flushes, events: session.seq }, { captures: 1, flushes: 0, events: 0 });
 });
 
 test("摘要入口组装模型输出及用量", async () => {
   const session = new Session({ sessionId: "summary-output", createdAt: 1 });
-  session.bindCheckpoint(async () => {}, async (_events, finish) => {
-    const result = { status: "committed" } as const;
-    finish(result);
-    return result;
-  });
+  session.bindCheckpoint(async () => {});
   let calls = 0;
   const prepared = new LlmRuntime({ mock: { async *generate() {
     calls++;
@@ -393,7 +327,7 @@ test("摘要入口组装模型输出及用量", async () => {
     yield { type: "finish", reason: { kind: "stop" } };
   } } }).prepare({ provider: "mock", model: "m" });
   const result = await runCompactionAttempt(
-    { session, turn: null, signal: new AbortController().signal, storageOpen: () => true, blockStorage: () => assert.fail() },
+    { session, turn: null, signal: new AbortController().signal },
     () => ({ kind: "ready", input: summaryInput, model: prepared }),
   );
   assert.equal(result.status, "generated");
@@ -408,7 +342,7 @@ test("等待确认期间取消，保留提交的 start 且不启动生成", asyn
   let calls = 0;
   session.bindCheckpoint(async () => { await commit.promise; });
   const operation = runCompactionAttempt(
-    { session, turn: null, signal: controller.signal, storageOpen: () => true, blockStorage: () => assert.fail() },
+    { session, turn: null, signal: controller.signal },
     () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
   );
   try {
@@ -424,96 +358,46 @@ test("等待确认期间取消，保留提交的 start 且不启动生成", asyn
   assert.deepEqual(events[0]?.data, result.attempt);
 });
 
-test("SQLite 接受 start 通知期间关门，Adapter 不启动", async (testContext) => {
-  const { agent, read } = await persistedAgent(testContext, async () => {});
-  const original = new Error("gate closed on publish");
-  const starts: unknown[] = [];
-  const off = agent.onObservation((notice) => {
-    if (notice.type === "event" && notice.event.type === "compaction/start") {
-      starts.push(notice.event);
-      agent.blockStorage(original);
-    }
-  });
+test("SQLite start 事务回滚时维护退出且不生成摘要，故障恢复后按序自愈落盘", async (testContext) => {
+  const { path, agent, read } = await persistedAgent(testContext, async () => {});
+  const prefix = await read();
+  const observe: string[] = [];
+  const off = agent.onObservation((notice) => { if (notice.type === "event") observe.push(notice.event.type); });
   testContext.after(off);
-  let adapterCalls = 0;
-  const prepared = new LlmRuntime({ mock: {
-    async *generate() { adapterCalls++; yield { type: "finish", reason: { kind: "stop" } }; },
-  } }).prepare({ provider: "mock", model: "m" });
-  const result = await agent.runMaintenance(async (signal) => {
-    const result = await runCompactionAttempt(
-      { session: agent.session, turn: null, signal, storageOpen: () => agent.storageOpen, blockStorage: (error) => agent.blockStorage(error) },
-      () => ({ kind: "ready", input: { systemPrompt: "", messages: [], tools: [] }, model: prepared }),
-    );
-    assert.equal(signal.aborted, false);
-    return result;
-  });
-  assert.equal(result.status, "start-not-confirmed");
-  assert.ok(result.error instanceof Error && "code" in result.error && result.error.code === "storage_blocked");
-  assert.equal((await read())?.records.length, 3);
-  assert.equal(starts.length, 1);
-  await agent.session.flush();
-  assert.deepEqual(starts, (await read())?.records.slice(3).map(({ event }) => event));
-  assert.equal(agent.storageOpen, false);
-  assert.equal(adapterCalls, 0);
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TRIGGER fail_start BEFORE INSERT ON mh_events WHEN NEW.seq = 3 BEGIN SELECT RAISE(ABORT, 'start failure'); END");
+  let calls = 0;
+  try {
+    const result = await agent.runMaintenance((signal) => runCompactionAttempt(
+      { session: agent.session, turn: null, signal },
+      () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
+    ));
+    assert.equal(result.status, "start-not-confirmed");
+    assert.equal(agent.state, "idle");
+    assert.equal(calls, 0);
+    assert.deepEqual(await read(), prefix);
+    assert.deepEqual(observe, ["compaction/start"]);
+    assert.equal(agent.snapshot().records.length, (prefix?.records.length ?? 0) + 1);
+    db.exec("DROP TRIGGER fail_start");
+    await agent.session.flush();
+    assert.deepEqual(agent.snapshot().records, (await read())?.records);
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS fail_start");
+    db.close();
+  }
 });
-
-for (const mode of ["回滚", "待核对"] as const) {
-  test(`SQLite start ${mode}时维护退出且不生成摘要`, async (testContext) => {
-    const { path, agent, read } = await persistedAgent(testContext, async () => {});
-    const prefix = await read();
-    const observe: string[] = [];
-    const off = agent.onObservation((notice) => { if (notice.type === "event") observe.push(notice.event.type); });
-    testContext.after(off);
-    const failure = new Error("start commit loss");
-    const db = new DatabaseSync(path);
-    const exec = DatabaseSync.prototype.exec;
-    let writer: DatabaseSync | undefined;
-    let enabled = mode === "待核对";
-    const fault = testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
-      if (sql === "BEGIN IMMEDIATE") writer = this;
-      if (enabled && writer === this && (sql === "COMMIT" || sql === "ROLLBACK")) throw failure;
-      exec.call(this, sql);
-    });
-    if (mode === "回滚") db.exec("CREATE TRIGGER fail_start BEFORE INSERT ON mh_events WHEN NEW.seq = 3 BEGIN SELECT RAISE(ABORT, 'start failure'); END");
-    let calls = 0;
-    try {
-      const result = await agent.runMaintenance((signal) => runCompactionAttempt(
-        { session: agent.session, turn: null, signal, storageOpen: () => agent.storageOpen, blockStorage: (error) => agent.blockStorage(error) },
-        () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
-      ));
-      assert.equal(result.status, "start-not-confirmed");
-      assert.equal(agent.state, "idle");
-      assert.equal(calls, 0);
-      assert.equal(agent.storageOpen, false);
-      assert.equal(agent.session.stagedOccupied, false);
-      if (mode === "待核对") assert.equal(result.error, failure);
-      assert.throws(() => agent.prompt(prompt("new")), { code: "storage_blocked" });
-      assert.deepEqual(agent.prompt(prompt("old")), { accepted: true });
-      assert.deepEqual(await read(), prefix);
-      assert.deepEqual(observe, ["compaction/start"]);
-      assert.equal(agent.snapshot().records.length, (prefix?.records.length ?? 0) + 1);
-      enabled = false;
-      if (mode === "回滚") db.exec("DROP TRIGGER fail_start");
-      await agent.session.flush();
-      assert.deepEqual(agent.snapshot().records, (await read())?.records);
-    } finally {
-      enabled = false;
-      fault.mock.restore();
-      db.close();
-    }
-  });
-}
 
 test("维护压缩各自分配身份并在原占用封口", async (testContext) => {
   const { agent, read } = await persistedAgent(testContext, async () => {});
   const identities = [];
   for (const range of [{ start: 1, end: 1 }, { start: 5, end: 5 }]) {
     const identity = await agent.runMaintenance(async (signal) => {
-      const context = { session: agent.session, turn: null, signal, storageOpen: () => agent.storageOpen, blockStorage: (error: unknown) => agent.blockStorage(error) };
+      const context = { session: agent.session, turn: null, signal };
       const result = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel() }));
       assert.equal(result.status, "generated");
       assert.equal(agent.state, "maintenance");
-      assert.equal((await commitCompactionBatch(context, (seq) => batch(seq, result.attempt, range))).status, "committed");
+      agent.session.appendBatch((seq) => batch(seq, result.attempt, range));
+      await agent.session.flush();
       return result.attempt;
     });
     assert.ok(identity.compactionId);
@@ -528,7 +412,7 @@ test("摘要生成拒绝保留原始错误和已确认身份", async (testContex
   const { agent, read } = await persistedAgent(testContext, async () => {});
   const failure = new Error("summary failed");
   const result = await agent.runMaintenance((signal) => runCompactionAttempt(
-    { session: agent.session, turn: null, signal, storageOpen: () => agent.storageOpen, blockStorage: (error) => agent.blockStorage(error) },
+    { session: agent.session, turn: null, signal },
     () => ({ kind: "ready", input: summaryInput, model: { ...summaryModel(), async *generate() { throw failure; } } }),
   ));
   assert.equal(result.status, "generation-failed");
@@ -538,117 +422,6 @@ test("摘要生成拒绝保留原始错误和已确认身份", async (testContex
   assert.equal(records[0]?.event.type, "compaction/start");
   assert.deepEqual(records[0]?.event.data, result.attempt);
 });
-
-for (const mode of ["仍占位", "普通 flush 已确认"] as const) {
-  test(`Turn 待核对且${mode}时保留原错误与未闭合范围`, { timeout: 8000 }, async (testContext) => {
-    const dir = await mkdtemp(join(tmpdir(), "compact-turn-fault-"));
-    const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
-    const header = { sessionId: "s", createdAt: 1 };
-    const handle = await store.create(header);
-    await handle.flush(); await handle.close();
-    const pending = deferred<unknown>();
-    const release = deferred<void>();
-    const rejected = deferred<unknown>();
-    const fault = new Error("start commit response lost");
-    const secondFault = new Error("later hook failure");
-    const openStep = mode === "仍占位";
-    let faultEnabled = false;
-    let loseRead = false;
-    let businessCalls = 0;
-    let summaryCalls = 0;
-    const exec = DatabaseSync.prototype.exec;
-    const prepare = DatabaseSync.prototype.prepare;
-    let writer: DatabaseSync | undefined;
-    testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
-      if (sql === "BEGIN IMMEDIATE") writer = this;
-      if (faultEnabled && this === writer && sql === "COMMIT") {
-        if (!openStep) { exec.call(this, sql); loseRead = true; faultEnabled = false; }
-        throw fault;
-      }
-      if (faultEnabled && this === writer && sql === "ROLLBACK") throw new Error("rollback blocked");
-      exec.call(this, sql);
-    });
-    testContext.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
-      if (loseRead && sql.startsWith("SELECT header_json, inherited_count, event_count")) {
-        loseRead = false;
-        throw new Error("first reconciliation read lost");
-      }
-      return prepare.call(this, sql);
-    });
-    const hook = async (context: StepHookContext) => {
-      await context.session.flush();
-      faultEnabled = true;
-      const result = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { summaryCalls++; }) }));
-      assert.equal(result.status, "start-not-confirmed");
-      pending.resolve(result.error);
-      await release.promise;
-      context.blockStorage(secondFault);
-    };
-    const driver = createModelTurnDriver({
-      runtime: new LlmRuntime({ mock: {
-        async *generate() { businessCalls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); },
-      } }),
-      config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
-      ...(openStep ? { recoverOverflow: async (context) => { await hook(context); return true; } } : { preStep: hook }),
-    });
-    const manager = new AgentManager(store, async (context) => {
-      try { await driver(context); rejected.resolve(undefined); }
-      catch (error) { rejected.resolve(error); pending.reject(error); throw error; }
-      finally { pending.resolve(undefined); }
-    });
-    testContext.after(async () => {
-      faultEnabled = false;
-      release.resolve();
-      try { await manager.close(); } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }
-    });
-    const agent = await manager.load("s");
-    const observed: string[] = [];
-    const off = agent.onObservation((notice) => { if (notice.type === "event") observed.push(notice.event.type); });
-    testContext.after(off);
-    const append = testContext.mock.method(agent.session, "append");
-    const request = { requestId: "r", content: [{ type: "text" as const, text: "用户输入" }] };
-    const read = () => readPersistedSessionHistory(store, "s");
-    agent.prompt(request);
-    assert.equal(await pending.promise, fault);
-    assert.equal(agent.session.stagedOccupied, false);
-    assert.equal(agent.storageOpen, false);
-    const before = agent.session.snapshot().events.map((event) => event.type);
-    const persisted = (await read())?.records.map(({ event }) => event.type);
-    assert.deepEqual(persisted, openStep ? before.slice(0, -1) : before);
-    assert.deepEqual(observed, before);
-    const follow = followSession(manager, read, "s", new AbortController().signal);
-    testContext.after(async () => { await follow.return(undefined); });
-    const first = followFrame(await follow.next());
-    assert.equal(first.type, "snapshot");
-    assert.deepEqual(first.records.map(({ event }) => event.type), before);
-    if (!openStep) {
-      await agent.session.flush();
-      assert.equal(agent.session.stagedOccupied, false);
-      assert.equal(agent.storageOpen, false);
-      assert.deepEqual(observed, before);
-    }
-    release.resolve();
-    const error = await rejected.promise;
-    await agent.waitForIdle();
-    const attemptedEnds = append.mock.calls.map(({ arguments: [input] }) => input.type).filter((type) => type === "step/end" || type === "turn/end");
-    assert.deepEqual({ error, attemptedEnds }, { error: fault, attemptedEnds: [] });
-    assert.throws(() => agent.prompt({ ...request, requestId: "next" }), (failure) => failure instanceof Error && failure.cause === fault);
-    await assert.rejects(agent.runMaintenance(async () => {}), (failure) => failure instanceof Error && failure.cause === fault);
-    assert.deepEqual(agent.prompt(request), { accepted: true });
-    assert.equal(summaryCalls, 0);
-    assert.equal(businessCalls, openStep ? 1 : 0);
-    assert.deepEqual(agent.session.snapshot().events.map((event) => event.type), before);
-    assert.deepEqual(observed, before);
-    assert.deepEqual((await read())?.records.map(({ event }) => event.type), persisted);
-    const lastFollow = followSession(manager, read, "s", new AbortController().signal);
-    try {
-      const reconnect = followFrame(await lastFollow.next());
-      assert.equal(reconnect.type, "snapshot");
-      assert.deepEqual(reconnect.records.map(({ event }) => event.type), before);
-      assert.deepEqual(reconnect.assistantStream, first.assistantStream);
-    } finally { await lastFollow.return(undefined); }
-  });
-}
 
 function prefix(session: Session): void {
   for (const turn of [1, 2]) session.append({ type: "user/message", surfaceOp: "append", data: {
@@ -674,7 +447,7 @@ test("手动身份贯穿真实 SQLite 的开始、摘要、checkpoint 和终态"
   const identity = { compactionId: "fixed-compaction", sourceCommandId: "command-1" };
   let persistedBeforeGeneration = false;
   const result = await agent.runMaintenance(async (signal) => {
-    const context = { session: agent.session, turn: null, signal, identity, storageOpen: () => agent.storageOpen, blockStorage: (error: unknown) => agent.blockStorage(error) };
+    const context = { session: agent.session, turn: null, signal, identity };
     const model = new LlmRuntime({ mock: { async *generate() {
       const start = (await read())?.records.at(-1)?.event;
       assert.equal(start?.type, "compaction/start");
@@ -687,8 +460,8 @@ test("手动身份贯穿真实 SQLite 的开始、摘要、checkpoint 和终态"
     assert.equal(persistedBeforeGeneration, true);
     assert.deepEqual(attempt.attempt, { ...identity, turn: null });
     assert.ok(Object.isFrozen(attempt.attempt));
-    const commit = await commitCompactionBatch(context, (firstSeq) => batch(firstSeq, attempt.attempt, { start: 1, end: 1 }));
-    assert.equal(commit.status, "committed");
+    agent.session.appendBatch((firstSeq) => batch(firstSeq, attempt.attempt, { start: 1, end: 1 }));
+    await agent.session.flush();
     return attempt;
   });
   const history = await read();
@@ -713,14 +486,10 @@ test("手动身份贯穿真实 SQLite 的开始、摘要、checkpoint 和终态"
 
 test("手动生成失败保留身份，自动生成省略命令关联，旧日志可重放", async () => {
   const session = new Session({ sessionId: "identity", createdAt: 1 });
-  session.bindCheckpoint(async () => {}, async (_events, finish) => {
-    const result = { status: "committed" } as const;
-    finish(result);
-    return result;
-  });
+  session.bindCheckpoint(async () => {});
   const controller = new AbortController();
   const signal = controller.signal;
-  const context = { session, turn: null, signal, storageOpen: () => true, blockStorage: () => assert.fail() };
+  const context = { session, turn: null, signal };
   const error = new Error("generation failed");
   const model = new LlmRuntime({ mock: { async *generate() { controller.abort(error); yield { type: "finish", reason: { kind: "stop" } }; } } }).prepare({ provider: "mock", model: "m" });
   const failed = await runCompactionAttempt({ ...context, identity: { compactionId: "fixed", sourceCommandId: "cmd" } }, () => ({ kind: "ready", input: summaryInput, model }));
@@ -732,32 +501,19 @@ test("手动生成失败保留身份，自动生成省略命令关联，旧日�
   assert.notEqual(automatic.attempt.compactionId, "fixed");
   assert.equal(Object.hasOwn(automatic.attempt, "sourceCommandId"), false);
   const old = new Session({ sessionId: "old", createdAt: 1 });
-  old.bindCheckpoint(async () => {}, async (_events, finish) => {
-    const result = { status: "committed" } as const;
-    finish(result);
-    return result;
-  });
+  old.bindCheckpoint(async () => {});
   prefix(old);
-  assert.equal((await commitCompactionBatch({ session: old, storageOpen: () => true, blockStorage: () => assert.fail() }, batch)).status, "committed");
+  old.appendBatch(batch);
+  await old.flush();
   const restored = new Session(old.header, { seed: { kind: "restore", inheritedEventCount: 0, events: old.snapshot().events } });
   assert.deepEqual(restored.snapshot().events, old.snapshot().events);
 });
 
-test("暂存批次确认后完整发布，协议保留原始事件", async () => {
+test("单轨批次同步发布完整事件，协议保留原始事件", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
-  let finishCommit: (() => void) | undefined;
   let checkpoints = 0;
-  let staged = 0;
-  session.bindCheckpoint(async () => { checkpoints++; }, async (_events, finish) => {
-    staged++;
-    await new Promise<void>((resolve) => { finishCommit = resolve; });
-    const result = { status: "committed" } as const;
-    finish(result);
-    return result;
-  });
+  session.bindCheckpoint(async () => { checkpoints++; });
   prefix(session);
-  const before = session.snapshot();
-  const oldMessages = session.deriveMessages();
   const observed: number[] = [];
   session.on("session/event", (event) => {
     observed.push(event.seq);
@@ -765,18 +521,10 @@ test("暂存批次确认后完整发布，协议保留原始事件", async () =>
     assert.equal(session.deriveMessages().length, 1);
     assert.equal(session.replaceGeneration, 1);
   });
-  const pending = commitCompactionBatch({ session, storageOpen: () => true, blockStorage: () => assert.fail() }, batch);
-  assert.equal(staged, 1);
-  assert.deepEqual(session.snapshot(), before);
-  assert.deepEqual(session.deriveMessages(), oldMessages);
-  assert.equal(session.replaceGeneration, 0);
-  assert.deepEqual(observed, []);
-  finishCommit?.();
-  assert.equal((await pending).status, "committed");
+  session.appendBatch(batch);
   assert.deepEqual(observed, [3, 4, 5]);
   await session.flush(); await session.flush();
   assert.equal(checkpoints, 2);
-  assert.deepEqual(observed, [3, 4, 5]);
   const records = session.snapshot().events.map((event) => ({ type: "event" as const, event }));
   for (const frame of records) {
     assert.deepEqual(rawSessionEventFrameSchema.parse(frame), frame);
@@ -797,157 +545,48 @@ test("暂存批次确认后完整发布，协议保留原始事件", async () =>
   ]) assert.equal(rawSessionEventFrameSchema.safeParse({ type: "event", event: { ...event, seq: 0, time: 1 } }).success, true);
 });
 
-test("确认回滚不发布且不关闭存储准入", async () => {
-  const session = new Session({ sessionId: "s", createdAt: 1 });
-  const failure = new Error("rollback");
-  session.bindCheckpoint(async () => {}, async (_events, finish) => {
-    const result = { status: "rolled-back", error: failure } as const;
-    finish(result);
-    return result;
-  });
-  prefix(session);
-  const before = session.snapshot();
-  const messages = session.deriveMessages();
-  const result = await commitCompactionBatch({ session, storageOpen: () => true, blockStorage: () => assert.fail() }, batch);
-  assert.deepEqual(result, { status: "rolled-back", error: failure });
-  assert.deepEqual(session.snapshot(), before);
-  assert.deepEqual(session.deriveMessages(), messages);
-  assert.equal(session.replaceGeneration, 0);
-});
-
-test("真实 SQLite 在提交前保持旧前缀，失败时整批回滚", async (testContext) => {
+test("真实 SQLite 单轨批次在失败时整批回滚，恢复后按原 seq 完整落盘", async (testContext) => {
   const dir = await mkdtemp(join(tmpdir(), "compact-sqlite-"));
   const path = join(dir, "db.sqlite");
-  const store = new SqliteSessionPersistence(path);
-  const reader = new DatabaseSync(path, { readOnly: true });
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const injection = new DatabaseSync(path);
-  testContext.after(async () => { reader.close(); injection.close(); await store.close(); await rm(dir, { recursive: true, force: true }); });
+  testContext.after(async () => { injection.close(); await sqlite.close(); await rm(dir, { recursive: true, force: true }); });
   for (const id of ["success", "rollback"]) {
     const header = { sessionId: id, createdAt: 1 };
     const handle = await store.create(header);
     await handle.flush();
     const session = new Session(header);
-    store.bindWriter(handle, session);
+    handle.bind(session, { onError: () => {} });
     prefix(session);
     await session.flush();
-    const before = session.snapshot();
-    const oldMessages = session.deriveMessages();
-    const observed: number[] = [];
-    session.on("session/event", (event) => observed.push(event.seq));
     if (id === "rollback") injection.exec("CREATE TRIGGER fail_compact BEFORE INSERT ON mh_events WHEN NEW.session_id = 'rollback' AND NEW.seq = 4 BEGIN SELECT RAISE(ABORT, 'failure'); END");
-    const original = DatabaseSync.prototype.exec;
-    let writer: DatabaseSync | undefined;
-    let sawCommit = false;
-    const monitor = testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
-      if (sql === "BEGIN IMMEDIATE") writer = this;
-      if (this === writer && sql === "COMMIT") {
-        sawCommit = true;
-        assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM mh_events WHERE session_id = ?").get(id)?.count, 3);
-        assert.deepEqual(session.snapshot(), before);
-        assert.deepEqual(session.deriveMessages(), oldMessages);
-        assert.equal(session.replaceGeneration, 0);
-        assert.deepEqual(observed, []);
-      }
-      return original.call(this, sql);
-    });
-    try {
-      const result = await commitCompactionBatch({ session, storageOpen: () => true, blockStorage: () => assert.fail() }, batch);
-      assert.equal(result.status, id === "success" ? "committed" : "rolled-back");
-      assert.equal(sawCommit, id === "success");
-    } finally { monitor.mock.restore(); }
-    if (id === "rollback") injection.exec("DROP TRIGGER fail_compact");
-    await session.flush(); await store.flush();
+    session.appendBatch(batch);
+    if (id === "rollback") {
+      await assert.rejects(session.flush());
+      const duringFailure = await readPersistedSessionHistory(store, id);
+      assert.equal(duringFailure?.records.length, 3);
+      injection.exec("DROP TRIGGER fail_compact");
+      await session.flush();
+    } else {
+      await session.flush();
+    }
+    await store.flush();
     const history = await readPersistedSessionHistory(store, id);
     assert.ok(history);
     assert.deepEqual(history.records.map((record) => record.event), session.snapshot().events);
-    assert.equal(history.records.length, id === "success" ? 6 : 3);
-    assert.deepEqual(observed, id === "success" ? [3, 4, 5] : []);
-    assert.equal(session.replaceGeneration, id === "success" ? 1 : 0);
-    if (id === "rollback") assert.deepEqual(session.deriveMessages(), oldMessages);
+    assert.equal(history.records.length, 6);
+    assert.equal(session.replaceGeneration, 1);
     await handle.close();
   }
 });
 
-test("未知暂存结果先关闭准入并保留原始错误", async () => {
-  const session = new Session({ sessionId: "s", createdAt: 1 });
-  const failure = new Error("unknown commit");
-  let open = true;
-  let reported: unknown;
-  let builds = 0;
-  session.bindCheckpoint(async () => {}, async () => ({ status: "pending-reconciliation", error: failure }));
-  const context = { session, storageOpen: () => open, blockStorage: (error: unknown) => { open = false; reported = error; } };
-  const result = await commitCompactionBatch(context, () => {
-    builds++;
-    return [{ type: "compaction/start", data: { compactionId: "c", turn: null } }];
-  });
-  assert.equal(result.status, "pending-reconciliation");
-  assert.equal(reported, failure);
-  assert.equal(open, false);
-  assert.equal(session.seq, 0);
-  await assert.rejects(commitCompactionBatch(context, () => { builds++; return []; }), { code: "storage_blocked" });
-  assert.equal(builds, 1);
-});
-
-for (const hookName of ["preStep", "recoverOverflow"] as const) {
-  test(`Turn ${hookName} 待核对经 flush 释放后仍拒绝第二次压缩`, async () => {
-    const session = new Session({ sessionId: "s", createdAt: 1 });
-    const fault = new Error("pending");
-    let writes = 0;
-    let summaryCalls = 0;
-    let first: Awaited<ReturnType<typeof runCompactionAttempt>> | undefined;
-    let occupiedBeforeFlush: boolean | undefined;
-    let occupiedAfterFlush: boolean | undefined;
-    let second: { status: "resolved" } | { status: "rejected"; error: unknown } | undefined;
-    const reports: unknown[] = [];
-
-    session.bindCheckpoint(async () => {
-      if (session.snapshot().events.at(-1)?.type === "compaction/start" && ++writes === 1) throw fault;
-    });
-    const hook = async (context: StepHookContext) => {
-      first = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { summaryCalls++; }) }));
-      occupiedBeforeFlush = session.stagedOccupied;
-      await session.flush();
-      occupiedAfterFlush = session.stagedOccupied;
-      try {
-        await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { summaryCalls++; }) }));
-        second = { status: "resolved" };
-      } catch (error) { second = { status: "rejected", error }; }
-    };
-    const driver = createModelTurnDriver({
-      runtime: new LlmRuntime({ mock: { async *generate() { throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); } } }),
-      config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
-      ...(hookName === "preStep" ? { preStep: hook } : { recoverOverflow: async (context) => { await hook(context); return true; } }),
-    });
-    session.append({ type: "turn/start", data: { turn: 1 } });
-    await assert.rejects(driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: (error) => reports.push(error) }), (error) => error === fault);
-    assert.equal(first?.status, "start-not-confirmed");
-    assert.equal(first.error, fault);
-    assert.equal(occupiedBeforeFlush, false);
-    assert.equal(occupiedAfterFlush, false);
-    assert.deepEqual(reports, [fault]);
-    const types = session.snapshot().events.map((event) => event.type);
-    assert.deepEqual({
-      second: second?.status,
-      code: second?.status === "rejected" && second.error instanceof AgentError ? second.error.code : undefined,
-      writes, summaryCalls, starts: types.filter((type) => type === "compaction/start").length,
-    }, { second: "rejected", code: "storage_blocked", writes: 2, summaryCalls: 0, starts: 1 });
-    assert.equal(types.includes("step/end"), false);
-    assert.equal(types.includes("turn/end"), false);
-    assert.equal(types.includes("step/start"), hookName === "recoverOverflow");
-  });
-}
-
 test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
-  let writes = 0;
+  let flushes = 0;
   let summaryCalls = 0;
   let surfaceSeq = 1;
-  session.bindCheckpoint(async () => {}, async (_events, finish) => {
-    writes++;
-    const result = { status: "committed" } as const;
-    finish(result);
-    return result;
-  });
+  session.bindCheckpoint(async () => { flushes++; });
   const driver = createModelTurnDriver({
     runtime: new LlmRuntime({ mock: { async *generate() { yield { type: "finish", reason: { kind: "stop" } }; } } }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
@@ -956,17 +595,18 @@ test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
         const result = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { summaryCalls++; }) }));
         assert.equal(result.status, "generated");
         const range = { start: surfaceSeq, end: surfaceSeq };
-        assert.equal((await commitCompactionBatch(context, (seq) => {
+        context.session.appendBatch((seq) => {
           surfaceSeq = seq + 1;
           return batch(seq, result.attempt, range, `summary-${result.attempt.compactionId}`);
-        })).status, "committed");
+        });
+        await context.session.flush();
       }
     },
   });
   session.append({ type: "turn/start", data: { turn: 1 } });
   session.append({ type: "user/message", surfaceOp: "append", data: { id: "u", role: "user", turn: 1, requestId: "r", source: { kind: "user" }, content: [{ type: "text", text: "消息" }] } });
-  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
-  assert.equal(writes, 2);
+  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  assert.ok(flushes >= 4);
   assert.equal(summaryCalls, 2);
   const events = session.snapshot().events;
   const starts = events.flatMap((event) => event.type === "compaction/start" ? [event.data] : []);

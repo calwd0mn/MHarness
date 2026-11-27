@@ -29,7 +29,7 @@ for (const sideEffect of ["side-effect", "unknown"] as const) {
       ...[1, 2, 3].map((n, index) => ({ chunk: { type: "tool_call" as const, index, callId: String(n), name: "write", argumentsDelta: JSON.stringify({ n }) } })),
       { chunk: { type: "finish" as const, reason: { kind: "tool_calls" as const } } },
     ]; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry });
-    const task = drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
+    const task = drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
     await entered.promise; t.mock.timers.tick(10); release.resolve(); await task;
     assert.deepEqual(ran, [1, 2]); assert.equal(requests, 1);
     assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.error?.code), [undefined, "TOOL_TIMEOUT", "TOOL_NOT_STARTED"]);
@@ -52,7 +52,7 @@ test("只读超时预算跨 Step 累计，在新 Turn 重置", async (t) => {
   ]; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry });
   for (let turn = 1; turn <= 2; turn++) {
     requests = 0;
-    const task = drive({ session, turn, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
+    const task = drive({ session, turn, step: 1, signal: new AbortController().signal, publish: () => {} });
     for (let i = (turn - 1) * 3; i < turn * 3; i++) { await entered[i]!.promise; t.mock.timers.tick(10); releases[i]!.resolve(); }
     await task;
     assert.equal(requests, 3);
@@ -77,7 +77,7 @@ test("可注入只读超时上限并拒绝无效配置", async (t) => {
     { chunk: { type: "finish" as const, reason: { kind: "tool_calls" as const } } },
   ]; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry };
   for (const invalid of [0, -1, 1.5, Infinity]) assert.throws(() => createModelTurnDriver({ ...options, maxReadOnlyTimeouts: invalid }), RangeError);
-  const task = createModelTurnDriver({ ...options, maxReadOnlyTimeouts: 1 })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
+  const task = createModelTurnDriver({ ...options, maxReadOnlyTimeouts: 1 })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
   await entered.promise; t.mock.timers.tick(10); release.resolve(); await task;
   assert.equal(requests, 1);
   const end = session.snapshot().events.findLast((e) => e.type === "turn/end");

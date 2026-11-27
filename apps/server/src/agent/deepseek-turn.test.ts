@@ -37,7 +37,7 @@ test("DeepSeek 异常结束或截断均不派发工具", async () => {
     const transport: typeof fetch = async () => new Response(scenario.data);
     const driver = createModelTurnDriver({ runtime: new LlmRuntime({ deepseek: createDeepSeekAdapter({ apiKey: "fake-key", fetch: transport }) }),
       config: () => ({ provider: "deepseek", model: "deepseek-v4-pro" }), systemPrompt: () => "", toolRegistry: registry });
-    await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
+    await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
     const events = session.snapshot().events;
     const attempt = events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, scenario.outcome, scenario.name);
@@ -67,7 +67,7 @@ test("DeepSeek 请求失败在 Turn 持久结算且不重发或派发工具", as
     const transport: typeof fetch = (...args) => { calls++; return scenario.transport(...args); };
     const driver = createModelTurnDriver({ runtime: new LlmRuntime({ deepseek: createDeepSeekAdapter({ apiKey: "private", fetch: transport }) }),
       config: () => ({ provider: "deepseek", model: "deepseek-v4-pro" }), systemPrompt: () => "", toolRegistry: registry });
-    await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {}, blockStorage: () => assert.fail() });
+    await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
     const events = session.snapshot().events;
     const attempt = events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed", scenario.name);
@@ -93,7 +93,7 @@ test("DeepSeek 请求超时或取消在 Turn 保留不同结算", async (context
     const transport: typeof fetch = async () => { calls++; started(); return new Promise<Response>(() => {}); };
     const driver = createModelTurnDriver({ runtime: new LlmRuntime({ deepseek: createDeepSeekAdapter({ apiKey: "private", fetch: transport }) }),
       config: () => ({ provider: "deepseek", model: "deepseek-v4-pro", timeouts: { requestTimeoutMs: 100, idleTimeoutMs: 50 } }), systemPrompt: () => "" });
-    const running = driver({ session, turn: 1, step: 1, signal: upstream.signal, publish: () => {}, blockStorage: () => assert.fail() });
+    const running = driver({ session, turn: 1, step: 1, signal: upstream.signal, publish: () => {} });
     await barrier;
     if (mode === "timeout") context.mock.timers.tick(100); else upstream.abort();
     await running;
@@ -124,7 +124,7 @@ test("DeepSeek 每步固定凭据与路由并保留推理和工具配对", async
   const running = createModelTurnDriver({ runtime: new LlmRuntime({ deepseek: () => createDeepSeekAdapter({ apiKey: key, fetch: transport }) }),
     config: () => ({ provider: "deepseek", model, params: { reasoningEffort: "high" } }), systemPrompt: () => "系统", toolRegistry: registry,
     preStep: async ({ step }) => { if (step === 1) { entered(); await gate; } },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice), blockStorage: () => assert.fail() });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
   await waiting; key = "fake-new-key"; model = "deepseek-v4-flash"; release(); await running;
   assert.deepEqual(auth, ["Bearer fake-old-key", "Bearer fake-new-key"]);
   assert.deepEqual(bodies.map((body) => body.model), ["deepseek-v4-pro", "deepseek-v4-flash"]);

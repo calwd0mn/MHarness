@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
 import { followFrameSchema, rawSessionHistorySchema, type RawSessionEventFrame } from "@mharness/session/contracts";
 import { createEventSessionApp } from "../app.ts";
 import { rebuildRequestContext } from "../agent/request-context.ts";
@@ -16,6 +16,7 @@ import type { AgentObservation } from "../agent/react-agent.ts";
 import { createModelTurnDriver } from "../agent/model-turn.ts";
 import { recoverContextOverflow } from "../agent/context-overflow-recovery.ts";
 import { injectCompactionSqliteFault } from "./compaction-settlement-sqlite-fixture.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
 function success(text: string): Response {
   return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
@@ -93,10 +94,11 @@ for (const mode of ["retry", "repeat", "cancel"] as const) test(`真实装配：
   seed.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "answer", role: "assistant", source: { provider: "deepseek", model: "deepseek-v4-pro" }, content: [{ type: "text", text: "历史回答" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
   seed.append({ type: "step/end", data: { turn: 1, step: 1 } });
   seed.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  const initialStore = new SqliteSessionPersistence(path);
+  const initialStore = await openTestSqlite(path);
   try {
-    const writer = await initialStore.create(seed.header);
+    const writer = await initialStore.persistence.create(seed.header);
     await writer.append(seed.snapshot().events);
+    await writer.close();
   } finally {
     await initialStore.close();
   }
@@ -130,8 +132,8 @@ for (const mode of ["retry", "repeat", "cancel"] as const) test(`真实装配：
     const before = []; for (;;) { const frame = await next(); before.push(frame); if (frame.type === "assistant-stream" && frame.frame.type === "end") break; }
     assert.ok(before.some(frame => frame.type === "event" && frame.event.type === "assistant/attempt"));
     const last = before.at(-1); assert.ok(last?.type === "assistant-stream" && last.frame.type === "end" && last.frame.outcome.kind === "committed");
-    const observer = new SqliteSessionPersistence(path, { readOnly: true });
-    try { const handle = await observer.open("overflow", "read"); assert.ok(handle); const disk = await handle.read(); assert.ok(disk.some(event => event.type === "assistant/attempt" && event.data.turn === 2)); await handle.close(); } finally { await observer.close(); }
+    const observer = await openTestSqlite(path, { readOnly: true });
+    try { const handle = await observer.persistence.open("overflow", "read"); assert.ok(handle); const disk = await handle.read(); assert.ok(disk.some(event => event.type === "assistant/attempt" && event.data.turn === 2)); await handle.close(); } finally { await observer.close(); }
     if (cancelled) {
       const cancel = await app.inject({ method: "POST", url: "/api/sessions/overflow/cancel" });
       assert.equal(cancel.statusCode, 202);
@@ -232,7 +234,7 @@ test("真实装配：恢复后的工具只执行一次，下一 Step 可再次�
   seed.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "answer", role: "assistant", source: { provider: "deepseek", model: "deepseek-v4-pro" }, content: [{ type: "text", text: "历史回答" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
   seed.append({ type: "step/end", data: { turn: 1, step: 1 } });
   seed.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  const store = new SqliteSessionPersistence(path); const handle = await store.create(seed.header);
+  const store = await openTestSqlite(path); const handle = await store.persistence.create(seed.header);
   await handle.append(seed.snapshot().events); await handle.close(); await store.close();
   let toolCalls = 0; let requests = 0;
   const registry = new ToolRegistry();
@@ -298,18 +300,18 @@ test("真实装配：超限恢复的工具续答进入下一 Step 压力修剪",
   seed.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "answer", role: "assistant", source: { provider: "deepseek", model: "deepseek-v4-pro" }, content: [{ type: "text", text: "历史回答" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
   seed.append({ type: "step/end", data: { turn: 1, step: 1 } });
   seed.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  const store = new SqliteSessionPersistence(path);
+  const store = await openTestSqlite(path);
   let storeOpen = true;
   cleanups.push(async () => { if (storeOpen) await store.close(); });
-  const handle = await store.create(seed.header);
+  const handle = await store.persistence.create(seed.header);
   let handleOpen = true;
   cleanups.push(async () => { if (handleOpen) await handle.close(); });
   await handle.append(seed.snapshot().events); await handle.close(); handleOpen = false;
   await store.close(); storeOpen = false;
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const observer = await openTestSqlite(path, { readOnly: true });
   let observerOpen = true;
   cleanups.push(async () => { if (observerOpen) await observer.close(); });
-  const reader = await observer.open("cross", "read"); assert.ok(reader);
+  const reader = await observer.persistence.open("cross", "read"); assert.ok(reader);
   let readerOpen = true;
   cleanups.push(async () => { if (readerOpen) await reader.close(); });
   let toolCalls = 0;
@@ -379,11 +381,13 @@ test("真实装配：超限恢复的工具续答进入下一 Step 压力修剪",
 });
 
 
-for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const) test(`真实 SQLite 超限路径的写入边界 ${mode}`, async t => {
+for (const mode of ["attempt-flush", "summary-rollback", "retry-flush"] as const) test(`真实 SQLite 超限路径的写入边界 ${mode}`, async t => {
   const dir = await mkdtemp(join(tmpdir(), "overflow-checkpoint-"));
   const path = join(dir, "session.sqlite");
-  const store = new SqliteSessionPersistence(path);
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const sqlite = await openTestSqlite(path);
+  const observerSqlite = await openTestSqlite(path, { readOnly: true });
+  const store = sqlite.persistence;
+  const observer = observerSqlite.persistence;
   const inject = new DatabaseSync(path);
   const seed = new Session({ sessionId: "overflow-fault", createdAt: 1 });
   seed.append({ type: "turn/start", data: { turn: 1 } });
@@ -395,7 +399,7 @@ for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const)
   await initial.append(seed.snapshot().events);
   await initial.close();
   const reader = await observer.open(seed.header.sessionId, "read"); assert.ok(reader);
-  if (mode !== "summary-pending") {
+  if (mode !== "summary-rollback") {
     const predicate = mode === "attempt-flush" ? "json_extract(NEW.event_json,'$.type') = 'assistant/attempt'" :
       "json_extract(NEW.event_json,'$.type') = 'request/header' AND json_extract(NEW.event_json,'$.data.reason') = 'series'";
     inject.exec(`CREATE TRIGGER reject_checkpoint BEFORE INSERT ON mh_events
@@ -410,9 +414,9 @@ for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const)
       if (request.effectiveParams.maxOutputTokens !== 8192) { businessCalls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }
       summaryCalls++;
       const start = (await reader.read()).at(-1);
-      if (mode === "summary-pending" && start?.type === "compaction/start") {
+      if (mode === "summary-rollback" && start?.type === "compaction/start") {
         fault = injectCompactionSqliteFault(t, {
-          path, sessionId: seed.header.sessionId, compactionId: start.data.compactionId, kind: "success", firstSeq: start.seq + 1, mode: "committed",
+          path, sessionId: seed.header.sessionId, compactionId: start.data.compactionId, kind: "success", firstSeq: start.seq + 1, mode: "rolled-back",
         });
       }
       yield { type: "block-start", index: 0, blockType: "text" };
@@ -435,7 +439,6 @@ for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const)
     agent.prompt({ requestId: "new", content: [{ type: "text", text: "当前问题" }] });
     await agent.waitForIdle();
     assert.deepEqual([businessCalls, summaryCalls, recoveryCalls], mode === "attempt-flush" ? [1, 0, 0] : [1, 1, 1]);
-    assert.equal(agent.storageOpen, false);
     const events = agent.session.snapshot().events;
     const durable = await reader.read();
     const end = events.find(event => event.type === "turn/end" && event.data.turn === 2);
@@ -443,24 +446,21 @@ for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const)
     assert.ok(attempt);
     assert.ok(observed.some(notice => notice.type === "assistant-stream" && notice.frame.type === "end" &&
       notice.frame.outcome.kind === "committed" && notice.frame.outcome.seq === attempt.seq));
-    if (mode === "summary-pending") {
+    assert.ok(end?.type === "turn/end" && end.data.reason.kind === "error");
+    assert.deepEqual(observed.find(notice => notice.type === "agent/error"), { type: "agent/error", turn: 2, message: "本轮执行失败" });
+    if (mode === "summary-rollback") {
       assert.ok(fault);
       assert.equal(fault.targetCommits, 1);
-      assert.equal(end, undefined);
-      assert.equal(observed.some(notice => notice.type === "agent/error"), false);
-    } else {
-      assert.ok(end?.type === "turn/end" && end.data.reason.kind === "error");
-      assert.deepEqual(observed.find(notice => notice.type === "agent/error"), { type: "agent/error", turn: 2, message: "本轮执行失败" });
     }
     assert.equal(durable.some(event => event.seq === attempt.seq), mode !== "attempt-flush");
-    assert.equal(durable.some(event => event.type === "compaction/summary"), mode !== "attempt-flush");
+    assert.equal(durable.some(event => event.type === "compaction/summary"), mode === "retry-flush");
     assert.equal(durable.some(event => event.type === "request/header" && event.data.reason === "series"), false);
 
-    if (mode === "summary-pending") fault?.release();
+    if (mode === "summary-rollback") fault?.release();
     else inject.exec("DROP TRIGGER reject_checkpoint");
-    await agent.recoverStorage();
-    assert.equal(agent.storageOpen, true);
+    await agent.session.flush();
     const recovered = await reader.read();
+    assert.deepEqual(recovered, agent.session.snapshot().events);
     assert.equal(recovered.filter(event => event.type === "assistant/attempt" && event.data.turn === 2).length, 1);
     assert.equal(recovered.filter(event => event.type === "turn/end" && event.data.turn === 2).length, 1);
     assert.equal(businessCalls, 1);
@@ -469,7 +469,7 @@ for (const mode of ["attempt-flush", "summary-pending", "retry-flush"] as const)
     inject.exec("DROP TRIGGER IF EXISTS reject_checkpoint");
     inject.close();
     try { await agents.close(); } finally {
-      await reader.close(); await observer.close(); await store.close();
+      await reader.close(); await observerSqlite.close(); await sqlite.close();
       await rm(dir, { recursive: true, force: true });
     }
   }

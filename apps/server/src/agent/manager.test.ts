@@ -40,9 +40,6 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
     const failure = new Error("maintenance");
     await assert.rejects(agent.runMaintenance(async () => { throw failure; }), (error) => error === failure);
     await agent.waitForIdle();
-    agent.blockStorage(failure);
-    assert.throws(() => agent.prompt({ ...request, requestId: "blocked" }), { code: "storage_blocked", cause: failure });
-    await assert.rejects(agent.runMaintenance(async () => {}), { code: "storage_blocked", cause: failure });
     agent.beginStop();
     assert.throws(() => agent.prompt({ ...request, requestId: "closed" }), { code: "agent_closed" });
     await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_closed" });
@@ -126,14 +123,13 @@ test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
   } finally { release?.(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test("存储故障在运行结束后仍拒绝新任务，恢复检查点后才开放", async () => {
+test("单轨写入失败后不封锁新任务准入，底层恢复后后续 flush 按序落盘", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-fault-"));
   const db = await openTestSqlite(join(dir, "db.sqlite"));
   const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
-  const manager = new AgentManager(store, async ({ session, turn, step, blockStorage }) => {
+  const manager = new AgentManager(store, async ({ session, turn, step }) => {
     session.append({ type: "step/start", data: { turn, step } });
-    blockStorage(new Error("checkpoint"));
     session.append({ type: "step/end", data: { turn, step } });
     session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
@@ -142,12 +138,13 @@ test("存储故障在运行结束后仍拒绝新任务，恢复检查点后才�
   try {
     await commands.prompt(request);
     const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle();
-    assert.equal(agent.state, "idle"); assert.equal(agent.storageOpen, false);
+    assert.equal(agent.state, "idle");
     assert.deepEqual(await commands.prompt(request), { accepted: true });
-    await assert.rejects(commands.prompt({ ...request, requestId: "next" }), { code: "storage_blocked" });
-    await agent.recoverStorage();
-    assert.equal(agent.storageOpen, true);
     await commands.prompt({ ...request, requestId: "next" }); await agent.waitForIdle();
+    await agent.session.flush();
+    const read = await store.open("s", "read"); assert.ok(read);
+    assert.deepEqual(await read.read(), agent.session.snapshot().events);
+    await read.close();
   } finally { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -264,6 +261,8 @@ test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async 
   const manager = new AgentManager(store, async ({ session, turn, step }) => {
     session.append({ type: "step/start", data: { turn, step } });
     await new Promise<void>((resolve) => { release = resolve; });
+    session.append({ type: "step/end", data: { turn, step } });
+    session.append({ type: "turn/end", data: { turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "driver failed" } } } });
     throw new Error("driver failed");
   });
   const commands = new SessionCommandController(manager);
@@ -272,12 +271,9 @@ test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async 
     await commands.prompt(request);
     const agent = manager.get("s");
     assert.ok(agent);
-    agent.blockStorage(new Error("blocked"));
-    await assert.rejects(agent.recoverStorage());
     release?.();
     await agent.waitForIdle();
-    await assert.rejects(commands.prompt({ ...request, requestId: "second" }), { code: "storage_blocked" });
-    await agent.recoverStorage();
+    await agent.session.flush();
     const events = agent.session.snapshot().events;
     assert.deepEqual(events.slice(-2).map((event) => event.type), ["step/end", "turn/end"]);
     const persisted = await store.open("s", "read");
@@ -366,27 +362,27 @@ test("等待加载时立即观察停止失败，避免未处理拒绝", async ()
       return {
         id: handle.id, header: handle.header, access: handle.access,
         inheritedEventCount: handle.inheritedEventCount,
-        bind: (session) => {
-          session.bindCheckpoint(() => new Promise<void>((_resolve, reject) => { rejectFlush = reject; }));
-        },
+        bind: () => {},
         read: (offset, length) => handle.read(offset, length),
         append: (events) => handle.append(events),
         flush: () => handle.flush(),
-        close: () => handle.close(),
+        close: async () => {
+          await handle.close();
+          if (id === "a") await new Promise<void>((_resolve, reject) => { rejectFlush = reject; });
+        },
       };
     },
   }, async () => {});
   try {
-    const agent = await manager.load("a");
-    const recovery = agent.recoverStorage().catch((error: unknown) => error);
+    await manager.load("a");
     const loading = manager.load("b").catch((error: unknown) => error);
     await entered;
     const closing = manager.close();
-    rejectFlush?.(new Error("flush failed"));
-    await recovery;
     await new Promise<void>((resolve) => setImmediate(resolve));
     unblockLoad?.();
     await loading;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    rejectFlush?.(new Error("flush failed"));
     await assert.rejects(closing, (error: unknown) => error instanceof AggregateError
       && error.errors.some((item: unknown) => item instanceof Error && item.message === "flush failed"));
   } finally {

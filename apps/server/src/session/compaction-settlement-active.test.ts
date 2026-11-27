@@ -4,15 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { SqliteSessionPersistence } from "@mharness/session/server";
 import { AgentManager } from "../agent/manager.ts";
 import { LlmRuntime } from "../model/runtime.ts";
 import { createModelTurnDriver } from "../agent/model-turn.ts";
-import type { CompactionSettlementResult } from "../agent/settle-compaction-summary.ts";
+import { CompactionCheckpointError } from "../agent/compaction-lifecycle.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
-test("成功批次确认回滚后保留已接受终态并重试原批", async (t) => {
+test("成功批次确认回滚后保留已接受终态不补写第二个 end，底层恢复后按原 seq 自愈落盘", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "active-settlement-"));
-  const store = new SqliteSessionPersistence(join(dir, "session.sqlite"));
+  const path = join(dir, "session.sqlite");
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const initial = await store.create({ sessionId: "s", createdAt: 1 }); await initial.flush(); await initial.close();
   const manager = new AgentManager(store, async () => {});
   const agent = await manager.load("s"); const session = agent.session;
@@ -32,50 +34,47 @@ test("成功批次确认回滚后保留已接受终态并重试原批", async (t
     return exec.call(this, sql);
   });
   try {
-    const result = await agent.runMaintenance(async signal => {
-      const settled = await agent.settleCompaction({ session, signal, turn: null, storageOpen: () => agent.storageOpen, blockStorage: error => agent.blockStorage(error), identity: { compactionId: "c", sourceCommandId: "cmd" } }, { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 });
-      assert.equal(agent.state, "maintenance");
-      const readStore = new SqliteSessionPersistence(join(dir, "session.sqlite"), { readOnly: true });
-      const reader = await readStore.open("s", "read"); assert.ok(reader);
-      try { assert.equal((await reader.read()).filter(e => e.type === "compaction/end").length, 0, JSON.stringify(settled)); }
-      finally { await reader.close(); await readStore.close(); }
-      return settled;
-    });
-    assert.equal(result.status, "unsettled");
-    assert.equal(result.storageFailure?.value, failure);
-    assert.equal(result.intent, undefined);
+    await assert.rejects(
+      agent.runMaintenance(async signal => {
+        await agent.settleCompaction(
+          { session, signal, turn: null, identity: { compactionId: "c", sourceCommandId: "cmd" } },
+          { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 },
+        );
+      }),
+      (error: unknown) => error instanceof CompactionCheckpointError && error.cause === failure,
+    );
     assert.equal(hits, 1);
-    assert.equal(agent.storageOpen, false);
     assert.notDeepEqual(session.deriveSurfaceNodes(), before);
+    const readStore = await openTestSqlite(path, { readOnly: true });
+    const reader = await readStore.persistence.open("s", "read"); assert.ok(reader);
+    try {
+      assert.equal((await reader.read()).filter(e => e.type === "compaction/end").length, 0);
+    } finally { await reader.close(); await readStore.close(); }
     const accepted = session.snapshot().events.at(-1);
     assert.ok(accepted?.type === "compaction/end" && accepted.data.status === "succeeded");
-    await agent.recoverStorage();
+    assert.equal(session.snapshot().events.filter(e => e.type === "compaction/end").length, 1);
+    await session.flush();
     const persisted = await store.open("s", "read");
     assert.ok(persisted);
     try {
       const events = await persisted.read();
       assert.deepEqual(events.filter(e => e.type === "compaction/end"), [accepted]);
-      assert.ok(events.some(e => e.type === "command/done" && e.data.kind === "success"));
+      assert.deepEqual(events, session.snapshot().events);
     } finally { await persisted.close(); }
     assert.equal(hits, 1);
-  } finally { mock.mock.restore(); await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { mock.mock.restore(); await manager.close(); await sqlite.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-for (const mode of ["publish", "generation"] as const) test(`真实 Turn 的 ${mode} 存储故障锁存原因并留待恢复`, async () => {
+test("真实 Turn 中摘要检查点回滚阻止业务模型调用，恢复后队首与 turn/end 按原 seq 落盘", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "active-storage-fault-"));
-  const store = new SqliteSessionPersistence(join(dir, "session.sqlite"));
+  const path = join(dir, "session.sqlite");
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const initial = await store.create({ sessionId: "s", createdAt: 1 });
   await initial.flush();
   await initial.close();
-  const external = new Error("外部故障");
-  const original = new Error("摘要原错");
   let businessCalls = 0;
-  let outcome: CompactionSettlementResult | undefined;
   const summary = new LlmRuntime({ mock: { async *generate() {
-    if (mode === "generation") {
-      manager.get("s")?.blockStorage(external);
-      throw original;
-    }
     yield { type: "block-start", index: 0, blockType: "text" };
     yield { type: "block-end", index: 0, block: { type: "text", text: "摘要" } };
     yield { type: "finish", reason: { kind: "stop" } };
@@ -91,36 +90,39 @@ for (const mode of ["publish", "generation"] as const) test(`真实 Turn 的 ${m
     preStep: async context => {
       const agent = manager.get("s");
       assert.ok(agent);
-      outcome = await agent.settleCompaction(context, {
+      await agent.settleCompaction(context, {
         runtime: summary, businessModel: summary.prepare({ provider: "mock", model: "m" }),
         businessTools: [], retainTokens: 0,
       });
     },
   });
   const manager = new AgentManager(store, driver);
+  const exec = DatabaseSync.prototype.exec; const prepare = DatabaseSync.prototype.prepare;
+  let hits = 0;
+  const mock = t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (sql === "COMMIT" && this.isTransaction && hits === 0) {
+      const rows = prepare.call(this, "SELECT event_json FROM mh_events WHERE session_id=?").all("s");
+      if (rows.some(row => String(row.event_json).includes('"compaction/summary"'))) { hits++; throw Object.assign(new Error("busy"), { code: "SQLITE_BUSY" }); }
+    }
+    return exec.call(this, sql);
+  });
   try {
     const agent = await manager.load("s");
     agent.session.append({ type: "user/message", surfaceOp: "append", data: { id: "old", role: "user", source: { kind: "user" }, turn: 77, requestId: "old", content: [{ type: "text", text: "旧内容".repeat(2000) }] } });
     await agent.session.flush();
-    const off = agent.onObservation(notice => {
-      if (mode === "publish" && notice.type === "event" && notice.event.type === "compaction/end") agent.blockStorage(external);
-    });
-    try {
-      agent.prompt({ requestId: "r", content: [{ type: "text", text: "尾部" }] });
-      await agent.waitForIdle();
-    } finally { off(); }
+    agent.prompt({ requestId: "r", content: [{ type: "text", text: "尾部" }] });
+    await agent.waitForIdle();
+    assert.equal(hits, 1);
     assert.equal(businessCalls, 0);
-    assert.equal(outcome?.status, "unsettled");
-    assert.equal(outcome.storageFailure?.value, external);
-    if (mode === "generation") assert.deepEqual(outcome.original, { present: true, value: original });
-    assert.equal(agent.storageOpen, false);
-    assert.equal(agent.session.snapshot().events.some(e => e.type === "turn/end"), false);
-    await agent.recoverStorage();
     const events = agent.session.snapshot().events;
     assert.equal(events.filter(e => e.type === "turn/end").length, 1);
-    const end = events.find(e => e.type === "compaction/end");
-    assert.equal(end?.data.status, mode === "publish" ? "succeeded" : "failed");
+    assert.equal(events.filter(e => e.type === "compaction/end").length, 1);
+    await agent.session.flush();
+    const persisted = await store.open("s", "read"); assert.ok(persisted);
+    try {
+      assert.deepEqual(await persisted.read(), events);
+    } finally { await persisted.close(); }
   } finally {
-    await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true });
+    mock.mock.restore(); await manager.close(); await sqlite.close(); await rm(dir, { recursive: true, force: true });
   }
 });

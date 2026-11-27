@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
 import { z } from "zod";
 import { ToolRegistry, defineLocalTool } from "../tools/registry.ts";
 import { defineLocalToolOutput } from "../tools/result.ts";
@@ -15,17 +15,20 @@ import { recoverContextOverflow } from "../agent/context-overflow-recovery.ts";
 import { rebuildRequestContext } from "../agent/request-context.ts";
 import { estimateRequestTokens } from "../model/token-meter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
-import { LlmError, type ModelAdapter, type ModelRequest } from "../model/adapter.ts";
+import { LlmError, type ModelAdapter, type ModelRequest, type StreamChunk } from "../model/adapter.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
 const pruningScenarios = [
-  ["pressure", "success"], ["pressure", "low"], ["pressure", "flush-fails"], ["pressure", "pending"],
-  ["overflow", "success"], ["overflow", "flush-fails"], ["overflow", "pending"],
+  ["pressure", "success"], ["pressure", "low"], ["pressure", "flush-fails"],
+  ["overflow", "success"], ["overflow", "flush-fails"],
 ] as const;
 for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久化边界：${entry}/${mode}`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pressure-acceptance-"));
   const path = join(dir, "session.sqlite");
-  const store = new SqliteSessionPersistence(path);
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const sqlite = await openTestSqlite(path);
+  const observerSqlite = await openTestSqlite(path, { readOnly: true });
+  const store = sqlite.persistence;
+  const observer = observerSqlite.persistence;
   const session = new Session({ sessionId: "pressure", createdAt: 1 });
   const handle = await store.create(session.header);
   await handle.flush();
@@ -39,10 +42,9 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
   session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
   await handle.append(session.snapshot().events);
   const reader = await observer.open("pressure", "read"); assert.ok(reader);
-  const original = new Error(`injected-${mode}`);
+  const original = Object.assign(new Error(`injected-${mode}`), { code: "SQLITE_BUSY" });
   let armed = false;
   let factoryCalls = 0;
-  let stagedCalls = 0;
   let attemptConfirmed = false;
   let businessCalls = 0;
   let summaryCalls = 0;
@@ -98,9 +100,7 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
     append: events => handle.append(events),
     flush: async () => { if (armed && mode === "flush-fails") { armed = false; throw original; } await handle.flush(); },
     read: (offset, length) => handle.read(offset, length),
-    commitStaged: async events => { stagedCalls++; if (mode === "pending") return { status: "pending-reconciliation", error: original }; await handle.append(events); return { status: "committed" }; },
-    reconcileStaged: async () => ({ status: "rolled-back", error: original }),
-  }, error => agent.blockStorage(error));
+  }, { onError: () => {} });
   const observations: string[] = [];
   agent.onObservation(notice => observations.push(notice.type === "event" ? notice.event.type : notice.type));
   try {
@@ -109,12 +109,10 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
     assert.equal(factoryCalls, 1);
     const events = session.snapshot().events;
     if (mode === "low") {
-      assert.equal(stagedCalls, 0);
       assert.equal(businessCalls, 1);
       assert.equal(events.some(event => event.type === "compaction/prune" || event.type === "compaction/start"), false);
       assert.deepEqual(warnings, []);
     } else if (mode === "success") {
-      assert.equal(stagedCalls, 1);
       assert.ok(businessRequest && diskAtEntry);
       assert.equal(events.filter(event => event.type === "compaction/prune").length, 1);
       assert.equal(events.filter(event => event.type === "compaction/start").length, entry === "overflow" ? 1 : 0);
@@ -144,19 +142,21 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
     } else {
       assert.equal(businessCalls, entry === "overflow" ? 1 : 0);
       assert.equal(attemptConfirmed, entry === "overflow");
-      assert.equal(stagedCalls, mode === "pending" ? 1 : 0);
-      assert.equal(agent.storageOpen, false);
       assert.equal(events.some(event => event.type === "step/start" && event.data.turn === 2), entry === "overflow");
-      assert.equal(events.some(event => event.type === "step/end" && event.data.turn === 2), false);
-      assert.equal(events.some(event => event.type === "turn/end" && event.data.turn === 2), false);
+      assert.equal(events.some(event => event.type === "step/end" && event.data.turn === 2), entry === "overflow");
+      const end = events.at(-1);
+      assert.equal(end?.type, "turn/end");
+      assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_BUSY");
       assert.equal(events.some(event => event.type === "compaction/start"), false);
       if (entry === "pressure") assert.deepEqual(warnings, ["storage-failed"]);
-      assert.throws(() => agent.prompt({ requestId: "another", content: [{ type: "text", text: "新" }] }), error => error instanceof Error && error.cause === original);
+      await session.flush();
+      assert.deepEqual(await reader.read(), session.snapshot().events);
     }
   } finally {
     armed = false;
     await writer.close();
-    await reader.close(); await handle.close(); await observer.close(); await store.close();
+    await agent.stop();
+    await reader.close(); await handle.close(); await observerSqlite.close(); await sqlite.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -164,8 +164,10 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
 test("两次真实摘要复用固定 Adapter，业务草稿晚于摘要持久化", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pressure-summary-"));
   const path = join(dir, "session.sqlite");
-  const store = new SqliteSessionPersistence(path);
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const sqlite = await openTestSqlite(path);
+  const observerSqlite = await openTestSqlite(path, { readOnly: true });
+  const store = sqlite.persistence;
+  const observer = observerSqlite.persistence;
   const session = new Session({ sessionId: "summary", createdAt: 1 });
   const handle = await store.create(session.header); await handle.flush();
   for (let turn = 1; turn <= 3; turn++) {
@@ -197,7 +199,7 @@ test("两次真实摘要复用固定 Adapter，业务草稿晚于摘要持久化
   const warnings: string[] = [];
   const driver = createModelTurnDriver({ runtime, config: () => ({ provider: "mock", model: "m", params: { maxOutputTokens: 79000 } }), systemPrompt: () => "system", preStep: (context, operations) => runPreStepPressure(context, operations, reason => warnings.push(reason), 1) });
   const agent = new ReActAgent(session, driver, handle);
-  store.bindWriter(handle, session, error => agent.blockStorage(error));
+  handle.bind(session, { onError: () => {} });
   const observations: string[] = [];
   agent.onObservation(notice => observations.push(notice.type === "event" ? notice.event.type : notice.type));
   try {
@@ -220,17 +222,18 @@ test("两次真实摘要复用固定 Adapter，业务草稿晚于摘要持久化
     assert.ok(observations.indexOf("step/start") < observations.indexOf("assistant-stream"));
     assert.deepEqual(warnings, ["pressure-remains-high"]);
   } finally {
-    await agent.stop(); await reader.close(); await handle.close(); await observer.close(); await store.close();
+    await agent.stop(); await reader.close(); await handle.close(); await observerSqlite.close(); await sqlite.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-
 for (const changed of [false, true]) test(`工具续答真实压力替换后的请求头：${changed ? "配置变更" : "同配置"}`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pressure-next-step-"));
   const path = join(dir, "session.sqlite");
-  const store = new SqliteSessionPersistence(path);
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const sqlite = await openTestSqlite(path);
+  const observerSqlite = await openTestSqlite(path, { readOnly: true });
+  const store = sqlite.persistence;
+  const observer = observerSqlite.persistence;
   const session = new Session({ sessionId: "next", createdAt: 1 });
   const handle = await store.create(session.header); await handle.flush();
   const reader = await observer.open("next", "read"); assert.ok(reader);
@@ -244,18 +247,18 @@ for (const changed of [false, true]) test(`工具续答真实压力替换后的�
   const prefixes: (Awaited<ReturnType<typeof reader.read>>)[] = [];
   const adapter: ModelAdapter = {
     modelBudgets: { m: { contextWindow: 100000 } },
-    async *generate(request) {
+    async *generate(request): AsyncGenerator<StreamChunk> {
       requests.push(request);
       prefixes.push(await reader.read());
       if (requests.length === 1) {
         const block = { type: "tool-call", id: "c", name: "read", arguments: "{}" } as const;
-        yield { type: "block-start", index: 0, blockType: "tool-call" };
-        yield { type: "block-end", index: 0, block };
-        yield { type: "finish", reason: { kind: "tool-calls" } };
+        yield { type: "block-start", index: 0, blockType: "tool-call" } as const;
+        yield { type: "block-end", index: 0, block } as const;
+        yield { type: "finish", reason: { kind: "tool-calls" } } as const;
       } else {
-        yield { type: "block-start", index: 0, blockType: "text" };
-        yield { type: "block-end", index: 0, block: { type: "text", text: "完成" } };
-        yield { type: "finish", reason: { kind: "stop" } };
+        yield { type: "block-start", index: 0, blockType: "text" } as const;
+        yield { type: "block-end", index: 0, block: { type: "text", text: "完成" } } as const;
+        yield { type: "finish", reason: { kind: "stop" } } as const;
       }
     },
   };
@@ -275,7 +278,7 @@ for (const changed of [false, true]) test(`工具续答真实压力替换后的�
     },
   });
   const agent = new ReActAgent(session, driver, handle);
-  store.bindWriter(handle, session, error => agent.blockStorage(error));
+  handle.bind(session, { onError: () => {} });
   try {
     agent.prompt({ requestId: "new", content: [{ type: "text", text: "读取" }] });
     await agent.waitForIdle();
@@ -296,7 +299,7 @@ for (const changed of [false, true]) test(`工具续答真实压力替换后的�
     }
     assert.deepEqual(warnings, []);
   } finally {
-    await agent.stop(); await reader.close(); await handle.close(); await observer.close(); await store.close();
+    await agent.stop(); await reader.close(); await handle.close(); await observerSqlite.close(); await sqlite.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

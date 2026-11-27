@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEventSessionApp } from "../app.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { ApprovalService } from "./service.ts";
 import { appendToolResult } from "../tools/result-event.ts";
 
@@ -52,15 +53,16 @@ test("真实 HTTP 答复、忙碌、重发与重启后的已保存决定", async
 });
 
 test("恢复仅保留 asked 时拒绝迟到答复且不重启审批", async (t) => {
-  const { Session, SqliteSessionPersistence } = await import("@mharness/session/server");
+  const { Session } = await import("@mharness/session/server");
   const dir = await mkdtemp(join(tmpdir(), "approval-recovery-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "events.sqlite");
-  const persistence = new SqliteSessionPersistence(path);
+  const sqlite = await openTestSqlite(path);
+  const persistence = sqlite.persistence;
   const session = new Session({ sessionId: "old", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
-  persistence.bindWriter(handle, session);
+  handle.bind(session);
   session.append({ type: "turn/start", data: { turn: 1 } });
   session.append({ type: "step/start", data: { turn: 1, step: 1 } });
   session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
@@ -69,7 +71,7 @@ test("恢复仅保留 asked 时拒绝迟到答复且不重启审批", async (t) 
   session.append({ type: "approval/asked", data: { id: "old-approval", operationId: "o", toolName: "t", callId: "c", reason: "r" } });
   await session.flush();
   await handle.close();
-  await persistence.close();
+  await sqlite.close();
   const app = await createEventSessionApp(path);
   try {
     const result = await app.inject({ method: "POST", url: "/api/sessions/old/approvals/old-approval/decision", payload: { outcome: "allowed-once" } });
@@ -116,16 +118,17 @@ test("无渠道结局可由批次保存配对错误且正文不执行", async (t
 });
 
 test("follow 与持久历史交付相同的原始操作和审批事件", async (t) => {
-  const { Session, SqliteSessionPersistence } = await import("@mharness/session/server");
+  const { Session } = await import("@mharness/session/server");
   const { ReActAgent } = await import("../agent/react-agent.ts");
   const { followSession } = await import("../session/follow.ts");
   const dir = await mkdtemp(join(tmpdir(), "approval-follow-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const sqlite = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = sqlite.persistence;
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
-  persistence.bindWriter(handle, session);
+  handle.bind(session);
   const agent = new ReActAgent(session, async () => {}, handle);
   const abort = new AbortController();
   const follow = followSession({ get: () => agent, onLoaded: () => () => {} }, async () => undefined, "s", abort.signal);
@@ -147,18 +150,19 @@ test("follow 与持久历史交付相同的原始操作和审批事件", async (
     await follow.return(undefined);
     await agent.stop();
     await handle.close();
-    await persistence.close();
+    await sqlite.close();
   }
 });
 
 test("已提交决定的 HTTP 重发不排空失败的在线尾部", async (t) => {
-  const { Session, SqliteSessionPersistence } = await import("@mharness/session/server");
+  const { Session } = await import("@mharness/session/server");
   const { ReActAgent } = await import("../agent/react-agent.ts");
   const { registerApprovalRoutes } = await import("./routes.ts");
   const { default: Fastify } = await import("fastify");
   const dir = await mkdtemp(join(tmpdir(), "approval-prefix-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const sqlite = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = sqlite.persistence;
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
@@ -199,17 +203,18 @@ test("已提交决定的 HTTP 重发不排空失败的在线尾部", async (t) =
     assert.equal(reopened.statusCode, 200);
     assert.deepEqual(reopened.json(), { id: asked.data.id, outcome: "allowed-once" });
     await current.stop();
-  } finally { await app.close(); await agent.stop(); await handle.close(); await persistence.close(); }
+  } finally { await app.close(); await agent.stop(); await handle.close(); await sqlite.close(); }
 });
 
 test("HTTP 不能把仅内存接受的决定当成已提交", async (t) => {
-  const { Session, SqliteSessionPersistence } = await import("@mharness/session/server");
+  const { Session } = await import("@mharness/session/server");
   const { ReActAgent } = await import("../agent/react-agent.ts");
   const { registerApprovalRoutes } = await import("./routes.ts");
   const { default: Fastify } = await import("fastify");
   const dir = await mkdtemp(join(tmpdir(), "approval-uncommitted-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const sqlite = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = sqlite.persistence;
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
@@ -239,22 +244,22 @@ test("HTTP 不能把仅内存接受的决定当成已提交", async (t) => {
     const url = `/api/sessions/s/approvals/${asked.data.id}/decision`;
     const first = await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } });
     assert.equal(first.statusCode, 500);
-    assert.equal(agent.storageOpen, false);
     await assert.rejects(waiting);
     assert.equal((await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } })).statusCode, 500);
     assert.equal((await handle.read()).some((e) => e.type === "approval/decided"), false);
-  } finally { await app.close(); await agent.stop(); await handle.close(); await persistence.close(); }
+  } finally { await app.close(); await agent.stop(); await handle.close(); await sqlite.close(); }
 });
 
 test("持久读取截点与在线决定竞争时重新核验已提交决定", async (t) => {
-  const { Session, SqliteSessionPersistence } = await import("@mharness/session/server");
+  const { Session } = await import("@mharness/session/server");
   const { ReActAgent } = await import("../agent/react-agent.ts");
   const { registerApprovalRoutes } = await import("./routes.ts");
   const { default: Fastify } = await import("fastify");
   for (const [outcome, expected] of [["allowed-once", 200], ["rejected", 409]] as const) {
     const dir = await mkdtemp(join(tmpdir(), "approval-race-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
-    const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+    const sqlite = await openTestSqlite(join(dir, "events.sqlite"));
+    const persistence = sqlite.persistence;
     const session = new Session({ sessionId: "s", createdAt: 0 });
     const handle = await persistence.create(session.header);
     await handle.flush();
@@ -309,7 +314,6 @@ test("持久读取截点与在线决定竞争时重新核验已提交决定", as
       const response = await pending;
       assert.equal(response.statusCode, expected);
       assert.deepEqual(response.json(), { id: asked.data.id, outcome: "allowed-once" });
-      assert.equal(agent.storageOpen, false);
-    } finally { release(); await app.close(); await agent.stop(); await handle.close(); await persistence.close(); }
+    } finally { release(); await app.close(); await agent.stop(); await handle.close(); await sqlite.close(); }
   }
 });

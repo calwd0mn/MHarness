@@ -6,7 +6,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { request as httpRequest } from "node:http";
-import { SqliteSessionPersistence, readPersistedSessionHistory } from "@mharness/session/server";
+import { readPersistedSessionHistory } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { registerSessionRoutes } from "./routes.ts";
 import { followSession } from "./follow.ts";
 import { AgentError } from "../agent/react-agent.ts";
@@ -17,7 +18,8 @@ const compactionId = "2dfe7336-a43e-4fcb-9530-1880d94588ce";
 test("压缩路由等待终态，解析错误和内部错误使用安全响应", async () => {
   const app = Fastify();
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   let calls = 0;
   registerSessionRoutes(app, "/api/sessions", persistence, {
     prompt: async () => ({ accepted: true }), cancel: async () => ({ accept: true }),
@@ -35,14 +37,15 @@ test("压缩路由等待终态，解析错误和内部错误使用安全响应",
     assert.equal(calls, 1);
   } finally {
     await app.close();
-    await persistence.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("压缩路由映射明确拒绝并脱敏异常和无效结果", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-errors-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const app = Fastify();
   registerSessionRoutes(app, "/api/sessions", persistence, {
     prompt: async () => ({ accepted: true }), cancel: async () => ({ accept: true }),
@@ -50,7 +53,7 @@ test("压缩路由映射明确拒绝并脱敏异常和无效结果", async () =>
       if (sessionId === "conflict") return { code: "compaction_id_conflict" };
       if (sessionId === "busy") return { commandId: "busy-cmd", result: { kind: "error", text: "忙碌" } };
       if (sessionId === "missing") throw new AgentError("session/not-found");
-      if (sessionId === "blocked") throw new AgentError("storage_blocked");
+      if (sessionId === "closed") throw new AgentError("agent_closed");
       if (sessionId === "secret") throw new Error("private-compact-secret");
       if (sessionId === "parser") throw Object.assign(new Error("private-compact-secret"), { code: "FST_ERR_CTP_BODY_TOO_LARGE" });
       if (sessionId === "json") throw Object.assign(new Error("private-compact-secret"), { code: "FST_ERR_CTP_INVALID_JSON_BODY" });
@@ -58,7 +61,7 @@ test("压缩路由映射明确拒绝并脱敏异常和无效结果", async () =>
     },
   }, { get: () => undefined, onLoaded: () => () => {} }, () => new SessionDirectory());
   try {
-    for (const [id, status, code] of [["conflict", 409, "compaction_id_conflict"], ["missing", 404, "session/not-found"], ["blocked", 503, "storage_blocked"], ["secret", 500, "compaction_internal_error"], ["wrong", 500, "compaction_internal_error"], ["parser", 500, "compaction_internal_error"], ["json", 500, "compaction_internal_error"]] as const) {
+    for (const [id, status, code] of [["conflict", 409, "compaction_id_conflict"], ["missing", 404, "session/not-found"], ["closed", 503, "agent_closed"], ["secret", 500, "compaction_internal_error"], ["wrong", 500, "compaction_internal_error"], ["parser", 500, "compaction_internal_error"], ["json", 500, "compaction_internal_error"]] as const) {
       const response = await app.inject({ method: "POST", url: `/api/sessions/${id}/compact`, payload: { compactionId } });
       assert.equal(response.statusCode, status);
       assert.deepEqual(response.json(), { code });
@@ -72,12 +75,13 @@ test("压缩路由映射明确拒绝并脱敏异常和无效结果", async () =>
     const message = await app.inject({ method: "POST", url: "/api/sessions/s/messages", headers: { "content-type": "application/json" }, payload: "{" });
     assert.equal(message.statusCode, 400);
     assert.notDeepEqual(message.json(), { code: "invalid_request" });
-  } finally { await app.close(); await persistence.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await app.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("压缩路由等待处理器完成", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-wait-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const app = Fastify();
   let release: (() => void) | undefined;
   let entered: (() => void) | undefined;
@@ -98,7 +102,7 @@ test("压缩路由等待处理器完成", async () => {
     assert.equal(completed, false);
     release?.();
     assert.deepEqual((await response).json(), { compactionId, commandId: "cmd", status: "cancelled" });
-  } finally { release?.(); await app.close(); await persistence.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { release?.(); await app.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("生产压缩无安全范围时持久结算命令且不运行 Turn", async () => {
@@ -128,7 +132,8 @@ test("生产压缩无安全范围时持久结算命令且不运行 Turn", async 
 
 test("替身明确拒绝重复标识，不复用先前成功结果", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-duplicate-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const app = Fastify();
   const seen = new Set<string>();
   registerSessionRoutes(app, "/api/sessions", persistence, {
@@ -145,12 +150,13 @@ test("替身明确拒绝重复标识，不复用先前成功结果", async () =>
     const duplicate = await post();
     assert.equal(duplicate.statusCode, 409);
     assert.deepEqual(duplicate.json(), { code: "compaction_id_conflict" });
-  } finally { await app.close(); await persistence.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await app.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 for (const type of ["application/json;", "application/json; ; charset=utf-8", "application/json; charset=utf-8;"]) test(`允许空媒体类型参数：${type}`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-media-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const app = Fastify();
   registerSessionRoutes(app, "/api/sessions", persistence, {
     prompt: async () => ({ accepted: true }), cancel: async () => ({ accept: true }),
@@ -160,12 +166,13 @@ for (const type of ["application/json;", "application/json; ; charset=utf-8", "a
     const response = await app.inject({ method: "POST", url: "/api/sessions/s/compact", headers: { "content-type": type }, payload: JSON.stringify({ compactionId }) });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.json(), { compactionId, commandId: "cmd", status: "succeeded" });
-  } finally { await app.close(); await persistence.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await app.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("压缩入口拒绝媒体类型与无效正文且不调用命令", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-compact-entry-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const handle = await persistence.create({ sessionId: "s", createdAt: 1 });
   await handle.append([{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } }]);
   await handle.close();
@@ -205,7 +212,7 @@ test("压缩入口拒绝媒体类型与无效正文且不调用命令", async ()
       assert.deepEqual(accepted.json(), { compactionId, commandId: "cmd", status: "succeeded" });
     }
     assert.equal(calls, 5);
-  } finally { abort.abort(); await follow.return(undefined); await app.close(); await persistence.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { abort.abort(); await follow.return(undefined); await app.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("畸形路径编码仅在压缩 POST 边界返回安全拒绝", async () => {
