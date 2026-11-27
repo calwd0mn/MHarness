@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { snapshotSessionEvent, type SessionAppendInput, type SessionEvent } from "./events.ts";
 import type { SessionHandle } from "./persistence.ts";
@@ -129,20 +128,21 @@ function compactionClosers(events: readonly SessionEvent[], inherited: number, t
 
 function recoveryClosers(events: readonly SessionEvent[], inherited: number, options?: RecoveryOptions): readonly SessionEvent[] {
   if (options?.expectedLivePrefix && !isDeepStrictEqual(events, options.expectedLivePrefix)) throw new Error("恢复持久前缀与 live 不一致");
-  const time = Date.now();
+  const time = events.at(-1)?.time ?? 0;
   const compact = compactionClosers(events, inherited, time, options);
-  const old = interruptedTurnClosers(events, time);
-  return [...compact, ...old.map((event, index) => snapshotSessionEvent({ ...event, seq: events.length + compact.length + index }, events.length + compact.length + index, "replay"))];
+  const old = interruptedTurnClosers(events, time, events.length + compact.length);
+  return [...compact, ...old];
 }
 
 /**
  * 校验持久前缀中的调用关联，并计算一次中断修复批次；不执行模型或工具。
  * @param events - 从零连续排列的已提交事件。
- * @param time - 修复事件使用的 Unix 毫秒，默认取当前时间。
- * @returns 从前缀末尾开始编号的修复事件；无需修复时为空。
+ * @param time - 修复事件使用的 Unix 毫秒，默认取最后一条已提交事件的时间（空前缀时为 0）。
+ * @param startSeq - 首个修复事件的序号，默认从前缀末尾开始。
+ * @returns 从 startSeq 开始编号的修复事件；无需修复时为空。
  * @throws 事件无效、范围冲突或工具声明、调度、操作及结果的关联不匹配时抛出。
  */
-export function interruptedTurnClosers(events: readonly SessionEvent[], time = Date.now()): readonly SessionEvent[] {
+export function interruptedTurnClosers(events: readonly SessionEvent[], time = events.at(-1)?.time ?? 0, startSeq = events.length): readonly SessionEvent[] {
   const calls = new SessionToolCalls();
   let turn: number | undefined;
   let step: number | undefined;
@@ -165,14 +165,15 @@ export function interruptedTurnClosers(events: readonly SessionEvent[], time = D
     }
   }
   const result: SessionEvent[] = [];
-  const append = (input: SessionAppendInput) => result.push(snapshotSessionEvent({ ...input, time }, events.length + result.length, "append"));
+  const append = (input: SessionAppendInput) => result.push(snapshotSessionEvent({ ...input, time }, startSeq + result.length, "append"));
   if (turn !== undefined) {
     for (const entry of calls.unsettled(turn)) {
       const scheduled = entry.callSeq !== undefined;
       const code = scheduled ? "TOOL_OUTCOME_UNKNOWN" : "TOOL_NOT_STARTED";
+      const seq = startSeq + result.length;
       append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [entry.callSeq ?? entry.assistantSeq], data: {
         turn, step: entry.step, ...(entry.operationId === undefined ? {} : { operationId: entry.operationId }),
-        message: { id: randomUUID(), role: "user", source: { kind: "tool", callId: entry.callId }, content: [{
+        message: { id: `interrupted-tool-result-${entry.callId}-${seq}`, role: "user", source: { kind: "tool", callId: entry.callId }, content: [{
           type: "tool-result", toolCallId: entry.callId, isError: true, content: [{ type: "text", text: scheduled ? "进程中断，工具结果未确认" : "进程中断，工具尚未派发" }],
         }] }, error: { name: "ToolError", code },
       } });

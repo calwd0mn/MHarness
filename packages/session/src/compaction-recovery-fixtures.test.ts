@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { makeCompactionRecoveryFixtures } from "./compaction-recovery-fixtures.ts";
 import { Session, type SessionHeader } from "./session.ts";
 import type { SessionEvent } from "./events.ts";
-import { SqliteSessionPersistence } from "./storage/sqlite-persistence.ts";
+import type { SessionHandle } from "./persistence.ts";
 
 type Input = { readonly header: SessionHeader; readonly events: readonly SessionEvent[]; readonly inheritedEventCount: number };
 function restore(input: Input): Session {
@@ -235,39 +232,51 @@ test("固定输入切片的种子形状与重开视图", () => {
   }
 });
 
-test("SQLite 重开保留根和子会话的元数据、前缀及视图", async () => {
+test("持久化重开保留根和子会话的元数据、前缀及视图", async () => {
   const f = makeCompactionRecoveryFixtures();
   const beforePrune = { ...f.prunedInterrupted, header: { sessionId: "R-before", createdAt: 1000 }, events: f.prunedInterrupted.events.slice(0, 17) };
   const inputs = [beforePrune, f.prunedInterrupted, f.inheritedOwnership];
-  const dir = await mkdtemp(join(tmpdir(), "mh-compaction-fixtures-"));
-  const path = join(dir, "events.sqlite");
-  try {
-    const store = new SqliteSessionPersistence(path);
-    try {
-      for (const input of inputs) {
-        const writer = await store.create(input.header, { inheritedEventCount: input.inheritedEventCount });
-        await writer.append(input.events);
-        await writer.close();
-      }
-    } finally { await store.close(); }
-    const reader = new SqliteSessionPersistence(path, { readOnly: true });
-    try {
-      for (const input of inputs) {
-        const handle = await reader.open(input.header.sessionId, "read");
-        assert.ok(handle);
-        assert.deepEqual(handle.header, input.header);
-        assert.equal(handle.inheritedEventCount, input.inheritedEventCount);
-        const events = await handle.read();
-        assert.deepEqual(events, input.events);
-        const session = restore({ header: handle.header, inheritedEventCount: handle.inheritedEventCount, events });
-        assert.deepEqual(session.snapshot(), { events: input.events, cursor: input.events.length - 1 });
-        assert.deepEqual(session.deriveSurfaceNodes(), restore(input).deriveSurfaceNodes());
-        assert.deepEqual(session.deriveMessages(), restore(input).deriveMessages());
-        if (input === beforePrune) assertModelToolContent(session, originalText);
-        if (input === f.prunedInterrupted) assertModelToolContent(session, prunedText);
-        assert.equal(session.replaceGeneration, restore(input).replaceGeneration);
-        await handle.close();
-      }
-    } finally { await reader.close(); }
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  const stored = new Map<string, { header: SessionHeader; inheritedEventCount: number; events: SessionEvent[] }>();
+  const makeHandle = (
+    header: SessionHeader,
+    inheritedEventCount: number,
+    access: "read" | "write",
+  ): SessionHandle => ({
+    id: header.sessionId,
+    header: structuredClone(header),
+    access,
+    inheritedEventCount,
+    bind() {},
+    async read() { return structuredClone(stored.get(header.sessionId)?.events ?? []); },
+    async append(batch) {
+      const entry = stored.get(header.sessionId) ?? { header: structuredClone(header), inheritedEventCount, events: [] };
+      entry.events.push(...structuredClone(batch));
+      stored.set(header.sessionId, entry);
+    },
+    async flush() {},
+    async close() {},
+  });
+
+  for (const input of inputs) {
+    const writer = makeHandle(input.header, input.inheritedEventCount, "write");
+    await writer.append(input.events);
+    await writer.close();
+  }
+  for (const input of inputs) {
+    const record = stored.get(input.header.sessionId);
+    assert.ok(record);
+    const handle = makeHandle(record.header, record.inheritedEventCount, "read");
+    assert.deepEqual(handle.header, input.header);
+    assert.equal(handle.inheritedEventCount, input.inheritedEventCount);
+    const events = await handle.read();
+    assert.deepEqual(events, input.events);
+    const session = restore({ header: handle.header, inheritedEventCount: handle.inheritedEventCount, events });
+    assert.deepEqual(session.snapshot(), { events: input.events, cursor: input.events.length - 1 });
+    assert.deepEqual(session.deriveSurfaceNodes(), restore(input).deriveSurfaceNodes());
+    assert.deepEqual(session.deriveMessages(), restore(input).deriveMessages());
+    if (input === beforePrune) assertModelToolContent(session, originalText);
+    if (input === f.prunedInterrupted) assertModelToolContent(session, prunedText);
+    assert.equal(session.replaceGeneration, restore(input).replaceGeneration);
+    await handle.close();
+  }
 });

@@ -1,19 +1,29 @@
 import type { SessionEvent } from "./events.ts";
 import type { SessionHandle } from "./persistence.ts";
-import type { Session, StagedPersistenceResult } from "./session.ts";
+import type { Session } from "./session.ts";
 
-const writeWindowMs = 200;
+const DEFAULT_WRITE_WINDOW_MS = 200;
 
-/** 暂存端口仅提交一次；待核对时保留批次，显式核对返回可靠结论或继续等待。 */
-type WriterPort = Pick<SessionHandle, "append" | "flush" | "read"> & {
-  commitStaged?: (events: readonly SessionEvent[]) => Promise<StagedPersistenceResult>;
-  reconcileStaged?: () => Promise<StagedPersistenceResult>;
-};
+/** 单轨写入端口：仅依赖底层持久化原语。 */
+type WriterPort = Pick<SessionHandle, "append" | "flush" | "read">;
+
+/** 会话写入缓冲配置。 */
+export interface SessionWriterOptions {
+  /** 写批处理固定窗口毫秒数，默认 200。 */
+  readonly writeWindowMs?: number;
+  /** 批次确认提交后的通知回调。 */
+  readonly onCommitted?: (events: readonly SessionEvent[]) => void;
+  /** 后台排空失败时的诊断告警回调，默认输出诊断。 */
+  readonly onError?: (error: unknown) => void;
+}
 
 /** 把会话新接受的事件按固定窗口串行提交。绑定前的初始前缀由调用方提交。 */
 export class SessionWriter {
   readonly #unbind: () => void;
   readonly #batches: SessionEvent[][] = [];
+  readonly #writeWindowMs: number;
+  readonly #onCommitted?: (events: readonly SessionEvent[]) => void;
+  readonly #onError: (error: unknown) => void;
   #pending: SessionEvent[][] = [];
   #singles?: SessionEvent[];
   #timer?: ReturnType<typeof setTimeout>;
@@ -21,57 +31,34 @@ export class SessionWriter {
   #closing?: Promise<void>;
   #backgroundQueued = false;
   #paused = false;
-  #stagedFinish?: (result: StagedPersistenceResult) => void;
-
-  /** 暂存事务结果待核对时，句柄可经此写入器的检查点处理。 */
-  get stagedReconciliationPending(): boolean { return this.#stagedFinish !== undefined; }
 
   /**
    * 绑定所属会话的追加队列和检查点，已有前缀不进入缓冲。
    * @param session - 已建立初始持久前缀并准备接收新事件的会话。
    * @param port - 同一会话的写入端口，端口的资源仍由调用方管理。
-   * @param reportError - 后台排空失败时的告警入口，默认输出诊断。
+   * @param options - 固定窗口时长、提交回调与后台告警回调。
    * @throws 会话已绑定检查点时抛出。
    */
   constructor(
     private readonly session: Session,
     private readonly port: WriterPort,
-    private readonly reportError: (error: unknown) => void = (error) => console.error("会话后台写入失败", error),
+    options: SessionWriterOptions = {},
   ) {
-    this.#unbind = session.bindCheckpoint((eventCount) => this.flush(eventCount), port.commitStaged && port.reconcileStaged
-      ? (events, finish, beforeSubmit) => this.#commitStaged(events, finish, beforeSubmit) : undefined,
-    (events, atomic) => this.#enqueue(events, atomic));
-  }
-
-  async #commitStaged(events: readonly SessionEvent[], finish: (result: StagedPersistenceResult) => void, beforeSubmit?: () => void): Promise<StagedPersistenceResult> {
-    if (this.#closing || !this.port.commitStaged) throw new Error("会话写入器已关闭或不支持暂存");
-    this.#sealWindow();
-    let result: StagedPersistenceResult | undefined;
-    await this.#serialize(async () => {
-      try {
-        await this.#checkpoint(events[0]!.seq);
-      } catch (error) {
-        this.#report(error);
-        throw error;
-      }
-      beforeSubmit?.();
-      try {
-        result = await this.port.commitStaged!(events);
-        if (result.status === "pending-reconciliation") {
-          this.#stagedFinish = finish;
-          this.#pause();
-          this.#report(result.error);
-        } else finish(result);
-      } catch (error) {
-        this.#report(error);
-        throw error;
-      }
-    });
-    return result!;
+    this.#writeWindowMs = options.writeWindowMs ?? DEFAULT_WRITE_WINDOW_MS;
+    this.#onCommitted = options.onCommitted;
+    this.#onError = options.onError ?? ((error) => console.error("会话后台写入失败", error));
+    this.#unbind = session.bindCheckpoint(
+      (eventCount) => this.flush(eventCount),
+      (events, atomic) => this.#enqueue(events, atomic),
+    );
   }
 
   #report(error: unknown): void {
-    try { this.reportError(error); } catch (reportingError) { console.error("会话后台写入告警失败", reportingError); }
+    try {
+      this.#onError(error);
+    } catch (reportingError) {
+      console.error("会话后台写入告警失败", reportingError);
+    }
   }
 
   /**
@@ -84,19 +71,6 @@ export class SessionWriter {
     if (this.#closing) throw new Error("会话写入器已开始关闭");
     this.#sealWindow();
     await this.#serialize(() => this.#checkpoint(eventCount));
-  }
-
-  /**
-   * 确认端口已接收但结局未知的普通批次，保留尚未提交的后续缓冲。
-   * @param firstSeq - 端口待核对批次的起始序号；已由并行检查点处理时无需再次提交。
-   * @throws 写入器已开始关闭或原批次仍无法确认时拒绝。
-   */
-  async confirmPendingBatch(firstSeq: number): Promise<void> {
-    if (this.#closing) throw new Error("会话写入器已开始关闭");
-    await this.#serialize(async () => {
-      const batch = this.#batches[0];
-      if (batch?.[0]?.seq === firstSeq) await this.#submitLiveBatch(batch);
-    });
   }
 
   /**
@@ -132,7 +106,7 @@ export class SessionWriter {
     this.#timer = setTimeout(() => {
       this.#sealWindow();
       this.#scheduleBackground();
-    }, writeWindowMs);
+    }, this.#writeWindowMs);
   }
 
   #sealWindow(): void {
@@ -175,17 +149,17 @@ export class SessionWriter {
   async #submitLiveBatch(batch: readonly SessionEvent[]): Promise<void> {
     await this.port.append(batch);
     this.#batches.shift();
+    if (this.#onCommitted) {
+      try {
+        this.#onCommitted(batch);
+      } catch (error) {
+        this.#report(error);
+      }
+    }
   }
 
   async #checkpoint(eventCount: number): Promise<void> {
     try {
-      if (this.#stagedFinish) {
-        const result = await this.port.reconcileStaged!();
-        if (result.status === "pending-reconciliation") throw result.error;
-        const finish = this.#stagedFinish;
-        this.#stagedFinish = undefined;
-        finish(result);
-      }
       await this.#drainLive();
       await this.port.flush();
       // 空范围也要求起点已提交，检测未入队或绑定前漏写的前缀。

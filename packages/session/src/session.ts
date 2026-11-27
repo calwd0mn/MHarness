@@ -46,18 +46,6 @@ function messageOf(event: SurfaceNode): SessionMessage {
 
 type ReportListenerError = (error: unknown) => void;
 
-/** 暂存批次的持久化结论；待核对时调用方须先恢复存储准入。 */
-export type StagedCommitResult =
-  | { readonly status: "committed"; readonly events: readonly SessionEvent[] }
-  | { readonly status: "rolled-back"; readonly error: unknown }
-  | { readonly status: "pending-reconciliation"; readonly error: unknown };
-
-/** 写入器对暂存批次的持久化结论。 */
-export type StagedPersistenceResult =
-  | { readonly status: "committed" }
-  | { readonly status: "rolled-back"; readonly error: unknown }
-  | { readonly status: "pending-reconciliation"; readonly error: unknown };
-
 type UnionKeys<T> = T extends unknown ? keyof T : never;
 type AppendedEvent<Input extends SessionAppendInput> = Extract<SessionEvent, { type: Input["type"] }>;
 
@@ -109,9 +97,11 @@ export class Session {
   readonly #events: SessionEvent[] = [];
   #toolCalls = new SessionToolCalls();
   readonly #notifications: { "session/event": Notifications<SessionEvent> };
-  #checkpoint?: { readonly flush: (eventCount: number) => Promise<void>; readonly staged?: (events: readonly SessionEvent[], finish: (result: StagedPersistenceResult) => void, beforeSubmit?: () => void) => Promise<StagedPersistenceResult>; readonly enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void };
+  #checkpoint?: {
+    readonly flush: (eventCount: number) => Promise<void>;
+    readonly enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void;
+  };
   #appending = false;
-  #staged = false;
   #surface: SurfaceNode[] = [];
   #messages: SessionMessage[] | undefined = [];
   #replaceGeneration = 0;
@@ -183,12 +173,12 @@ export class Session {
   append<const Input extends SessionAppendInput>(
     candidate: Input & ([UnexpectedAppendFields<NoInfer<Input>>] extends [never] ? unknown : never),
   ): AppendedEvent<Input> {
-    if (this.#appending || this.#staged) throw new Error("会话事件追加不允许重入或与暂存竞争");
+    if (this.#appending) throw new Error("会话事件追加不允许重入");
     this.#appending = true;
     try {
       const event = snapshotSessionEvent(candidate, this.seq, "append");
       if (event.type === "session/end-seed") throw new Error("继承标记只在准备分支时分配");
-      if (event.type === "compaction/prune") throw new Error("修剪标记必须在暂存批次中提交");
+      if (event.type === "compaction/prune") throw new Error("修剪标记必须在批量追加中与对应工具替换成对提交");
       if (event.type === "compaction/end" && this.#events.some((entry) => entry.type === "compaction/end" && entry.data.compactionId === event.data.compactionId)) {
         throw new Error("压缩终态标识已存在");
       }
@@ -202,20 +192,18 @@ export class Session {
     }
   }
 
-  /** 当前是否由暂存批次占用写入位置。 */
-  get stagedOccupied(): boolean { return this.#staged; }
-
   /**
    * 同步校验并接受整个批次，在发布第一条通知前交给绑定的写入器，保留整批落盘边界。
+   * 支持单轨成对提交 `compaction/prune` 与对应 `tool/result` 替换。
    * @param build - 用首序号同步构建连续候选，可引用同批中较早的记录。
    * @returns 已接受的不可变批次。需要持久化确认时由调用方等待 `flush()`。
-   * @throws 空批次、记录或关联无效、修剪标记、追加重入或暂存占用时抛出。
+   * @throws 空批次、记录或关联无效、孤立或不匹配的修剪标记、或追加重入时抛出。
    */
   appendBatch(build: (firstSeq: number) => readonly SessionAppendInput[]): readonly SessionEvent[] {
-    if (this.#appending || this.#staged) throw new Error("会话写入已被占用");
+    if (this.#appending) throw new Error("会话写入已被占用");
     this.#appending = true;
     try {
-      const { draft, events } = this.#prepareBatch(build, false);
+      const { draft, events } = this.#prepareBatch(build);
       this.#installBatch(draft, events);
       this.#checkpoint?.enqueue?.(events, true);
       for (const event of events) this.#notifications["session/event"].emit(event);
@@ -225,48 +213,7 @@ export class Session {
     }
   }
 
-  /**
-   * 同步构建并校验完整候选，再等待持久化结论；待核对时保留占用直到检查点处理。
-   * @param build - 接收批次首序号并返回候选；不得在其中执行异步工作。
-   * @param options - 可选的同步提交前检查与暂存侧异常通知；检查在普通检查点后、暂存端口调用前执行，抛错不视为存储故障。通知仅针对进入暂存交接后的其他抛错，须同步且不抛错。
-   * @returns 已提交事件、确认回滚的原因或待核对原因。
-   * @throws 未绑定暂存写入器、写入竞争、构建、校验（包括前缀或批次中重复的压缩终态 ID）、提交前检查或暂存侧抛错时以原值拒绝。
-   */
-  async commitStaged(build: (firstSeq: number) => readonly SessionAppendInput[], options?: { readonly beforeSubmit?: () => void; readonly onPersistenceError?: (error: unknown) => void }): Promise<StagedCommitResult> {
-    if (this.#appending || this.#staged) throw new Error("会话写入已被占用");
-    const staged = this.#checkpoint?.staged;
-    if (!staged) throw new Error("会话未绑定暂存写入器");
-    this.#staged = true;
-    try {
-      const { draft, events } = this.#prepareBatch(build, true);
-      const finish = (result: StagedPersistenceResult) => {
-        if (result.status === "pending-reconciliation") return;
-        if (result.status === "committed") {
-          this.#installBatch(draft, events);
-          for (const event of events) this.#notifications["session/event"].emit(event);
-        }
-        this.#staged = false;
-      };
-      let guardFailed = false;
-      const beforeSubmit = options?.beforeSubmit && (() => {
-        try { options.beforeSubmit!(); } catch (error) { guardFailed = true; throw error; }
-      });
-      let result: StagedPersistenceResult;
-      try { result = await staged(events, finish, beforeSubmit); }
-      catch (error) {
-        if (!guardFailed) {
-          try { options?.onPersistenceError?.(error); } finally { throw error; }
-        }
-        throw error;
-      }
-      return result.status === "committed" ? { status: "committed", events } : result;
-    } catch (error) {
-      this.#staged = false;
-      throw error;
-    }
-  }
-
-  #prepareBatch(build: (firstSeq: number) => readonly SessionAppendInput[], allowPrune: boolean) {
+  #prepareBatch(build: (firstSeq: number) => readonly SessionAppendInput[]) {
     const draft = new Session({ sessionId: this.header.sessionId, createdAt: this.header.createdAt });
     for (const event of this.#events) draft.#events.push(event);
     draft.#toolCalls = this.#toolCalls.clone();
@@ -281,7 +228,6 @@ export class Session {
     for (const candidate of candidates) {
       const event = snapshotSessionEvent(candidate, draft.seq, "append");
       if (event.type === "session/end-seed") throw new Error("继承标记只在准备分支时分配");
-      if (!allowPrune && event.type === "compaction/prune") throw new Error("修剪标记必须在暂存批次中提交");
       if (event.type === "compaction/end") {
         endIds ??= new Set(this.#events.flatMap((entry) => entry.type === "compaction/end" ? [entry.data.compactionId] : []));
         if (endIds.has(event.data.compactionId)) throw new Error("压缩终态标识已存在");
@@ -421,14 +367,16 @@ export class Session {
   /**
    * 绑定此 Session 的持久化检查点，调用方须在接收新事件前完成绑定。
    * @param checkpoint - 负责确认调用时传入的事件数已提交。
-   * @param staged - 可选的暂存提交能力；结果确认或后续核对后须同步调用 finish，待核对时保留该回调。提供提交前检查时，须在普通检查点后、调用持久化端口前同步执行，中间不得等待，也不得将检查异常报告为存储故障。
    * @param enqueue - 已接受事件须在此同步完整入队，不得抛错；atomic 为 true 时须保留原批次边界。
    * @returns 解除本次绑定的函数。
    * @throws 已有绑定时抛出。
    */
-  bindCheckpoint(checkpoint: (eventCount: number) => Promise<void>, staged?: (events: readonly SessionEvent[], finish: (result: StagedPersistenceResult) => void, beforeSubmit?: () => void) => Promise<StagedPersistenceResult>, enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void): () => void {
+  bindCheckpoint(
+    checkpoint: (eventCount: number) => Promise<void>,
+    enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void,
+  ): () => void {
     if (this.#checkpoint) throw new Error("会话已绑定持久化检查点");
-    const binding = { flush: checkpoint, staged, enqueue };
+    const binding = { flush: checkpoint, enqueue };
     this.#checkpoint = binding;
     return () => {
       if (this.#checkpoint === binding) this.#checkpoint = undefined;

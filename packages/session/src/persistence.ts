@@ -1,5 +1,6 @@
 import type { SessionEvent } from "./events.ts";
-import type { SessionHeader } from "./session.ts";
+import type { SessionProjectionStore } from "./projection.ts";
+import type { Session, SessionHeader } from "./session.ts";
 
 /** 只读访问不争夺写入权；写访问持有会话生命周期内唯一的写入权。 */
 export type SessionAccess = "read" | "write";
@@ -12,11 +13,11 @@ export interface SessionPersistenceCreateOptions {
   readonly signal?: AbortSignal;
 }
 
-/** 创建准备失败但写入权尚待释放，调用方须保留核实函数直至得到终态。 */
-export class SessionCreationCleanupError extends Error {
-  /** @param cause - 创建准备阶段的原始错误。 @param verify - 锁释放后返回 failed，未确认释放时返回 unknown。 */
-  constructor(cause: unknown, readonly verify: () => Promise<"failed" | "unknown">) {
-    super("会话创建准备失败，写入权清理待确认", { cause });
+/** 所有权竞争的范围及可选会话标识，可与其他存储错误区分。 */
+export class OwnershipConflictError extends Error {
+  constructor(readonly scope: "instance" | "session", readonly sessionId?: string) {
+    super(scope === "instance" ? "存储实例已被占用" : `会话写入权已被占用: ${sessionId}`);
+    this.name = "OwnershipConflictError";
   }
 }
 
@@ -27,16 +28,26 @@ export interface SessionPersistenceSnapshot {
   readonly inheritedEventCount: number;
   /** 已提交事件总数，包含继承事件和 seed 标记。 */
   readonly eventCount: number;
-  /** 对应已提交前缀的目录检查点；缺失或无效时不可用于恢复摘要。 */
-  readonly listMetadata?: SessionListMetadata;
+  /** 与事件前缀演进同步的确定性修订标记，用于目录投影新鲜度判定。 */
+  readonly revision: string;
 }
 
-/** 绑定会话及其已提交事件前缀的目录检查点。 */
-export interface SessionListMetadata {
-  readonly blank: boolean;
-  readonly lastPromptAt: number | null;
-  readonly eventCount: number;
-  readonly inheritedEventCount: number;
+/** 将写句柄绑定到活动 Session 时的缓冲与目录投影配置。 */
+export interface SessionHandleBindOptions {
+  /** 后台排空失败时的诊断告警回调。 */
+  readonly onError?: (error: unknown) => void;
+  /** 可选的目录投影存储；提供时按节流策略非阻塞推进检查点。 */
+  readonly projectionStore?: SessionProjectionStore;
+  /** 目录投影写入失败时的诊断告警回调，不阻断权威写入。 */
+  readonly onProjectionError?: (error: unknown) => void;
+  /** 是否在绑定时立即为当前已提交前缀（如分支首次提交）触发一次初始目录投影保存。 */
+  readonly initialCommit?: boolean;
+  /** 写批处理固定窗口毫秒数，默认 200。 */
+  readonly writeWindowMs?: number;
+  /** 目录投影累计已提交事件阈值，默认 200。 */
+  readonly projectionEventThreshold?: number;
+  /** 目录投影最大未保存等待毫秒数，默认 5000。 */
+  readonly projectionTimeThresholdMs?: number;
 }
 
 /** 绑定单个会话的持久化访问；持有者负责关闭句柄。 */
@@ -47,17 +58,10 @@ export interface SessionHandle {
   readonly inheritedEventCount: number;
 
   /**
-   * 核实本句柄首次创建的原写事务已经终止，并在仍属本次尝试时重试清理。
-   * 关闭开始前返回 false；关闭开始后等待关闭结束再核实。关闭后仍可调用，无法确认时返回 false，不影响后续事务。
-   * @returns 原事务确定结束时为 true。
+   * 将当前写句柄绑定到活动 Session，接管其事件缓冲写入、显式检查点排空与非阻塞目录投影节流。
+   * 仅允许对未关闭、未绑定的写句柄调用一次。
    */
-  confirmCreationEnded?(): Promise<boolean>;
-
-  /**
-   * 取得首次创建的独立核实能力；关闭句柄或存储后仍可调用。
-   * @returns 返回异步核实函数：只有身份匹配才为 committed，原事务结束且写入权释放才为 failed，无法确认时为 unknown。
-   */
-  creationVerifier?(): () => Promise<"committed" | "failed" | "unknown">;
+  bind(session: Session, options?: SessionHandleBindOptions): void;
 
   /**
    * 读取同一截点的已提交前缀，不排空待写缓冲。
@@ -70,20 +74,17 @@ export interface SessionHandle {
 
   /**
    * 原子提交连续事件批次；首次非空批次同时提交准备中的 header 和继承数。
-   * 确认整批回滚且仍持有写入权时可重试原批次。结果不确定时实现须先确认事务终止并核对已提交记录；
-   * 无法可靠核对或出现部分匹配、冲突时保持写入阻塞。
    * @param events - 从当前已提交前缀末尾连续排列的完整批次。初始空会话应通过 flush 提交。
    * @returns 整批提交得到确认后兑现。
-   * @throws 只读、已关闭、批次无效、绑定写入器已有待核对批次或提交及核对失败时拒绝。
+   * @throws 只读、已关闭、批次无效或持久化失败时拒绝。
    */
   append(events: readonly SessionEvent[]): Promise<void>;
 
   /**
    * 执行持久性屏障；对准备中的普通空会话显式调用时提交空 header。分支通过首次非空批次提交。
-   * 绑定写入器的普通批次待核对时，经写入器确认该批次，其他缓冲交由会话检查点。
-   * 暂存结果待核对时经同一写入器处理；暂存占位尚未进入核对时拒绝。
+   * 绑定 Session 后会先排空缓冲队列并验证已提交前缀覆盖目标事件数。
    * @returns 屏障成功后兑现，不保证操作系统已将数据刷至物理介质。
-   * @throws 只读、已关闭、暂存占位尚未进入核对、分支尚未提交首批或持久化失败时拒绝。
+   * @throws 只读、已关闭、分支尚未提交首批或持久化失败时拒绝。
    */
   flush(): Promise<void>;
 
@@ -95,14 +96,14 @@ export interface SessionHandle {
   close(): Promise<void>;
 }
 
-/** 会话持久化服务；实现负责写入所有权、已提交视图及提交结果核对。 */
+/** 会话持久化服务；实现负责写入所有权与已提交事件视图。 */
 export abstract class SessionPersistence {
   /**
    * 校验标识并取得写入权，准备 header 和继承数；普通查询在首次提交前不可见。
    * @param header - 新会话元数据。
    * @param options - 继承数与取得写句柄期间的取消信号。
    * @returns 由调用方负责关闭的写句柄。
-   * @throws 标识无效、所有权冲突或取得句柄被取消时拒绝；冲突须可与其他错误区分。准备失败且释放未确认时以 SessionCreationCleanupError 提供核实能力。
+   * @throws 标识无效、所有权冲突（OwnershipConflictError）或取得句柄被取消时拒绝。
    */
   abstract create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle>;
 
@@ -111,7 +112,7 @@ export abstract class SessionPersistence {
    * @param sessionId - 会话标识。
    * @param access - 所需访问模式。
    * @returns 未找到已提交会话时为 undefined，否则为由调用方关闭的句柄。
-   * @throws 标识无效时拒绝，写入权冲突时以可区分的错误拒绝。
+   * @throws 标识无效或写入权冲突（OwnershipConflictError）时拒绝。
    */
   abstract open(sessionId: string, access: SessionAccess): Promise<SessionHandle | undefined>;
 

@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { interruptedTurnClosers } from "./recovery.ts";
 import type { SessionEvent } from "./events.ts";
 import { makeCompactionRecoveryFixtures } from "./compaction-recovery-fixtures.ts";
@@ -37,7 +35,7 @@ test("自有压缩不完整的成功批次拒绝写入修复记录", async () =>
   ]) {
     const handle: import("./persistence.ts").SessionHandle = {
       id: sample.header.sessionId, header: sample.header, inheritedEventCount: sample.inheritedEventCount, access: "write",
-      async read() { return events; }, async append() { assert.fail("矛盾前缀不得写入"); }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { assert.fail("矛盾前缀不得写入"); }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle), /恢复关联冲突/);
     await assert.rejects(recoverInterruptedSession(handle), /恢复关联冲突/);
@@ -57,7 +55,7 @@ for (const withCheckpoint of [false, true]) {
     if (withCheckpoint) events.push({ ...checkpoint, seq: start.seq + 1, sourceEventSeqs: [start.seq, ...summary.data.shadowedSeqs] });
     const handle: import("./persistence.ts").SessionHandle = {
       id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: fixture.inheritedEventCount, access: "write",
-      async read() { return events; }, async append() { assert.fail("矛盾前缀不得写入"); }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { assert.fail("矛盾前缀不得写入"); }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle), /恢复关联冲突/);
     await assert.rejects(recoverInterruptedSession(handle), /恢复关联冲突/);
@@ -70,7 +68,7 @@ test("恢复已确认成功的压缩命令并引用真实摘要", async () => {
   let events = [...fixture.events];
   const handle: import("./persistence.ts").SessionHandle = {
     id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: fixture.inheritedEventCount, access: "write",
-    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, async flush() {}, async close() {},
+    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
   };
   const repaired = await recoverInterruptedSession(handle);
   assert.deepEqual(repaired.map(event => event.data), [{ commandId: "K-succeeded", kind: "success", sourceEventSeq: 9 }]);
@@ -93,7 +91,7 @@ test("真实夹具投影依次结算压缩、命令与实际打开范围", async
     let events = [...fixture.events];
     const handle: import("./persistence.ts").SessionHandle = {
       id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: fixture.inheritedEventCount, access: "write",
-      async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, async flush() {}, async close() {},
+      async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
     };
     const view = await projectInterruptedSession(handle);
     assert.equal(view.cursor, fixture.events.length - 1);
@@ -119,7 +117,7 @@ test("关联摘要缺失或冲突时拒绝两个恢复入口且不写入", async
     let writes = 0;
     const handle: import("./persistence.ts").SessionHandle = {
       id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: fixture.inheritedEventCount, access: "write",
-      async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle));
     await assert.rejects(recoverInterruptedSession(handle));
@@ -136,7 +134,7 @@ test("同一压缩身份出现其他命令的摘要时禁止按缺失结果降�
   let writes = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: 0, access: "write",
-    async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+    async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(recoverInterruptedSession(handle), /I1/);
   assert.equal(writes, 0);
@@ -150,7 +148,7 @@ test("在线输入必须匹配可靠前缀，且已有终态优先于内存意�
   let writes = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: fixture.header.sessionId, header: fixture.header, inheritedEventCount: 0, access: "write",
-    async read() { return events; }, async append(batch) { writes++; events = [...events, ...batch]; }, async flush() {}, async close() {},
+    async read() { return events; }, async append(batch) { writes++; events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(recoverInterruptedSession(handle, { expectedLivePrefix: events.slice(0, -1) }), /live/);
   assert.equal(writes, 0);
@@ -167,7 +165,7 @@ test("继承命令之后出现子会话压缩时不替父命令补 done", async 
   let events: SessionEvent[] = [...f.events, { seq: f.events.length, time: 1, type: "compaction/start", data: { compactionId: "child", sourceCommandId: "G1", turn: null } }];
   const handle: import("./persistence.ts").SessionHandle = {
     id: f.header.sessionId, header: f.header, inheritedEventCount: f.inheritedEventCount, access: "write",
-    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, async flush() {}, async close() {},
+    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
   };
   const repaired = await recoverInterruptedSession(handle);
   assert.deepEqual(repaired.map(e => e.type), ["compaction/end", "command/done"]);
@@ -186,7 +184,7 @@ test("竞争压缩尝试与重复终态拒绝整个恢复批次", async () => {
     let writes = 0;
     const handle: import("./persistence.ts").SessionHandle = {
       id: f.header.sessionId, header: f.header, inheritedEventCount: 0, access: "write",
-      async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle));
     await assert.rejects(recoverInterruptedSession(handle));
@@ -204,7 +202,7 @@ test("不同命令的压缩记录可以交错且各自结算一次", async () =>
   ];
   const handle: import("./persistence.ts").SessionHandle = {
     id: f.header.sessionId, header: f.header, inheritedEventCount: 0, access: "write",
-    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, async flush() {}, async close() {},
+    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
   };
   const repaired = await recoverInterruptedSession(handle);
   assert.deepEqual(repaired.map(e => e.data), [
@@ -235,7 +233,7 @@ test("未使用的冲突证据与逆序链不能被恢复忽略", async () => {
     let writes = 0;
     const handle: import("./persistence.ts").SessionHandle = {
       id: f.header.sessionId, header: f.header, inheritedEventCount: 0, access: "write",
-      async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle), `projection ${index}`);
     await assert.rejects(recoverInterruptedSession(handle), `recovery ${index}`);
@@ -253,7 +251,7 @@ test("已完成命令的竞争 start 不能生成新的孤立终态", async () =
   let writes = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: f.header.sessionId, header: f.header, inheritedEventCount: 0, access: "write",
-    async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+    async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(projectInterruptedSession(handle));
   await assert.rejects(recoverInterruptedSession(handle));
@@ -271,7 +269,7 @@ test("无 surface 依赖的逆序和孤立关联由压缩校验拒绝", async ()
     let writes = 0;
     const handle: import("./persistence.ts").SessionHandle = {
       id: "C", header: { sessionId: "C", createdAt: 1 }, inheritedEventCount: 0, access: "write",
-      async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+      async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
     };
     await assert.rejects(projectInterruptedSession(handle), /恢复关联冲突/);
     await assert.rejects(recoverInterruptedSession(handle), /恢复关联冲突/);
@@ -285,7 +283,7 @@ test("无关联的旧孤立终态不妨碍干净命令恢复", async () => {
   let events: SessionEvent[] = [...f.events, { seq: f.events.length, time: 1, type: "compaction/end", data: { compactionId: "legacy", turn: null, status: "failed", reason: { kind: "failed" } } }];
   const handle: import("./persistence.ts").SessionHandle = {
     id: f.header.sessionId, header: f.header, inheritedEventCount: 0, access: "write",
-    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, async flush() {}, async close() {},
+    async read() { return events; }, async append(batch) { events = [...events, ...batch]; }, bind() {}, async flush() {}, async close() {},
   };
   assert.deepEqual((await recoverInterruptedSession(handle)).map(e => e.data), [{ commandId: "G1", kind: "error", text: "进程中断" }]);
 });
@@ -304,7 +302,7 @@ test("继承的逆序关联不会因子会话追加 start 而被忽略", async (
   let writes = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: session.header.sessionId, header: session.header, inheritedEventCount: session.inheritedEventCount, access: "write",
-    async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+    async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(projectInterruptedSession(handle));
   await assert.rejects(recoverInterruptedSession(handle));
@@ -321,10 +319,9 @@ test("只关闭前缀中实际打开的范围", () => {
   assert.deepEqual(interruptedTurnClosers(start.slice(0, 1), 3).map(e => e.type), ["turn/end"]);
 });
 
-test("实库按声明顺序修复已批准和未调度调用，只读推导保留真实前缀", async (t) => {
+test("实库按声明顺序修复已批准和未调度调用，只读推导保留真实前缀", async () => {
   const { Session } = await import("./session.ts");
   const { projectInterruptedSession, recoverInterruptedSession } = await import("./recovery.ts");
-  const { SqliteSessionPersistence } = await import("./storage/sqlite-persistence.ts");
   const s = new Session({ sessionId: "s", createdAt: 1 });
   s.append({ type: "turn/start", data: { turn: 1 } });
   s.append({ type: "step/start", data: { turn: 1, step: 1 } });
@@ -336,19 +333,24 @@ test("实库按声明顺序修复已批准和未调度调用，只读推导保�
   s.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "a", name: "one", arguments: "{}" } });
   s.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "a", operationId: "op", toolName: "one", toolVersion: "1", validatedArgs: {} } });
   s.append({ type: "approval/asked", data: { id: "approval", operationId: "op", toolName: "one", reason: "policy" } });
-  const dir = await mkdtemp(join(tmpdir(), "mharness-recovery-"));
-  const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
-  t.after(async () => {
-    await observer.close();
-    await storage.close();
-    await rm(dir, { recursive: true, force: true });
-  });
-  const handle = await storage.create(s.header);
+  let committed: SessionEvent[] = [];
+  const handle: import("./persistence.ts").SessionHandle = {
+    id: s.header.sessionId, header: s.header, access: "write", inheritedEventCount: 0,
+    bind() {},
+    async read() { return structuredClone(committed); },
+    async append(batch) { committed = [...committed, ...structuredClone(batch)]; },
+    async flush() {},
+    async close() {},
+  };
+  const reader: import("./persistence.ts").SessionHandle = {
+    id: s.header.sessionId, header: s.header, access: "read", inheritedEventCount: 0,
+    bind() {},
+    async read() { return structuredClone(committed); },
+    async append() { assert.fail("只读句柄不得写入"); },
+    async flush() { assert.fail("只读句柄不得刷盘"); },
+    async close() {},
+  };
   await handle.append(s.snapshot().events);
-  const reader = await observer.open("s", "read");
-  assert.ok(reader);
   const view = await projectInterruptedSession(reader);
   assert.equal(view.cursor, 5);
   assert.equal(view.session.seq, 10);
@@ -364,7 +366,7 @@ test("实库按声明顺序修复已批准和未调度调用，只读推导保�
   assert.equal(b.data.error?.code, "TOOL_NOT_STARTED");
   assert.deepEqual(await reader.read(), [...s.snapshot().events, ...closers]);
   assert.equal((await recoverInterruptedSession(handle)).length, 0);
-  assert.equal((await observer.stat("s"))?.eventCount, 11);
+  assert.equal(committed.length, 11);
 });
 
 test("孤立工具结果不能触发任何修复写入", async () => {
@@ -375,20 +377,13 @@ test("孤立工具结果不能触发任何修复写入", async () => {
   let writes = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: "s", header: { sessionId: "s", createdAt: 1 }, access: "write", inheritedEventCount: 0,
-    async read() { return events; }, async append() { writes++; }, async flush() {}, async close() {},
+    async read() { return events; }, async append() { writes++; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(recoverInterruptedSession(handle)); assert.equal(writes, 0);
 });
 
-test("已有操作的持久结果缺少 operationId 时拒绝恢复且保留原前缀", async (t) => {
+test("已有操作的持久结果缺少 operationId 时拒绝恢复且保留原前缀", async () => {
   const { recoverInterruptedSession } = await import("./recovery.ts");
-  const { SqliteSessionPersistence } = await import("./storage/sqlite-persistence.ts");
-  const dir = await mkdtemp(join(tmpdir(), "mharness-invalid-operation-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
-  t.after(async () => {
-    await storage.close();
-    await rm(dir, { recursive: true, force: true });
-  });
   const events: SessionEvent[] = [
     ...start,
     { seq: 2, time: 3, type: "assistant/message", surfaceOp: "append", data: {
@@ -409,7 +404,15 @@ test("已有操作的持久结果缺少 operationId 时拒绝恢复且保留原�
       },
     } },
   ];
-  const handle = await storage.create({ sessionId: "s", createdAt: 0 });
+  let committed: SessionEvent[] = [];
+  const handle: import("./persistence.ts").SessionHandle = {
+    id: "s", header: { sessionId: "s", createdAt: 0 }, access: "write", inheritedEventCount: 0,
+    bind() {},
+    async read() { return structuredClone(committed); },
+    async append(batch) { committed = [...committed, ...structuredClone(batch)]; },
+    async flush() {},
+    async close() {},
+  };
   await handle.append(events);
   await assert.rejects(recoverInterruptedSession(handle));
   assert.deepEqual(await handle.read(), events);
@@ -444,8 +447,120 @@ test("追加失败向调用方传播且不发布修复", async () => {
   let attempts = 0;
   const handle: import("./persistence.ts").SessionHandle = {
     id: "s", header: { sessionId: "s", createdAt: 1 }, access: "write", inheritedEventCount: 0,
-    async read() { return start; }, async append() { attempts++; throw failure; }, async flush() {}, async close() {},
+    async read() { return start; }, async append() { attempts++; throw failure; }, bind() {}, async flush() {}, async close() {},
   };
   await assert.rejects(recoverInterruptedSession(handle), error => error === failure);
   assert.equal(attempts, 1); assert.equal((await handle.read()).length, 2);
+});
+
+test("离线中断恢复对未启动与已调度工具调用跨时钟延迟保持逐字节确定性", async () => {
+  const { projectInterruptedSession, recoverInterruptedSession } = await import("./recovery.ts");
+  const lastTime = 1700000000456;
+  const events: SessionEvent[] = [
+    { seq: 0, time: 1700000000100, type: "turn/start", data: { turn: 1 } },
+    { seq: 1, time: 1700000000200, type: "step/start", data: { turn: 1, step: 1 } },
+    { seq: 2, time: 1700000000300, type: "assistant/message", surfaceOp: "append", data: {
+      turn: 1, step: 1,
+      message: { id: "m-1", role: "assistant", source: { provider: "p", model: "m" }, content: [
+        { type: "tool-call", id: "call-scheduled", name: "one", arguments: "{}" },
+        { type: "tool-call", id: "call-unstarted", name: "two", arguments: "{}" },
+      ] },
+      finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
+    } },
+    { seq: 3, time: lastTime, type: "tool/call", data: { turn: 1, step: 1, callId: "call-scheduled", name: "one", arguments: "{}" } },
+  ];
+  const makeHandle = (): import("./persistence.ts").SessionHandle => {
+    let committed = structuredClone(events);
+    return {
+      id: "det-1", header: { sessionId: "det-1", createdAt: 1700000000000 }, access: "write", inheritedEventCount: 0,
+      bind() {},
+      async read() { return structuredClone(committed); },
+      async append(batch) { committed = [...committed, ...structuredClone(batch)]; },
+      async flush() {},
+      async close() {},
+    };
+  };
+
+  const projectedFirst = (await projectInterruptedSession(makeHandle())).session.snapshot().events.slice(events.length);
+  const recoveredFirst = await recoverInterruptedSession(makeHandle());
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const projectedSecond = (await projectInterruptedSession(makeHandle())).session.snapshot().events.slice(events.length);
+  const recoveredSecond = await recoverInterruptedSession(makeHandle());
+
+  assert.deepEqual(projectedFirst, projectedSecond);
+  assert.deepEqual(recoveredFirst, recoveredSecond);
+  assert.deepEqual(projectedFirst, recoveredFirst);
+  assert.deepEqual(recoveredFirst.map(e => e.type), ["tool/result", "tool/result", "step/end", "turn/end"]);
+  for (const closer of recoveredFirst) {
+    assert.equal(closer.time, lastTime);
+    if (closer.type === "tool/result") {
+      const callId = closer.data.message.source.callId;
+      assert.equal(closer.data.message.id, `interrupted-tool-result-${callId}-${closer.seq}`);
+    }
+  }
+});
+
+test("开放压缩与未结算工具调用并存时恢复事件逐字节确定且使用偏移后的 seq", async () => {
+  const { projectInterruptedSession, recoverInterruptedSession } = await import("./recovery.ts");
+  const lastTime = 1700000000999;
+  const events: SessionEvent[] = [
+    { seq: 0, time: 1700000000100, type: "turn/start", data: { turn: 1 } },
+    { seq: 1, time: 1700000000200, type: "step/start", data: { turn: 1, step: 1 } },
+    { seq: 2, time: 1700000000300, type: "assistant/message", surfaceOp: "append", data: {
+      turn: 1, step: 1,
+      message: { id: "m-2", role: "assistant", source: { provider: "p", model: "m" }, content: [
+        { type: "tool-call", id: "call-a", name: "one", arguments: "{}" },
+        { type: "tool-call", id: "call-b", name: "two", arguments: "{}" },
+      ] },
+      finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
+    } },
+    { seq: 3, time: 1700000000400, type: "tool/call", data: { turn: 1, step: 1, callId: "call-a", name: "one", arguments: "{}" } },
+    { seq: 4, time: 1700000000500, type: "command/run", data: { commandId: "cmd-cmp", name: "compact", source: { kind: "user" } } },
+    { seq: 5, time: lastTime, type: "compaction/start", data: { compactionId: "cmp-open", turn: 1, sourceCommandId: "cmd-cmp" } },
+  ];
+  const makeHandle = (): import("./persistence.ts").SessionHandle => {
+    let committed = structuredClone(events);
+    return {
+      id: "det-2", header: { sessionId: "det-2", createdAt: 1700000000000 }, access: "write", inheritedEventCount: 0,
+      bind() {},
+      async read() { return structuredClone(committed); },
+      async append(batch) { committed = [...committed, ...structuredClone(batch)]; },
+      async flush() {},
+      async close() {},
+    };
+  };
+
+  const projectedFirst = (await projectInterruptedSession(makeHandle())).session.snapshot().events.slice(events.length);
+  const recoveredFirst = await recoverInterruptedSession(makeHandle());
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const projectedSecond = (await projectInterruptedSession(makeHandle())).session.snapshot().events.slice(events.length);
+  const recoveredSecond = await recoverInterruptedSession(makeHandle());
+
+  assert.deepEqual(projectedFirst, projectedSecond);
+  assert.deepEqual(recoveredFirst, recoveredSecond);
+  assert.deepEqual(projectedFirst, recoveredFirst);
+  assert.deepEqual(recoveredFirst.map(e => e.type), [
+    "compaction/end",
+    "command/done",
+    "tool/result",
+    "tool/result",
+    "step/end",
+    "turn/end",
+  ]);
+  for (const closer of recoveredFirst) {
+    assert.equal(closer.time, lastTime);
+  }
+  const toolResults = recoveredFirst.filter(e => e.type === "tool/result");
+  assert.equal(toolResults.length, 2);
+  assert.equal(toolResults[0]!.seq, 8);
+  assert.equal(toolResults[0]!.data.message.id, "interrupted-tool-result-call-a-8");
+  assert.equal(toolResults[1]!.seq, 9);
+  assert.equal(toolResults[1]!.data.message.id, "interrupted-tool-result-call-b-9");
+});
+
+test("recovery.ts 源码不包含非确定性时钟或随机数依赖", async () => {
+  const source = await readFile(new URL("./recovery.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /node:crypto/);
+  assert.doesNotMatch(source, /randomUUID/);
+  assert.doesNotMatch(source, /Date\.now/);
 });

@@ -1,60 +1,89 @@
-import { SessionCreationCleanupError, type SessionHandle, type SessionPersistence } from "../persistence.ts";
+import type { SessionHandle, SessionPersistence } from "../persistence.ts";
+import type { SessionProjectionStore } from "../projection.ts";
 import type { SessionHeader } from "../session.ts";
 import type { RawSessionHistory } from "./raw-history.ts";
 
-type SessionCreationResult =
+export interface CreatePersistedSessionOptions {
+  /** 句柄释放失败的记录入口。 */
+  readonly reportCloseError?: (error: unknown) => void;
+  /** 可选的目录投影存储；空会话头提交成功后尽力写入初始空白投影。 */
+  readonly projectionStore?: SessionProjectionStore;
+  /** 初始目录投影写入失败的诊断回调，不阻断会话创建。 */
+  readonly onProjectionError?: (error: unknown) => void;
+}
+
+export type SessionCreationResult =
   | { status: "committed" }
-  | { status: "failed"; error: unknown }
-  | { status: "unknown"; error: unknown; verify: () => Promise<"committed" | "failed" | "unknown"> };
+  | { status: "failed"; error: unknown };
+
+const defaultReportCloseError = (error: unknown): void => {
+  console.error("关闭新会话句柄失败", error);
+};
+
+const defaultOnProjectionError = (error: unknown): void => {
+  console.error("写入初始会话目录投影失败", error);
+};
 
 /**
- * 提交空会话头并单独报告句柄释放错误。
+ * 提交空会话头，提交成功后尽力写入初始空白目录投影并隔离关闭错误。
  * @param persistence - 拥有会话存储的服务。
  * @param header - 新会话身份和创建时间。
- * @param reportCloseError - 句柄释放失败的记录入口。
- * @param onPrepared - 取得句柄后、提交前同步通知，用于注册临时目录项。
- * @returns 创建结果。提交报错时释放句柄并核对创建身份；准备失败且写入权未确认释放时也返回未知结果。未知结果携带可独立重试的核实函数。
+ * @param optionsOrReportCloseError - 关闭错误回调，或包含投影存储与错误回调的配置对象。
+ * @returns 空会话头提交成功时返回 committed，准备或提交失败时返回 failed。
  */
 export async function createPersistedSession(
   persistence: SessionPersistence,
   header: SessionHeader,
-  reportCloseError: (error: unknown) => void = (error) => console.error("关闭新会话句柄失败", error),
-  onPrepared: () => void = () => {},
+  optionsOrReportCloseError?: ((error: unknown) => void) | CreatePersistedSessionOptions,
 ): Promise<SessionCreationResult> {
+  const options: CreatePersistedSessionOptions = typeof optionsOrReportCloseError === "function"
+    ? { reportCloseError: optionsOrReportCloseError }
+    : (optionsOrReportCloseError ?? {});
+  const reportCloseError = options.reportCloseError ?? defaultReportCloseError;
+  const onProjectionError = options.onProjectionError ?? defaultOnProjectionError;
+
   let handle: SessionHandle;
   try {
     handle = await persistence.create(header);
   } catch (error) {
-    if (error instanceof SessionCreationCleanupError) {
-      return { status: "unknown", error, verify: error.verify };
-    }
     return { status: "failed", error };
   }
 
-  let flushError: unknown;
-  const verifyCreation = handle.creationVerifier?.();
   try {
-    onPrepared();
-    await handle.flush();
+    try {
+      await handle.flush();
+    } catch (error) {
+      return { status: "failed", error };
+    }
+
+    if (options.projectionStore) {
+      try {
+        await options.projectionStore.put({
+          sessionId: header.sessionId,
+          eventCount: 0,
+          inheritedEventCount: 0,
+          metadata: { blank: true, lastPromptAt: null },
+        });
+      } catch (error) {
+        try {
+          onProjectionError(error);
+        } catch (reportingError) {
+          console.error("报告初始会话目录投影错误失败", reportingError);
+        }
+      }
+    }
     return { status: "committed" };
-  } catch (error) {
-    flushError = error;
   } finally {
     try {
       await handle.close();
     } catch (error) {
-      reportCloseError(error);
+      try {
+        reportCloseError(error);
+      } catch (reportingError) {
+        console.error("报告新会话句柄关闭错误失败", reportingError);
+      }
     }
   }
-
-  const verify = async (): Promise<"committed" | "failed" | "unknown"> => {
-    try { return verifyCreation ? await verifyCreation() : "unknown"; }
-    catch { return "unknown"; }
-  };
-  const result = await verify();
-  if (result === "committed") return { status: "committed" };
-  if (result === "failed") return { status: "failed", error: flushError };
-  return { status: "unknown", error: flushError, verify };
 }
 
 /**
