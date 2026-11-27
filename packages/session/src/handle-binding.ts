@@ -110,6 +110,9 @@ export abstract class ManagedSessionHandle implements SessionHandle {
     if (this.#closed) {
       return Promise.reject(new Error("会话句柄已关闭"));
     }
+    if (this.access !== "write") {
+      return Promise.reject(new Error("只读会话句柄不能刷盘"));
+    }
     if (this.#writer) {
       return this.#writer.flush();
     }

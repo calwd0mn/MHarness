@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     "./contracts": "./src/api/contracts.ts",
-    "./server": "./src/server.ts"
+    "./server": "./src/server.ts",
+    "./testing": "./src/testing/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.contracts.json && tsc -p tsconfig.json"

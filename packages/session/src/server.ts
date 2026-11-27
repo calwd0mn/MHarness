@@ -14,6 +14,16 @@ export { SessionProjectionCoordinator } from "./projection-coordinator.ts";
 export type { SessionProjectionCoordinatorOptions } from "./projection-coordinator.ts";
 export { SessionProjectionStore } from "./projection.ts";
 export type { SessionListMetadata, SessionProjectionRecord } from "./projection.ts";
+export { MemorySessionPersistence, MemorySessionProjectionStore } from "./memory-persistence.ts";
+export {
+  exportSessionJsonl,
+  exportSessionJsonlLines,
+  formatSessionJsonlEvent,
+  formatSessionJsonlHeader,
+  importSessionJsonl,
+  parseSessionJsonl,
+} from "./jsonl.ts";
+export type { ExportSessionJsonlOptions, ParsedSessionJsonl } from "./jsonl.ts";
 export { projectInterruptedSession, recoverInterruptedSession } from "./recovery.ts";
 export { Session, SessionStore as MemorySessionStore } from "./session.ts";
 export { selectForkCut } from "./fork.ts";
