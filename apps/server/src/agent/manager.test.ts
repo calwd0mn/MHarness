@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteSessionPersistence } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { AgentManager } from "./manager.ts";
 import { SessionCommandController } from "../commands.ts";
 
 test("维护任务保留返回值并与 prompt 共用准入", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-maintenance-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 });
   await handle.flush(); await handle.close();
   const manager = new AgentManager(store, async () => {});
@@ -48,14 +49,15 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
   } finally {
     release?.();
     await manager.close();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("继承的用户编号不占用子会话的受理编号", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-inherited-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create(
     { sessionId: "child", createdAt: 1, isSeeded: true, parentSession: "parent" },
     { inheritedEventCount: 1 },
@@ -87,14 +89,15 @@ test("继承的用户编号不占用子会话的受理编号", async () => {
     assert.equal(calls, 1);
   } finally {
     await manager.close();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-test-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 });
   await handle.flush(); await handle.close();
   let calls = 0;
@@ -120,12 +123,13 @@ test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
     assert.deepEqual(await new SessionCommandController(reopened).prompt(request), { accepted: true });
     assert.equal(calls, 1);
     await reopened.close();
-  } finally { release?.(); await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { release?.(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("存储故障在运行结束后仍拒绝新任务，恢复检查点后才开放", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-fault-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   const manager = new AgentManager(store, async ({ session, turn, step, blockStorage }) => {
     session.append({ type: "step/start", data: { turn, step } });
@@ -144,12 +148,13 @@ test("存储故障在运行结束后仍拒绝新任务，恢复检查点后才�
     await agent.recoverStorage();
     assert.equal(agent.storageOpen, true);
     await commands.prompt({ ...request, requestId: "next" }); await agent.waitForIdle();
-  } finally { await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("加载通知同步连接观察，取消等待驱动退出并关闭释放写入权", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-close-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   let stopped = false;
   const manager = new AgentManager(store, async ({ session, turn, step, signal, publish }) => {
@@ -174,21 +179,33 @@ test("加载通知同步连接观察，取消等待驱动退出并关闭释放�
     assert.deepEqual(observations.slice(0, 5), ["event", "event", "event", "start", "chunk"]);
     await manager.close(); assert.equal(stopped, true);
     const next = await store.open("s", "write"); assert.ok(next); await next.close();
-  } finally { await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 
 test("加载失败不发布实例，释放写入权后可再次加载", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-load-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   let fail = true;
   const manager = new AgentManager({
     create: (header, options) => store.create(header, options),
-    open: (id, access) => store.open(id, access),
-    bindWriter: (writer, session, report) => {
-      if (fail) throw new Error("bind failed");
-      store.bindWriter(writer, session, report);
+    open: async (id, access) => {
+      const opened = await store.open(id, access);
+      if (!opened) return undefined;
+      return {
+        id: opened.id, header: opened.header, access: opened.access,
+        inheritedEventCount: opened.inheritedEventCount,
+        bind: (session, options) => {
+          if (fail) throw new Error("bind failed");
+          opened.bind(session, options);
+        },
+        read: (offset, length) => opened.read(offset, length),
+        append: (events) => opened.append(events),
+        flush: () => opened.flush(),
+        close: () => opened.close(),
+      };
     },
   }, async () => {});
   try {
@@ -196,12 +213,13 @@ test("加载失败不发布实例，释放写入权后可再次加载", async ()
     assert.equal(manager.get("s"), undefined);
     fail = false;
     assert.ok(await manager.load("s"));
-  } finally { await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("关闭同时取消所有会话，不等待较慢会话退出", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-close-all-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   for (const id of ["a", "b"]) {
     const handle = await store.create({ sessionId: id, createdAt: 1 });
     await handle.flush();
@@ -230,14 +248,15 @@ test("关闭同时取消所有会话，不等待较慢会话退出", async () =>
   } finally {
     releaseA?.();
     await manager.close();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-repair-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 });
   await handle.flush();
   await handle.close();
@@ -273,14 +292,15 @@ test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async 
   } finally {
     release?.();
     await manager.close();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("关闭等待加载期间汇总句柄释放失败", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-load-close-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   const prepared = await store.create({ sessionId: "s", createdAt: 1 });
   await prepared.flush();
   await prepared.close();
@@ -297,13 +317,13 @@ test("关闭等待加载期间汇总句柄释放失败", async () => {
       return {
         id: handle.id, header: handle.header, access: handle.access,
         inheritedEventCount: handle.inheritedEventCount,
+        bind: () => {},
         read: (offset, length) => handle.read(offset, length),
         append: (events) => handle.append(events),
         flush: () => handle.flush(),
         close: async () => { await handle.close(); throw new Error("close failed"); },
       };
     },
-    bindWriter: () => {},
   }, async () => {});
   try {
     const loading = manager.load("s");
@@ -316,14 +336,15 @@ test("关闭等待加载期间汇总句柄释放失败", async () => {
     assert.ok(await observedLoad instanceof Error);
   } finally {
     unblock?.();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("等待加载时立即观察停止失败，避免未处理拒绝", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-stop-fail-"));
-  const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
   for (const id of ["a", "b"]) {
     const handle = await store.create({ sessionId: id, createdAt: 1 });
     await handle.flush();
@@ -341,10 +362,18 @@ test("等待加载时立即观察停止失败，避免未处理拒绝", async ()
         loadingEntered?.();
         await new Promise<void>((resolve) => { unblockLoad = resolve; });
       }
-      return handle;
-    },
-    bindWriter: (_handle, session) => {
-      session.bindCheckpoint(() => new Promise<void>((_resolve, reject) => { rejectFlush = reject; }));
+      if (!handle) return undefined;
+      return {
+        id: handle.id, header: handle.header, access: handle.access,
+        inheritedEventCount: handle.inheritedEventCount,
+        bind: (session) => {
+          session.bindCheckpoint(() => new Promise<void>((_resolve, reject) => { rejectFlush = reject; }));
+        },
+        read: (offset, length) => handle.read(offset, length),
+        append: (events) => handle.append(events),
+        flush: () => handle.flush(),
+        close: () => handle.close(),
+      };
     },
   }, async () => {});
   try {
@@ -362,7 +391,67 @@ test("等待加载时立即观察停止失败，避免未处理拒绝", async ()
       && error.errors.some((item: unknown) => item instanceof Error && item.message === "flush failed"));
   } finally {
     unblockLoad?.();
-    await store.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentManager 向 handle.bind 透传 projectionStore、onProjectionError 及 initialCommit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-bind-options-"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
+  const seed = await store.create({ sessionId: "parent", createdAt: 1 });
+  await seed.append([
+    { seq: 0, time: 2, type: "turn/start", data: { turn: 1 } },
+    { seq: 1, time: 3, type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+  ]);
+  await seed.close();
+
+  const onProjectionError = (_error: unknown) => {};
+  const recorded: Array<{ sessionId: string; options?: import("@mharness/session/server").SessionHandleBindOptions }> = [];
+  const wrap = (handle: import("@mharness/session/server").SessionHandle): import("@mharness/session/server").SessionHandle => ({
+    id: handle.id,
+    header: handle.header,
+    access: handle.access,
+    inheritedEventCount: handle.inheritedEventCount,
+    bind: (session, options) => {
+      recorded.push({ sessionId: session.header.sessionId, options });
+      handle.bind(session, options);
+    },
+    read: (offset, length) => handle.read(offset, length),
+    append: (events) => handle.append(events),
+    flush: () => handle.flush(),
+    close: () => handle.close(),
+  });
+
+  const manager = new AgentManager({
+    create: async (header, options) => wrap(await store.create(header, options)),
+    open: async (id, access) => {
+      const handle = await store.open(id, access);
+      return handle ? wrap(handle) : undefined;
+    },
+  }, async () => {}, { projectionStore: db.projectionStore, onProjectionError });
+
+  try {
+    await manager.load("parent");
+    await manager.initializeFork(
+      { sessionId: "child", createdAt: 10, isSeeded: true, parentSession: "parent" },
+      async () => manager.readForkSource("parent"),
+    );
+
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded[0]?.sessionId, "parent");
+    assert.equal(recorded[0]?.options?.projectionStore, db.projectionStore);
+    assert.equal(recorded[0]?.options?.onProjectionError, onProjectionError);
+    assert.equal(recorded[0]?.options?.initialCommit, false);
+
+    assert.equal(recorded[1]?.sessionId, "child");
+    assert.equal(recorded[1]?.options?.projectionStore, db.projectionStore);
+    assert.equal(recorded[1]?.options?.onProjectionError, onProjectionError);
+    assert.equal(recorded[1]?.options?.initialCommit, true);
+  } finally {
+    await manager.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

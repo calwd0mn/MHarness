@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
-import { Session, SqliteSessionPersistence, recoverInterruptedSession } from "@mharness/session/server";
+import { Session, recoverInterruptedSession } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,7 +108,8 @@ test("同步和异步普通异常都安全结算并阻止后续调用", async ()
 test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止续答", async (t) => {
   for (const phase of ["approval", "running"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "mharness-batch-"));
-    const store = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+    const db = await openTestSqlite(join(dir, "events.sqlite"));
+    const store = db.persistence;
     const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
     let entered!: () => void;
     const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -139,7 +141,7 @@ test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止�
       const reader = await store.open("s", "read"); assert.ok(reader);
       assert.equal((await reader.read()).filter((e) => e.type === "tool/result").length, 2);
       await reader.close();
-    } finally { release(); await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+    } finally { release(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
   }
 });
 
@@ -219,7 +221,8 @@ test("正文前检查点失败阻止正文并按声明顺序补齐结果", async
 
 test("真实 Agent 在工具检查点等待期间取消不会执行正文", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-checkpoint-"));
-  const store = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   let release!: () => void; const waiting = new Promise<void>((resolve) => { release = resolve; });
   let entered!: () => void; const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -239,7 +242,7 @@ test("真实 Agent 在工具检查点等待期间取消不会执行正文", asyn
     await started; const agent = manager.get("s"); assert.ok(agent); await commands.cancel("s"); release(); await agent.waitForIdle();
     assert.equal(executions, 0); assert.equal(requests, 1);
     assert.equal(agent.session.snapshot().events.find((e) => e.type === "tool/result")?.data.error?.code, "ABORTED_BEFORE_DISPATCH");
-  } finally { release(); await manager.close(); await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { release(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("stop 结束但携带调用时以协议错误结算且不派发", async () => {
@@ -281,8 +284,10 @@ test("审批 asked 与 decided 检查点失败关闭存储准入，渠道失败�
 
 test("审批等待的真实持久前缀在重启恢复时按结果未知结算", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-batch-recovery-"));
-  const store = new SqliteSessionPersistence(join(dir, "live.sqlite"));
-  const recoveryStore = new SqliteSessionPersistence(join(dir, "recovery.sqlite"));
+  const db = await openTestSqlite(join(dir, "live.sqlite"));
+  const store = db.persistence;
+  const recoveryDb = await openTestSqlite(join(dir, "recovery.sqlite"));
+  const recoveryStore = recoveryDb.persistence;
   const initial = await store.create({ sessionId: "s", createdAt: 1 }); await initial.flush(); await initial.close();
   let entered!: () => void; const started = new Promise<void>((resolve) => { entered = resolve; });
   let release!: () => void; const waiting = new Promise<void>((resolve) => { release = resolve; });
@@ -300,7 +305,7 @@ test("审批等待的真实持久前缀在重启恢复时按结果未知结算",
     const repaired = await recoverInterruptedSession(recovery);
     assert.equal(repaired.find((e) => e.type === "tool/result")?.data.error?.code, "TOOL_OUTCOME_UNKNOWN");
     assert.equal(executions, 0); await recovery.close();
-  } finally { await new SessionCommandController(manager).cancel("s"); release(); await manager.close(); await store.close(); await recoveryStore.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await new SessionCommandController(manager).cancel("s"); release(); await manager.close(); await db.close(); await recoveryDb.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 

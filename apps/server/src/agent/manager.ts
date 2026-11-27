@@ -1,12 +1,26 @@
-import { recoverInterruptedSession, Session, MemorySessionStore, type SessionHeader, type SessionHandle, type SessionPersistence } from "@mharness/session/server";
+import {
+  recoverInterruptedSession,
+  Session,
+  MemorySessionStore,
+  type SessionHeader,
+  type SessionHandle,
+  type SessionPersistence,
+  type SessionProjectionStore,
+} from "@mharness/session/server";
 import { AgentError, ReActAgent, type RunTurn } from "./react-agent.ts";
 
 type Event = ReturnType<Session["snapshot"]>["events"][number];
 type ForkHeader = Extract<SessionHeader, { isSeeded: true }>;
-type Persistence = Pick<SessionPersistence, "open" | "create"> & {
-  bindWriter(handle: SessionHandle, session: Session, reportError?: (error: unknown) => void): void;
-};
+type Persistence = Pick<SessionPersistence, "open" | "create">;
 type Entry = { agent: ReActAgent; handle: SessionHandle };
+
+/** `AgentManager` 可选装配项，用于向写句柄透传非阻塞目录投影存储与告警回调。 */
+export interface AgentManagerOptions {
+  /** 可选的会话目录投影存储。 */
+  readonly projectionStore?: SessionProjectionStore;
+  /** 目录投影写入失败时的诊断回调。 */
+  readonly onProjectionError?: (error: unknown) => void;
+}
 
 /** 合并同会话并发加载并持有写入权，直到管理器显式关闭。 */
 export class AgentManager {
@@ -15,13 +29,23 @@ export class AgentManager {
   readonly #listeners = new Set<(agent: ReActAgent) => void>();
   readonly #sessions = new MemorySessionStore();
   readonly #lifetime = new AbortController();
+  readonly #projectionStore?: SessionProjectionStore;
+  readonly #onProjectionError?: (error: unknown) => void;
   #closing?: Promise<void>;
   /**
    * 创建会话运行对象管理器。
-   * @param persistence - 提供写句柄及其写入器绑定的存储。
+   * @param persistence - 提供会话写句柄打开与创建的存储。
    * @param runTurn - 接管每个已受理 Turn 的驱动。
+   * @param options - 可选的目录投影存储及错误告警回调。
    */
-  constructor(private readonly persistence: Persistence, private readonly runTurn: RunTurn) {}
+  constructor(
+    private readonly persistence: Persistence,
+    private readonly runTurn: RunTurn,
+    options?: AgentManagerOptions,
+  ) {
+    this.#projectionStore = options?.projectionStore;
+    this.#onProjectionError = options?.onProjectionError;
+  }
   /**
    * 只查询已加载实例，不触发存储读取或加载。
    * @param sessionId - 会话标识。
@@ -110,7 +134,7 @@ export class AgentManager {
       signal.throwIfAborted();
       await handle.append(session.snapshot().events);
       agent = new ReActAgent(session, this.runTurn, handle);
-      this.#bindWriter(handle, agent);
+      this.#bindWriter(handle, agent, true);
       // append 一旦确认，对应分支已存在；关闭中的 Agent 在交给观察者前封住任务准入。
       const closing = signal.aborted;
       if (closing) agent.beginStop();
@@ -140,8 +164,16 @@ export class AgentManager {
       return agent;
     } catch (error) { await handle.close(); throw error; }
   }
-  #bindWriter(handle: SessionHandle, agent: ReActAgent): void {
-    this.persistence.bindWriter(handle, agent.session, (error) => { agent.blockStorage(error); console.error("会话后台写入失败", error); });
+  #bindWriter(handle: SessionHandle, agent: ReActAgent, initialCommit = false): void {
+    handle.bind(agent.session, {
+      onError: (error) => {
+        agent.blockStorage(error);
+        console.error("会话后台写入失败", error);
+      },
+      ...(this.#projectionStore ? { projectionStore: this.#projectionStore } : {}),
+      ...(this.#onProjectionError ? { onProjectionError: this.#onProjectionError } : {}),
+      initialCommit,
+    });
   }
   #notifyLoaded(agent: ReActAgent): void {
     for (const listener of [...this.#listeners]) { try { listener(agent); } catch (error) { console.error("Agent 加载监听失败", error); } }

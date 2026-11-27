@@ -3,7 +3,8 @@ import { createServer } from "node:http";
 import Ajv2020 from "ajv/dist/2020.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -176,7 +177,8 @@ test("MCP 结果契约、工具失败及协议和传输失败分别结算", asyn
 
 test("真实 Agent 与 SQLite 持久化 MCP 操作和结果", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-mcp-"));
-  const store = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const store = db.persistence;
   const initial = await store.create({ sessionId: "s", createdAt: 1 }); await initial.flush(); await initial.close();
   const server = await startMockMcp(0);
   const registry = new ToolRegistry();
@@ -198,7 +200,7 @@ test("真实 Agent 与 SQLite 持久化 MCP 操作和结果", async () => {
     assert.equal(result.data.operationId, operation.data.operationId);
     assert.equal(JSON.stringify(result).includes('"value"'), false);
     assert.deepEqual(server.effects(), ["stored"]);
-  } finally { await manager.close(); await store.close(); await connection.close(); await server.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await manager.close(); await db.close(); await connection.close(); await server.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("工具目录分页及注册失败不留下部分工具", async () => {

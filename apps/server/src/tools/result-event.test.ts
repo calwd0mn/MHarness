@@ -7,7 +7,8 @@ import { z } from "zod";
 import { ToolRegistry, defineLocalTool } from "./registry.ts";
 import { defineLocalToolOutput, normalizeLocalToolResult, normalizeToolError } from "./result.ts";
 import { followFrameSchema, rawSessionEventFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { rebuildRequestContext } from "../agent/request-context.ts";
 import { appendToolResult } from "./result-event.ts";
 
@@ -27,14 +28,15 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
   const dir = await mkdtemp(join(tmpdir(), "tool-projection-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const db = await openTestSqlite(path);
+  const storage = db.persistence;
   const session = new Session({ sessionId: "s", createdAt: 0 });
   let events: ReturnType<Session["snapshot"]>["events"];
   let renders = 0;
   try {
     const handle = await storage.create(session.header);
     await handle.flush();
-    storage.bindWriter(handle, session);
+    handle.bind(session);
     session.append({ type: "request/header", data: { reason: "initial", header: { config: { provider: "p", model: "m" } } } });
     const registry = new ToolRegistry();
     registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({}), timeoutMs: 1000, sideEffect: "read-only",
@@ -84,8 +86,9 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
     assert.doesNotMatch(JSON.stringify(rebuildRequestContext(session).input), /"ui"/);
     rawSessionHistorySchema.parse({ sessionId: "s", inheritedEventCount: 0, cursor: events.length - 1, records: events.map((event) => ({ type: "event", event })) });
     await handle.close();
-  } finally { await storage.close(); }
-  const reopened = new SqliteSessionPersistence(path);
+  } finally { await db.close(); }
+  const reopenedDb = await openTestSqlite(path);
+  const reopened = reopenedDb.persistence;
   try {
     const handle = await reopened.open("s", "read");
     assert.ok(handle);
@@ -94,7 +97,7 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
     assert.deepEqual(restored.deriveMessages(), session.deriveMessages());
     assert.equal(renders, 1);
     await handle.close();
-  } finally { await reopened.close(); }
+  } finally { await reopenedDb.close(); }
 });
 
 

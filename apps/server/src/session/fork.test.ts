@@ -40,6 +40,7 @@ function fakeStorage(options: { failRead?: boolean; failCommit?: boolean; holdCr
       assert.equal(access, "read");
       return {
         id, header: { sessionId: id, createdAt: 1 }, inheritedEventCount: 0, access,
+        bind() { assert.fail("父日志被绑定"); },
         async read() { trace.push("read-parent"); if (options.failRead) throw new Error("read failure"); return parent; },
         async append() { assert.fail("父日志被追加"); },
         async flush() { assert.fail("父日志被刷新"); },
@@ -57,6 +58,10 @@ function fakeStorage(options: { failRead?: boolean; failCommit?: boolean; holdCr
       if (options.holdCreate) await continueCreate.promise;
       return {
         id: childId, header, inheritedEventCount: 3, access: "write",
+        bind(session: Session) {
+          trace.push("bind-child");
+          session.on("session/event", (event) => trace.push(`queued:${event.seq}`));
+        },
         async read() { return childBatch; },
         async append(events) {
           trace.push("append-child");
@@ -69,10 +74,6 @@ function fakeStorage(options: { failRead?: boolean; failCommit?: boolean; holdCr
         async flush() { assert.fail("初始化不能 flush 空 header"); },
         async close() { trace.push("close-child"); },
       };
-    },
-    bindWriter(_handle: SessionHandle, session: Session) {
-      trace.push("bind-child");
-      session.on("session/event", (event) => trace.push(`queued:${event.seq}`));
     },
   };
   return { port, trace, taken, continueCreate, commitEntered, continueCommit, parent,
@@ -260,12 +261,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SqliteSessionPersistence } from "@mharness/session/server";
+import { openTestSqlite, type TestSqliteContext } from "../test-support/sqlite.ts";
 
 test("SQLite 首批拒绝标记时回滚子 header 和 seed，释放子写入权", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-fork-rollback-"));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
   const db = new DatabaseSync(path);
   const agents = new AgentManager(storage, async () => {});
   try {
@@ -294,7 +296,7 @@ test("SQLite 首批拒绝标记时回滚子 header 和 seed，释放子写入权
   } finally {
     db.close();
     await agents.close();
-    await storage.close();
+    await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -303,10 +305,11 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dir = await mkdtemp(join(tmpdir(), "mharness-fork-reopen-"));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
   const db = new DatabaseSync(path);
   const agents = new AgentManager(storage, async () => {});
-  let reopened: SqliteSessionPersistence | undefined;
+  let reopenedCtx: TestSqliteContext | undefined;
   let after: AgentManager | undefined;
   let parentWriteRejected = false;
   try {
@@ -349,9 +352,10 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
     assert.deepEqual(grandchild.snapshot().events.filter((event) => event.type === "session/end-seed").map((event) => event.seq), [3, 4]);
     await assert.rejects(agents.close(), (error: unknown) => error instanceof AggregateError
       && error.errors.some((item: unknown) => item instanceof Error && item.message.includes("父尾部未提交")));
-    await storage.close();
+    await storageCtx.close();
 
-    reopened = new SqliteSessionPersistence(path);
+    reopenedCtx = await openTestSqlite(path);
+    const reopened = reopenedCtx.persistence;
     after = new AgentManager(reopened, async () => {});
     assert.equal((await reopened.stat("parent"))?.eventCount, 2);
     for (const original of [child, grandchild]) {
@@ -364,11 +368,11 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
     }
   } finally {
     await after?.close();
-    await reopened?.close();
+    await reopenedCtx?.close();
     db.close();
     if (parentWriteRejected) await agents.close().catch(() => {});
     else await agents.close();
-    await storage.close();
+    await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -398,10 +402,12 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   const cleanups = forkTestCleanups(t, dir);
   const path = join(dir, "events.sqlite");
   const fixture = makeCompactionRecoveryFixtures().settledWithoutDone.succeeded;
-  const storage = new SqliteSessionPersistence(path);
-  cleanups.push(() => storage.close());
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
-  cleanups.push(() => observer.close());
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
+  cleanups.push(() => storageCtx.close());
+  const observerCtx = await openTestSqlite(path, { readOnly: true });
+  const observer = observerCtx.persistence;
+  cleanups.push(() => observerCtx.close());
   let turns = 0;
   const driver = async () => { turns++; assert.fail("恢复与 fork 不应执行 Turn"); };
   const agents = new AgentManager(storage, driver);
@@ -459,8 +465,8 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   assert.deepEqual(await childReader.read(), expectedChildEvents);
   assert.deepEqual(child.session.deriveSurfaceNodes(), surface);
   assert.deepEqual(child.session.deriveMessages(), expectedMessages);
-  await childReader.close(); await parentReader.close(); await observer.close();
-  await agents.close(); await storage.close();
+  await childReader.close(); await parentReader.close(); await observerCtx.close();
+  await agents.close(); await storageCtx.close();
 
   const app = await createEventSessionApp(path, false, driver);
   try {
@@ -475,8 +481,9 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
     assert.deepEqual(rawSessionHistorySchema.parse(parentResponse.json()).records.map(record => record.event), parentEvents);
   } finally { await app.close(); }
 
-  const reopened = new SqliteSessionPersistence(path);
-  cleanups.push(() => reopened.close());
+  const reopenedCtx = await openTestSqlite(path);
+  const reopened = reopenedCtx.persistence;
+  cleanups.push(() => reopenedCtx.close());
   const after = new AgentManager(reopened, driver);
   cleanups.push(() => after.close());
   const recovered = await after.load(childId);
@@ -529,10 +536,12 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
   ];
   let turns = 0;
   const driver = async () => { turns++; assert.fail("恢复与 fork 不应执行 Turn"); };
-  const storage = new SqliteSessionPersistence(path);
-  cleanups.push(() => storage.close());
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
-  cleanups.push(() => observer.close());
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
+  cleanups.push(() => storageCtx.close());
+  const observerCtx = await openTestSqlite(path, { readOnly: true });
+  const observer = observerCtx.persistence;
+  cleanups.push(() => observerCtx.close());
   const agents = new AgentManager(storage, driver);
   cleanups.push(() => agents.close());
   const children: { id: string; parentId: string; inherited: number; expected: readonly Event[]; parentTail: readonly { type: string; data: object }[]; parentEvents: readonly Event[] }[] = [];
@@ -568,7 +577,7 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
       children.push({ id, parentId: fixture.header.sessionId, inherited: cut, expected, parentTail, parentEvents: fixture.events });
     } finally { await parentReader.close(); }
   }
-  await observer.close(); await agents.close(); await storage.close();
+  await observerCtx.close(); await agents.close(); await storageCtx.close();
 
   const app = await createEventSessionApp(path, false, driver);
   try {
@@ -588,8 +597,9 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
     }
   } finally { await app.close(); }
 
-  const reopened = new SqliteSessionPersistence(path);
-  cleanups.push(() => reopened.close());
+  const reopenedCtx = await openTestSqlite(path);
+  const reopened = reopenedCtx.persistence;
+  cleanups.push(() => reopenedCtx.close());
   const after = new AgentManager(reopened, driver);
   cleanups.push(() => after.close());
   for (const child of children) {

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import type { SessionEvent } from "../../../../packages/session/src/events.ts";
 import { Session } from "../../../../packages/session/src/session.ts";
 import { SessionWriter } from "../../../../packages/session/src/writer.ts";
-import { SqliteSessionPersistence } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
 function setup() {
   const session = new Session({ sessionId: "writer-test", createdAt: 0 });
@@ -125,7 +125,7 @@ test("后台失败保留原批且停止自动写入，显式检查点按序重�
       if (attempts.length === 1) throw failure;
       await port.append(events);
     },
-  }, (error) => reports.push(error));
+  }, { onError: (error) => { reports.push(error); } });
 
   session.append({ type: "step/start", data: { turn: 1, step: 1 } });
   t.mock.timers.tick(200);
@@ -183,9 +183,10 @@ test("SQLite 只读取已提交的严格范围，读取不会排空在线尾部"
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dir = await mkdtemp(join(tmpdir(), "mharness-prefix-"));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
   t.after(async () => {
-    await storage.close();
+    await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   });
   const session = new Session({ sessionId: "s", createdAt: 0 });
@@ -195,11 +196,12 @@ test("SQLite 只读取已提交的严格范围，读取不会排空在线尾部"
   }
   const writer = await storage.create(session.header);
   await writer.append(session.snapshot().events);
-  storage.bindWriter(writer, session);
+  writer.bind(session);
   session.append({ type: "turn/start", data: { turn: 5 } });
   session.append({ type: "step/start", data: { turn: 5, step: 1 } });
 
-  const observer = new SqliteSessionPersistence(path, { readOnly: true });
+  const observerCtx = await openTestSqlite(path, { readOnly: true });
+  const observer = observerCtx.persistence;
   try {
     const reader = await observer.open("s", "read");
     assert.ok(reader);
@@ -213,7 +215,7 @@ test("SQLite 只读取已提交的严格范围，读取不会排空在线尾部"
     await session.flush();
     assert.deepEqual(await reader.read(), session.snapshot().events);
   } finally {
-    await observer.close();
+    await observerCtx.close();
   }
 });
 
@@ -221,11 +223,12 @@ test("统一 flush 汇总两个失败并提交第三个会话，关闭失败后�
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dir = await mkdtemp(join(tmpdir(), "mharness-flush-"));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
   const injection = new DatabaseSync(path);
   t.after(async () => {
     injection.close();
-    await storage.close();
+    await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   });
   const handles = [];
@@ -233,7 +236,7 @@ test("统一 flush 汇总两个失败并提交第三个会话，关闭失败后�
     const session = new Session({ sessionId, createdAt: 0 });
     const handle = await storage.create(session.header);
     await handle.flush();
-    storage.bindWriter(handle, session);
+    handle.bind(session);
     session.append({ type: "turn/start", data: { turn: 1 } });
     handles.push(handle);
   }
@@ -274,9 +277,10 @@ test("受理事件跨批写入，重开后可从自有用户消息恢复请求�
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dir = await mkdtemp(join(tmpdir(), "mharness-accepted-"));
   const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const storageCtx = await openTestSqlite(path);
+  const storage = storageCtx.persistence;
   t.after(async () => {
-    await storage.close();
+    await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -295,7 +299,7 @@ test("受理事件跨批写入，重开后可从自有用户消息恢复请求�
 
   const handle = await storage.create(child.header, { inheritedEventCount: child.inheritedEventCount });
   await handle.append(child.snapshot().events);
-  storage.bindWriter(handle, child);
+  handle.bind(child);
   child.append({ type: "turn/start", data: { turn: 2 } });
   child.append({ type: "step/start", data: { turn: 2, step: 1 } });
   t.mock.timers.tick(200);
@@ -305,9 +309,10 @@ test("受理事件跨批写入，重开后可从自有用户消息恢复请求�
     id: "child-message", role: "user", source: { kind: "user" }, turn: 2,
     requestId: "child-request", content: [{ type: "text", text: "当前消息" }],
   } });
-  await storage.close();
+  await storageCtx.close();
 
-  const reopened = new SqliteSessionPersistence(path, { readOnly: true });
+  const reopenedCtx = await openTestSqlite(path, { readOnly: true });
+  const reopened = reopenedCtx.persistence;
   try {
     const reader = await reopened.open("child", "read");
     assert.ok(reader);
@@ -318,6 +323,6 @@ test("受理事件跨批写入，重开后可从自有用户消息恢复请求�
       event.type === "user/message" && "requestId" in event.data ? [event.data.requestId] : [],
     ), ["child-request"]);
   } finally {
-    await reopened.close();
+    await reopenedCtx.close();
   }
 });

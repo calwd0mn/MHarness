@@ -37,6 +37,9 @@ importers:
       '@mharness/session':
         specifier: workspace:*
         version: link:../../packages/session
+      '@mharness/session-sqlite':
+        specifier: workspace:*
+        version: link:../../packages/session-sqlite
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
         version: 1.32.2(zod@4.6.7)
@@ -99,6 +102,16 @@ importers:
       zod:
         specifier: ^4.0.0
         version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.2
+
+  packages/session-sqlite:
+    dependencies:
+      '@mharness/session':
+        specifier: workspace:*
+        version: link:../session
     devDependencies:
       '@types/node':
         specifier: ^24.0.0

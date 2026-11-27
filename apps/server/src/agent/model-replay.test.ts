@@ -7,7 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SessionCommandController } from "../commands.ts";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { createMockAdapter } from "../model/providers/mock.ts";
 import { LlmError, type ModelRequest } from "../model/adapter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
@@ -51,7 +52,8 @@ test("同一 SQLite 会话混存旧分片和统一内容块，重开后按正式
     { chunk: { type: "finish", reason: { kind: "stop" } } },
   ]) });
   const drive = createModelTurnDriver({ runtime, config: () => route, systemPrompt: () => "" });
-  const store = new SqliteSessionPersistence(path);
+  const db = await openTestSqlite(path);
+  const store = db.persistence;
   let expectedEvents: ReturnType<Session["snapshot"]>["events"];
   const manager = new AgentManager(store, drive);
   try {
@@ -66,10 +68,11 @@ test("同一 SQLite 会话混存旧分片和统一内容块，重开后按正式
     await agent.waitForIdle();
     expectedEvents = agent.session.snapshot().events;
   } finally {
-    try { await manager.close(); } finally { await store.close(); }
+    try { await manager.close(); } finally { await db.close(); }
   }
 
-  const reopened = new SqliteSessionPersistence(path, { readOnly: true });
+  const reopenedDb = await openTestSqlite(path, { readOnly: true });
+  const reopened = reopenedDb.persistence;
   try {
     const reader = await reopened.open(session.header.sessionId, "read");
     assert.ok(reader);
@@ -90,7 +93,7 @@ test("同一 SQLite 会话混存旧分片和统一内容块，重开后按正式
       { role: "assistant", text: "新回答" },
     ]);
     await reader.close();
-  } finally { await reopened.close(); }
+  } finally { await reopenedDb.close(); }
 });
 
 test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
@@ -111,7 +114,8 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     modelInfo: { defaultMaxTokens: 128, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" },
   };
   const runtime = new LlmRuntime({ mock: adapter });
-  let store = new SqliteSessionPersistence(path);
+  let db = await openTestSqlite(path);
+  let store = db.persistence;
   try {
     const handle = await store.create({ sessionId: "s", createdAt: 1 });
     const session = new Session(handle.header);
@@ -165,14 +169,15 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     await run(5);
     await session.flush();
     await handle.close();
-    await store.close();
+    await db.close();
 
-    store = new SqliteSessionPersistence(path);
+    db = await openTestSqlite(path);
+    store = db.persistence;
     const resumedHandle = await store.open("s", "write");
     assert.ok(resumedHandle);
     const priorEvents = await resumedHandle.read();
     const resumed = new Session(resumedHandle.header, { seed: { kind: "restore", events: priorEvents, inheritedEventCount: 0 } });
-    store.bindWriter(resumedHandle, resumed);
+    resumedHandle.bind(resumed);
     await drive({ session: resumed, turn: 6, step: 1, signal: new AbortController().signal,
       publish: () => {}, blockStorage: () => assert.fail("检查点失败") });
     await resumed.flush();
@@ -216,7 +221,7 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     }
     await read.close();
   } finally {
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -225,12 +230,14 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
   const dir = await mkdtemp(join(tmpdir(), "model-crash-"));
   const path = join(dir, "sessions.sqlite");
   const crash = `
-    import { Session, SqliteSessionPersistence } from "@mharness/session/server";
-    const store = new SqliteSessionPersistence(process.argv[1]);
+    import { Session } from "@mharness/session/server";
+    import { SqliteSessionDatabase, SqliteSessionPersistence } from "@mharness/session-sqlite";
+    const db = await SqliteSessionDatabase.open(process.argv[1]);
+    const store = new SqliteSessionPersistence(db);
     const handle = await store.create({ sessionId: "s", createdAt: 1 });
     await handle.flush();
     const session = new Session(handle.header);
-    store.bindWriter(handle, session);
+    handle.bind(session);
     session.append({ type: "turn/start", data: { turn: 1 } });
     session.append({ type: "step/start", data: { turn: 1, step: 1 } });
     session.append({ type: "user/message", surfaceOp: "append", data: {
@@ -244,7 +251,8 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
     process.exit(0);
   `;
   await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", crash, path]);
-  const store = new SqliteSessionPersistence(path);
+  const db = await openTestSqlite(path);
+  const store = db.persistence;
   try {
     let calls = 0;
     const manager = new AgentManager(store, async () => { calls++; });
@@ -260,7 +268,7 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
     await read.close();
     assert.equal(calls, 0);
   } finally {
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -269,7 +277,8 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
 test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次", async () => {
   const dir = await mkdtemp(join(tmpdir(), "model-fault-"));
   const path = join(dir, "sessions.sqlite");
-  const store = new SqliteSessionPersistence(path);
+  const sqlite = await openTestSqlite(path);
+  const store = sqlite.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 });
   await handle.flush();
   await handle.close();
@@ -305,7 +314,7 @@ test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次"
     db.exec("DROP TRIGGER IF EXISTS reject_events");
     db.close();
     await manager.close();
-    await store.close();
+    await sqlite.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -319,7 +328,8 @@ test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次"
 test("取消与截断后保留正式工具配对，重放流不重复派生消息", async () => {
   const dir = await mkdtemp(join(tmpdir(), "model-context-"));
   const path = join(dir, "sessions.sqlite");
-  let store = new SqliteSessionPersistence(path);
+  let db = await openTestSqlite(path);
+  let store = db.persistence;
   const created = await store.create({ sessionId: "s", createdAt: 1 });
   await created.flush();
   await created.close();
@@ -380,8 +390,9 @@ test("取消与截断后保留正式工具配对，重放流不重复派生消�
       { role: "user", text: "问题2" }, { role: "user", text: "问题3" }, { role: "user", text: "问题4" }, { role: "user", text: "问题5" },
     ]);
     await manager.close();
-    await store.close();
-    store = new SqliteSessionPersistence(path);
+    await db.close();
+    db = await openTestSqlite(path);
+    store = db.persistence;
     const read = await store.open("s", "read");
     assert.ok(read);
     const events = await read.read();
@@ -451,7 +462,7 @@ test("取消与截断后保留正式工具配对，重放流不重复派生消�
   } finally {
     Date.now = realNow;
     await manager.close();
-    await store.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -460,7 +471,8 @@ test("同一步超限重试的两个 SQLite 前缀分别重建实际请求", asy
   const dir = await mkdtemp(join(tmpdir(), "model-overflow-replay-")); const path = join(dir, "sessions.sqlite");
   const requests: ModelRequest[] = [];
   const adapter = { ...createMockAdapter((request) => { requests.push(structuredClone(request)); if (requests.length === 1) throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); return [{ chunk: { type: "text", delta: "完成" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }]; }), modelInfo: { defaultMaxTokens: 128 } };
-  let store = new SqliteSessionPersistence(path);
+  let db = await openTestSqlite(path);
+  let store = db.persistence;
   const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: adapter }), config: () => ({ provider: "mock", model: "m", params: { temperature: 0.4 } }), systemPrompt: () => "系统", tools: () => [{ name: "t", inputSchema: { type: "object" } }],
     recoverOverflow: async ({ session }) => {
       const user = session.snapshot().events.find((event) => event.type === "user/message"); assert.ok(user);
@@ -472,8 +484,8 @@ test("同一步超限重试的两个 SQLite 前缀分别重建实际请求", asy
     const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
     const manager = new AgentManager(store, driver); const commands = new SessionCommandController(manager);
     await commands.prompt({ sessionId: "s", requestId: "r", content: [{ type: "text", text: "原文" }] });
-    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle(); await agent.session.flush(); await manager.close(); await store.close();
-    store = new SqliteSessionPersistence(path); const read = await store.open("s", "read"); assert.ok(read); const events = await read.read();
+    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle(); await agent.session.flush(); await manager.close(); await db.close();
+    db = await openTestSqlite(path); store = db.persistence; const read = await store.open("s", "read"); assert.ok(read); const events = await read.read();
     const settlements = events.filter((event) => event.type === "assistant/attempt" || event.type === "assistant/message"); assert.equal(settlements.length, 2);
     for (const [index, settlement] of settlements.entries()) {
       const replay = new Session(read.header, { seed: { kind: "restore", events: events.slice(0, settlement.seq), inheritedEventCount: 0 } });
@@ -485,12 +497,12 @@ test("同一步超限重试的两个 SQLite 前缀分别重建实际请求", asy
     assert.deepEqual(requests.map((request) => request.messages), [[{ role: "user", text: "原文" }], [{ role: "user", text: "摘要" }]]);
     assert.deepEqual(events.filter((event) => event.type === "request/header").map((event) => event.data.reason), ["initial", "series"]);
     await read.close();
-  } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }
+  } finally { await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("旧首步前缀、新受理前缀和步间前缀按实际范围修复", async () => {
   for (const kind of ["old", "new", "between"] as const) {
-    const dir = await mkdtemp(join(tmpdir(), "model-prefix-")); const store = new SqliteSessionPersistence(join(dir, "db.sqlite"));
+    const dir = await mkdtemp(join(tmpdir(), "model-prefix-")); const db = await openTestSqlite(join(dir, "db.sqlite")); const store = db.persistence;
     try {
       const handle = await store.create({ sessionId: "s", createdAt: 1 }); const session = new Session(handle.header);
       session.append({ type: "turn/start", data: { turn: 1 } });
@@ -503,6 +515,6 @@ test("旧首步前缀、新受理前缀和步间前缀按实际范围修复", as
       assert.deepEqual(events.slice(prefix.length).map((event) => event.type), kind === "old" ? ["step/end", "turn/end"] : ["turn/end"]);
       const end = events.at(-1); assert.equal(end?.type === "turn/end" && end.data.reason.kind, "interrupted"); assert.equal(calls, 0);
       await manager.close();
-    } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }
+    } finally { await db.close(); await rm(dir, { recursive: true, force: true }); }
   }
 });

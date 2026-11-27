@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { followFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
-import { SqliteSessionPersistence } from "@mharness/session/server";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { ReActAgent } from "../agent/react-agent.ts";
 import { followSession } from "../session/follow.ts";
 import { registerSessionRoutes } from "../session/routes.ts";
@@ -85,12 +85,13 @@ test("可信策略决定拒绝和询问，拒绝与参数错误只结算原调�
 
 test("已接受 follow 和提交后 HTTP 历史保留同一操作前缀", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tool-operation-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const persistence = db.persistence;
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const app = Fastify();
   const handle = await persistence.create(session.header);
   await handle.flush();
-  persistence.bindWriter(handle, session);
+  handle.bind(session);
   const agent = new ReActAgent(session, async () => {}, handle);
   const agents = { get: () => agent, onLoaded: () => () => {} };
   registerSessionRoutes(app, "/api/sessions", persistence, { prompt: async () => ({ accepted: true }), cancel: async () => ({ accept: true }) }, agents, () => new SessionDirectory());
@@ -120,7 +121,7 @@ test("已接受 follow 和提交后 HTTP 历史保留同一操作前缀", async 
     await follow.return(undefined);
     await app.close();
     await agent.stop();
-    await persistence.close();
+    await db.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
