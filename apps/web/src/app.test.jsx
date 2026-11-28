@@ -24,7 +24,7 @@ let container;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const sendFrame = async (connection, frame) => { await act(async () => { connection.frame(frame); }); await flush(); };
 const click = async (button) => { await act(async () => { button.click(); }); await flush(); };
-const button = (text) => [...container.querySelectorAll("button")].find(item => item.textContent.includes(text));
+const button = (text) => [...container.querySelectorAll("button")].find(item => item.textContent.includes(text) || item.getAttribute("aria-label")?.includes(text));
 const enter = async (value) => { const textarea = container.querySelector("textarea"); await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(textarea, value); textarea.dispatchEvent(new Event("input", { bubbles: true })); }); };
 const submit = async () => { await act(async () => { container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); }); await flush(); };
 
@@ -1395,4 +1395,51 @@ for (const kind of ["error", "success"]) test(`关联 start 后 command/done(${k
   expect(container.textContent).not.toContain("压缩进行中");
   expect(container.textContent).toContain(kind === "error" ? "压缩命令失败" : "压缩命令已完成");
   expect(container.textContent).not.toContain("已压缩");
+});
+
+test("运行态下 Composer 主按钮切换为取消任务，草稿按 Enter 不提交不清空，点击触发 POST /cancel", async () => {
+  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 })]));
+  const cancelBtn = container.querySelector('form.composer button[aria-label="取消任务"]');
+  expect(cancelBtn).not.toBeNull();
+  expect(container.querySelector('form.composer button[aria-label="发送"]')).toBeNull();
+
+  await enter("提前写好的下一条");
+  const textarea = container.querySelector("form.composer textarea");
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  await flush();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(textarea.value).toBe("提前写好的下一条");
+
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
+  await click(cancelBtn);
+  expect(fetch).toHaveBeenCalledWith("/api/sessions/a/cancel", { method: "POST" });
+});
+
+test("follow 断线进入 failed 时 Composer 恢复显示发送按钮不锁死", async () => {
+  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 })]));
+  expect(container.querySelector('form.composer button[aria-label="取消任务"]')).not.toBeNull();
+
+  await sendFrame(connections[0], { type: "error", error: { code: "follow_sync_failed", message: "同步故障", details: {} } });
+  expect(container.textContent).toContain("同步失败");
+  expect(container.querySelector('form.composer button[aria-label="发送"]')).not.toBeNull();
+  expect(container.querySelector('form.composer button[aria-label="取消任务"]')).toBeNull();
+});
+
+test("本地非运行态提交收到 409 时，忙碌占位内出现内联取消任务按钮并触发 POST /cancel", async () => {
+  await sendFrame(connections[0], snapshot("a"));
+  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ code: "agent_busy" }) });
+  await enter("冲突消息");
+  await submit();
+
+  const busyCard = container.querySelector("article.user");
+  expect(busyCard).not.toBeNull();
+  expect(busyCard.textContent).toContain("未受理，请等待后重试");
+  const inlineCancel = [...busyCard.querySelectorAll("button")].find(item => item.textContent.includes("取消任务"));
+  expect(inlineCancel).toBeTruthy();
+
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
+  await click(inlineCancel);
+  expect(fetch).toHaveBeenLastCalledWith("/api/sessions/a/cancel", { method: "POST" });
 });

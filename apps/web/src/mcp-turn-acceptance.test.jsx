@@ -363,7 +363,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       expect(card.textContent).toContain("等待审批");
       expect(card.textContent).toContain("工具版本1");
       expect(card.textContent).toContain('"text": "写入"');
-      const button = [...container.querySelectorAll("button")].find(item => item.textContent === scenario.action);
+      const button = [...container.querySelectorAll("button")].find(item => item.textContent === scenario.action || item.getAttribute("aria-label") === scenario.action);
       expect(button).toBeTruthy(); await act(async () => button.click());
     }
     if (scenario.hold) {

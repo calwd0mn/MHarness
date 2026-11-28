@@ -1,0 +1,227 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { Composer } from "./ConversationView.tsx";
+
+let root: Root;
+let container: HTMLDivElement;
+
+function renderComposer(overrides: Partial<React.ComponentProps<typeof Composer>> = {}) {
+  const props: React.ComponentProps<typeof Composer> = {
+    text: "",
+    setText: vi.fn(),
+    selected: "s1",
+    submission: undefined,
+    send: vi.fn(async () => {}),
+    cancel: vi.fn(async () => {}),
+    creating: false,
+    isTurnRunning: false,
+    ...overrides,
+  };
+  act(() => {
+    root.render(<Composer {...props} />);
+  });
+  return props;
+}
+
+function dispatchKeyDown(target: HTMLElement, init: KeyboardEventInit & { keyCode?: number }) {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  if (init.keyCode !== undefined) {
+    Object.defineProperty(event, "keyCode", { value: init.keyCode });
+  }
+  act(() => {
+    target.dispatchEvent(event);
+  });
+  return event;
+}
+
+beforeEach(() => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  act(() => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+describe("Composer", () => {
+  test("空闲态显示纯图标发送按钮，空白草稿禁用，Shift+Enter 换行而 Enter 提交", () => {
+    const emptyProps = renderComposer({ text: "   " });
+    const sendButton = container.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
+    expect(sendButton).not.toBeNull();
+    expect(sendButton?.disabled).toBe(true);
+    expect(sendButton?.textContent?.trim()).toBe("");
+    expect(sendButton?.querySelector("svg path")?.getAttribute("d")).toBe("M3.5 8h9M8.5 4l4 4-4 4");
+
+    const props = renderComposer({ text: "你好" });
+    const activeButton = container.querySelector('button[aria-label="发送"]') as HTMLButtonElement;
+    expect(activeButton.disabled).toBe(false);
+
+    const textarea = container.querySelector("textarea")!;
+    const shiftEnter = dispatchKeyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(shiftEnter.defaultPrevented).toBe(false);
+    expect(props.send).not.toHaveBeenCalled();
+
+    const plainEnter = dispatchKeyDown(textarea, { key: "Enter" });
+    expect(plainEnter.defaultPrevented).toBe(true);
+    expect(props.send).toHaveBeenCalledTimes(1);
+    expect(emptyProps.send).not.toHaveBeenCalled();
+  });
+
+  test("IME 组合保护（isComposing/compositionstart/10ms 尾随窗口/keyCode 229/repeat）及切换会话 reset", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-29T00:00:00.000Z"));
+    const props = renderComposer({ text: "你好", selected: "s1" });
+    const textarea = container.querySelector("textarea")!;
+
+    // 1. 独立 isComposing: true 不阻止默认行为不提交
+    const composingEnter = dispatchKeyDown(textarea, { key: "Enter", isComposing: true });
+    expect(composingEnter.defaultPrevented).toBe(false);
+    expect(props.send).not.toHaveBeenCalled();
+
+    // 2. keyCode: 229 不阻止默认行为不提交
+    const keyCode229 = dispatchKeyDown(textarea, { key: "Enter", keyCode: 229 });
+    expect(keyCode229.defaultPrevented).toBe(false);
+    expect(props.send).not.toHaveBeenCalled();
+
+    // 3. repeat: true 不提交
+    dispatchKeyDown(textarea, { key: "Enter", repeat: true });
+    expect(props.send).not.toHaveBeenCalled();
+
+    // 4. compositionstart 期间不提交；compositionend 后 10ms 内尾随窗口不提交；超过 10ms 后正常提交
+    act(() => {
+      textarea.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    });
+    const duringComp = dispatchKeyDown(textarea, { key: "Enter" });
+    expect(duringComp.defaultPrevented).toBe(false);
+    expect(props.send).not.toHaveBeenCalled();
+
+    act(() => {
+      textarea.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    });
+    vi.advanceTimersByTime(5);
+    dispatchKeyDown(textarea, { key: "Enter" });
+    expect(props.send).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(10);
+    dispatchKeyDown(textarea, { key: "Enter" });
+    expect(props.send).toHaveBeenCalledTimes(1);
+
+    // 5. 组合中切换 selected 后 ime.reset() 生效，新会话正常 Enter 提交
+    act(() => {
+      textarea.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    });
+    const nextProps = renderComposer({ text: "新会话消息", selected: "s2" });
+    dispatchKeyDown(textarea, { key: "Enter" });
+    expect(nextProps.send).toHaveBeenCalledTimes(1);
+  });
+
+  test("运行态主按钮切换为取消任务，按 Enter 不提交不清空草稿，点击调用 cancel", () => {
+    const props = renderComposer({ text: "下一条草稿", isTurnRunning: true });
+    const cancelButton = container.querySelector('button[aria-label="取消任务"]') as HTMLButtonElement | null;
+    expect(cancelButton).not.toBeNull();
+    expect(cancelButton?.disabled).toBe(false);
+    expect(container.querySelector('button[aria-label="发送"]')).toBeNull();
+
+    const textarea = container.querySelector("textarea")!;
+    const enterEvent = dispatchKeyDown(textarea, { key: "Enter" });
+    expect(enterEvent.defaultPrevented).toBe(true);
+    expect(props.send).not.toHaveBeenCalled();
+    expect(props.setText).not.toHaveBeenCalled();
+
+    act(() => {
+      cancelButton!.click();
+    });
+    expect(props.cancel).toHaveBeenCalledTimes(1);
+
+    // 运行态下程序化 form submit 拦截普通消息，但仍放行 /compact 以兼容既有压缩拒绝路径
+    const form = container.querySelector("form")!;
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(props.send).not.toHaveBeenCalled();
+
+    const compactProps = renderComposer({ text: "/compact", isTurnRunning: true });
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(compactProps.send).toHaveBeenCalledTimes(1);
+  });
+
+  test("预留队列开关未提供 onQueue 时退回取消态，不穿透触发 send", () => {
+    const props = renderComposer({
+      text: "草稿",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+    });
+    expect(container.querySelector('button[aria-label="取消任务"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="发送"]')).toBeNull();
+    dispatchKeyDown(container.querySelector("textarea")!, { key: "Enter" });
+    act(() => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(props.send).not.toHaveBeenCalled();
+  });
+
+  test("预留队列开关启用时，运行态保持发送按钮并经 Enter 或点击调用 onQueue", () => {
+    const onQueue = vi.fn();
+    const props = renderComposer({
+      text: "排队消息",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+      onQueue,
+    });
+    const sendButton = container.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
+    expect(sendButton).not.toBeNull();
+    expect(sendButton?.disabled).toBe(false);
+
+    const textarea = container.querySelector("textarea")!;
+    dispatchKeyDown(textarea, { key: "Enter" });
+    expect(onQueue).toHaveBeenCalledWith("排队消息");
+    expect(props.send).not.toHaveBeenCalled();
+    expect(props.cancel).not.toHaveBeenCalled();
+
+    act(() => {
+      sendButton!.click();
+    });
+    expect(onQueue).toHaveBeenCalledTimes(2);
+    expect(onQueue).toHaveBeenLastCalledWith("排队消息");
+    expect(props.send).not.toHaveBeenCalled();
+    expect(props.cancel).not.toHaveBeenCalled();
+  });
+
+  test("草稿变化时 textarea 自动增高并在 180px 封顶，且样式禁用拖拽手柄", () => {
+    renderComposer({ text: "" });
+    const textarea = container.querySelector("textarea")!;
+
+    let currentScrollHeight = 96;
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      get: () => currentScrollHeight,
+    });
+
+    renderComposer({ text: "两行\n文本" });
+    expect(textarea.style.height).toBe("96px");
+
+    currentScrollHeight = 320;
+    renderComposer({ text: "很多行\n".repeat(20) });
+    expect(textarea.style.height).toBe("180px");
+
+    currentScrollHeight = 36;
+    renderComposer({ text: "" });
+    expect(textarea.style.height).toBe("36px");
+
+    const css = readFileSync(resolve(process.cwd(), "src/features/conversation/ConversationView.module.css"), "utf8");
+    const textareaBlock = css.match(/\.composer\s+textarea\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(textareaBlock).toContain("resize: none");
+  });
+});

@@ -7,8 +7,8 @@
 
 ## 2. 会话标题缓存与 Composer 合一按钮先行重构
 
-- [ ] 2.1 在 `apps/web/src/session/` 新增纯 TypeScript（零 JSX/CSS 导入）的会话标题缓存与相对时间模块（`localStorage` 键 `mharness.sessions.titles`，按 `inherited-message < first-message < summary` 优先级提取前 24 个码点摘要，冷历史非空会话回退为 `会话 · <短ID前6位>`，容忍存储异常）；编写 `src/session/*.test.js` 单测验证自有消息覆盖分支继承标题、空白归一化、存储异常降级与重排不跳号。
-- [ ] 2.2 重构 `Composer` 与运行态判定（暂保留顶栏操作直至 `3.1` 切换）：移除 `<textarea>` 原生拖拽手柄并实现高度上限（`180px`）内随内容自动伸缩；支持默认 `Enter` 提交、`Shift+Enter` 换行、IME 组合输入保护（`isComposing`、`keyCode === 229` 及 `compositionend` 后 `10ms` 窗口）与 `event.repeat` 防连发；在 `useCompaction` 导出有界 `isCompacting` 并实现无死锁 `isTurnRunning`（校验 `state.status === "ready"` 避免断线或重启孤儿 `accepted` 死锁）；将右下角按钮改为单个圆形纯图标主按钮（带明确 `aria-label`，空闲态右箭头发送，运行态切换圆角正方形请求取消且保护草稿不误发，收到 `409 agent_busy` 且非运行态时在忙碌提示旁提供内联「取消任务」兜底，预留队列入队开关 Props）。升级 `app.test.jsx`、`approval-cancel-live.test.jsx` 与 `mcp-turn-acceptance.test.jsx` 的按钮查找辅助以支持 `aria-label`，并通过新增键盘/IME/运行切换/断线不锁死单测及既有全量测试。
+- [x] 2.1 在 `apps/web/src/session/` 新增纯 TypeScript（零 JSX/CSS 导入）的会话标题缓存与相对时间模块（`localStorage` 键 `mharness.sessions.titles`，按 `inherited-message < first-message < summary` 优先级提取前 24 个码点摘要，冷历史非空会话回退为 `会话 · <短ID前6位>`，容忍存储异常）；编写 `src/session/*.test.js` 单测验证自有消息覆盖分支继承标题、空白归一化、存储异常降级与重排不跳号。
+- [x] 2.2 重构 `Composer` 与运行态判定（暂保留顶栏操作直至 `3.1` 切换）：移除 `<textarea>` 原生拖拽手柄并实现高度上限（`180px`）内随内容自动伸缩；支持默认 `Enter` 提交、`Shift+Enter` 换行、IME 组合输入保护（`isComposing`、`keyCode === 229` 及 `compositionend` 后 `10ms` 窗口）与 `event.repeat` 防连发；在 `useCompaction` 导出有界 `isCompacting` 并实现无死锁 `isTurnRunning`（校验 `state.status === "ready"` 避免断线或重启孤儿 `accepted` 死锁）；将右下角按钮改为单个圆形纯图标主按钮（带明确 `aria-label`，空闲态右箭头发送，运行态切换圆角正方形请求取消且保护草稿不误发，收到 `409 agent_busy` 且非运行态时在忙碌提示旁提供内联「取消任务」兜底，预留队列入队开关 Props）。升级 `app.test.jsx`、`approval-cancel-live.test.jsx` 与 `mcp-turn-acceptance.test.jsx` 的按钮查找辅助以支持 `aria-label`，并通过新增键盘/IME/运行切换/断线不锁死单测及既有全量测试。
 
 ## 3. 纯惰性会话创建、侧栏真折叠与顶栏精简
 

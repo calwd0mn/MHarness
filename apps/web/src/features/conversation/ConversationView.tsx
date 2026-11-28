@@ -1,9 +1,10 @@
 import styles from "./ConversationView.module.css";
 import { projectTools } from "../../session/tools.ts";
 import { ToolCard } from "./ToolCard.tsx";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
 import { Button } from "../../components/ui/Button.tsx";
+import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
 import { commandCards, lastTurn } from "../../session/view.ts";
 import type { useConversation } from "../../session/use-conversation.ts";
 
@@ -88,7 +89,7 @@ export function ConversationHeader({ selected, sessions, state, cancel, compacti
 }
 
 /** 显示当前会话消息与同步反馈。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals">) {
+export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel">) {
   const area = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
   const [following, setFollowing] = useState(true);
@@ -196,6 +197,11 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                   重试此消息
                 </Button>
               )}
+              {submission.status === "busy" && !isTurnRunning && (
+                <Button onClick={() => void cancel()}>
+                  取消任务
+                </Button>
+              )}
             </article>
           )}
           {notice && <p role="status">{notice}</p>}
@@ -204,26 +210,131 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
   );
 }
 
-/** 显示当前会话的受控输入区。 */
-export function Composer({ text, setText, selected, submission, send }: Pick<ReturnType<typeof useConversation>, "text" | "setText" | "selected" | "submission" | "send">) {
+function SendIcon() {
   return (
-    <form className={"composer " + styles["composer"]} onSubmit={(event) => void send(event)}>
-          <label htmlFor="prompt">消息</label>
-          <textarea
-            id="prompt"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            placeholder="输入消息…"
-            disabled={!selected}
-          />
-          <Button
-            type="submit"
-            disabled={
-              !selected || !text.trim() || submission?.status === "sending"
-            }
-          >
-            发送
-          </Button>
-        </form>
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M3.5 8h9M8.5 4l4 4-4 4"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="4.5" y="4.5" width="7" height="7" rx="1.25" fill="currentColor" />
+    </svg>
+  );
+}
+
+type ComposerProps = Pick<
+  ReturnType<typeof useConversation>,
+  "text" | "setText" | "selected" | "submission" | "send" | "cancel" | "creating" | "isTurnRunning"
+> & {
+  /** 预留：后续后端权威 Inbox 接入后允许运行期间入队。 */
+  canQueueWhenRunning?: boolean;
+  onQueue?: (text: string) => void;
+};
+
+/** 显示当前会话的受控输入区，支持自动增高、IME 守卫与发送/取消合一主按钮。 */
+export function Composer({
+  text,
+  setText,
+  selected,
+  submission,
+  send,
+  cancel,
+  creating,
+  isTurnRunning,
+  canQueueWhenRunning,
+  onQueue,
+}: ComposerProps) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ime = useImeGuard();
+
+  useEffect(() => {
+    ime.reset();
+  }, [selected]);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    }
+  }, [text, selected]);
+
+  const canQueue = Boolean(canQueueWhenRunning && onQueue);
+  const showCancel = isTurnRunning && !canQueue;
+  const canSubmit = Boolean(selected && text.trim() && !creating && submission?.status !== "sending");
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit) return;
+    // 运行态下拦截普通消息的表单提交以保护草稿，仅放行 /compact 兼容活动压缩期间的拒绝反馈。
+    if (showCancel && text.trim() !== "/compact") return;
+    if (isTurnRunning && canQueue) {
+      onQueue!(text);
+      return;
+    }
+    void send(event);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || ime.isImeEnter(event)) return;
+    event.preventDefault();
+    if (!ime.isCommitEnter(event)) return;
+    if (showCancel || !canSubmit) return;
+    if (isTurnRunning && canQueue) {
+      onQueue!(text);
+      return;
+    }
+    void send();
+  }
+
+  return (
+    <form className={"composer " + styles["composer"]} onSubmit={onSubmit}>
+      <label htmlFor="prompt">消息</label>
+      <textarea
+        ref={textareaRef}
+        id="prompt"
+        rows={1}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onKeyDown={onKeyDown}
+        placeholder="输入消息…"
+        disabled={!selected}
+      />
+      {showCancel ? (
+        <Button
+          type="button"
+          className={"composer-action " + styles["composer-action"]}
+          aria-label="取消任务"
+          title="取消任务"
+          disabled={!selected}
+          onClick={() => void cancel()}
+        >
+          <StopIcon />
+        </Button>
+      ) : (
+        <Button
+          type="submit"
+          className={"composer-action " + styles["composer-action"]}
+          aria-label="发送"
+          title="发送"
+          disabled={!canSubmit}
+        >
+          <SendIcon />
+        </Button>
+      )}
+    </form>
   );
 }

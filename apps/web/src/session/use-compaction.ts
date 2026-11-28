@@ -129,7 +129,8 @@ export function useCompaction(selected: string | null, state: FollowState, path:
   const status = item ? ((item.status === "unknown" || item.status === "pending") && evidence ? evidence : item.status) : activity?.status;
   const settledActivity = activity && selected && (httpTerminals.current.get(selected)?.has(activity.compactionId)
     || (item?.id === activity.compactionId && item.observedTerminal));
+  const isCompacting = selected !== null && (status === "pending" || status === "running" || (activity?.status === "running" && !settledActivity));
   void revision;
-  return { submit, label: status ? ((status === "invalid" || status === "busy") && item?.rejectionText ? item.rejectionText : labels[status]) : undefined,
+  return { submit, isCompacting, label: status ? ((status === "invalid" || status === "busy") && item?.rejectionText ? item.rejectionText : labels[status]) : undefined,
     activityLabel: activity?.status === "running" && status !== "running" && !settledActivity ? labels.running : undefined };
 }

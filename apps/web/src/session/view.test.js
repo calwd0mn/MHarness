@@ -40,3 +40,52 @@ test("共享命令卡保留交错结果与继承缺失终态", async () => {
   records.push(event(6, "compaction/end", { sourceCommandId: "b", status: "failed" }));
   assert.equal(commandCards({ records, inheritedEventCount: 6, status: "ready" })[1].result, "忙碌");
 });
+
+test("hasActiveTurn 仅识别自有事件中未闭合的 turn/start，忽略继承前缀", async () => {
+  const { hasActiveTurn } = await import("./view.ts");
+  const start = (seq, turn = 1) => ({ type: "event", event: { seq, time: seq, type: "turn/start", data: { turn } } });
+  const end = (seq, turn = 1) => ({ type: "event", event: { seq, time: seq, type: "turn/end", data: { turn, reason: { kind: "completed" } } } });
+
+  assert.equal(hasActiveTurn([]), false);
+  assert.equal(hasActiveTurn([start(0)]), true);
+  assert.equal(hasActiveTurn([start(0), end(1)]), false);
+  assert.equal(hasActiveTurn([start(0), end(1), start(2, 2)]), true);
+  // fork 继承前缀中未闭合的 turn/start 不应判定为活动 Turn
+  assert.equal(hasActiveTurn([start(0)], 1), false);
+  assert.equal(hasActiveTurn([start(0), start(1, 2)], 1), true);
+});
+
+test("isSessionTurnRunning 精确判定运行态且在断线/跨会话/继承/重启孤儿态不死锁", async () => {
+  const { isSessionTurnRunning } = await import("./view.ts");
+  const start = (seq, turn = 1) => ({ type: "event", event: { seq, time: seq, type: "turn/start", data: { turn } } });
+  const readyIdle = { sessionId: "s1", status: "ready", records: [], inheritedEventCount: 0 };
+  const readyActive = { sessionId: "s1", status: "ready", records: [start(0)], inheritedEventCount: 0 };
+
+  // selected === null 恒返回 false
+  assert.equal(isSessionTurnRunning({ selected: null, directoryRunning: true, state: readyActive, isCompacting: true, submissionStatus: "accepted", confirmedRecord: false }), false);
+
+  // directoryRunning === true 返回 true
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: true, state: readyIdle, isCompacting: false }), true);
+
+  // ready + 自有未闭合 turn/start 返回 true
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: readyActive, isCompacting: false }), true);
+  // 继承前缀未闭合 turn/start 返回 false
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: { ...readyActive, inheritedEventCount: 1 }, isCompacting: false }), false);
+  // failed / syncing / sessionId 不匹配 返回 false
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: { ...readyActive, status: "failed" }, isCompacting: false }), false);
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: { ...readyActive, status: "syncing" }, isCompacting: false }), false);
+  assert.equal(isSessionTurnRunning({ selected: "s2", directoryRunning: false, state: readyActive, isCompacting: false }), false);
+
+  // isCompacting === true 返回 true
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: readyIdle, isCompacting: true }), true);
+
+  // submissionStatus === "accepted" && !confirmedRecord：正常等待同步（directoryRunning 尚未更新或 syncing）返回 true
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: undefined, state: readyIdle, isCompacting: false, submissionStatus: "accepted", confirmedRecord: false }), true);
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: { ...readyIdle, status: "syncing" }, isCompacting: false, submissionStatus: "accepted", confirmedRecord: false }), true);
+  // 重启孤儿态（ready 无活动 Turn 且 directoryRunning === false）返回 false
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: readyIdle, isCompacting: false, submissionStatus: "accepted", confirmedRecord: false }), false);
+  // 断线失败态（failed 且 directoryRunning === false）返回 false
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: false, state: { ...readyIdle, status: "failed" }, isCompacting: false, submissionStatus: "accepted", confirmedRecord: false }), false);
+  // confirmedRecord 为 true 时不再由 accepted 支撑运行态
+  assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: undefined, state: readyIdle, isCompacting: false, submissionStatus: "accepted", confirmedRecord: true }), false);
+});

@@ -21,7 +21,7 @@ import {
   saveSelection,
   confirmInitialSelection,
 } from "./directory.ts";
-import { lastTurn, messages } from "./view.ts";
+import { isSessionTurnRunning, lastTurn, messages } from "./view.ts";
 import { compareDirectoryEntries, DirectoryController, type DirectoryEntry, type DirectoryState } from "./directory-controller.ts";
 
 
@@ -229,8 +229,8 @@ export function useConversation() {
     }
   }
 
-  async function send(event: FormEvent) {
-    event.preventDefault();
+  async function send(event?: FormEvent) {
+    event?.preventDefault();
     const id = selected;
     const content = text;
     if (!id || !content.trim()) return;
@@ -304,11 +304,21 @@ export function useConversation() {
   // HTTP 确认不代表对应事件已到达，只有事件出现后才能移除占位。
   const confirmedRecord =
     submission &&
+    state.sessionId === selected &&
     confirmFromRecords(
       { ...submission, status: "sending" },
       state.records,
       state.inheritedEventCount,
     ).status === "accepted";
   const visibleMessages = state.sessionId === selected ? messages(state) : [];
-  return { approvals, sessions, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, createSession, send, cancel, submission, confirmedRecord, visibleMessages, compaction };
+  const currentEntry = directory.entries.find((entry) => entry.sessionId === selected);
+  const isTurnRunning = isSessionTurnRunning({
+    selected,
+    directoryRunning: directoryFailed ? undefined : currentEntry?.running,
+    state,
+    isCompacting: compaction.isCompacting,
+    submissionStatus: submission?.status,
+    confirmedRecord: Boolean(confirmedRecord),
+  });
+  return { approvals, sessions, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, createSession, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning };
 }

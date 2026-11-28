@@ -123,3 +123,40 @@ export function lastTurn(
     if (event.type === "turn/start") return "正在处理";
   }
 }
+
+/** 判断自有事件末尾（seq >= inheritedEventCount）是否存在尚未被 turn/end 闭合的 turn/start。 */
+export function hasActiveTurn(records: readonly RawSessionEventFrame[], inheritedEventCount = 0): boolean {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const event = records[i].event;
+    if (event.seq < inheritedEventCount) return false;
+    if (event.type === "turn/end") return false;
+    if (event.type === "turn/start") return true;
+  }
+  return false;
+}
+
+/**
+ * 精确无死锁判定当前选中会话是否处于运行态（含活动 Turn 与有界压缩）。
+ * 断线失败、跨会话切换、fork 继承前缀或重启孤儿 accepted 态均不会锁死发送入口。
+ */
+export function isSessionTurnRunning(input: {
+  selected: string | null;
+  directoryRunning?: boolean;
+  state: Pick<FollowState, "sessionId" | "status" | "records" | "inheritedEventCount">;
+  isCompacting: boolean;
+  submissionStatus?: string;
+  confirmedRecord?: boolean;
+}): boolean {
+  if (input.selected === null) return false;
+  if (input.directoryRunning === true) return true;
+  const matched = input.state.sessionId === input.selected;
+  const activeTurn = matched && input.state.status === "ready" && hasActiveTurn(input.state.records, input.state.inheritedEventCount);
+  if (activeTurn) return true;
+  if (input.isCompacting) return true;
+  if (input.submissionStatus === "accepted" && !input.confirmedRecord) {
+    const restartOrphan = matched && input.state.status === "ready" && !activeTurn && input.directoryRunning === false;
+    const failedDisconnect = matched && input.state.status === "failed" && !input.directoryRunning;
+    if (!restartOrphan && !failedDisconnect) return true;
+  }
+  return false;
+}

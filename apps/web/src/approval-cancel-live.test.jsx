@@ -131,7 +131,7 @@ test("中间消息 end 丢失后恢复并取消审批，下一轮保留完整上
     expect(container.querySelector('[aria-label="审批详情"] button')).not.toBeNull();
     expect(container.textContent.split("执行前的说明")).toHaveLength(2);
     expect(container.querySelectorAll("article.assistant")).toHaveLength(1);
-    const cancel = [...container.querySelectorAll("button")].find(button => button.textContent === "取消任务");
+    const cancel = [...container.querySelectorAll("button")].find(button => button.textContent === "取消任务" || button.getAttribute("aria-label") === "取消任务");
     expect(cancel).toBeTruthy();
     await act(async () => cancel.click());
     let history = await waitFor(async () => {
