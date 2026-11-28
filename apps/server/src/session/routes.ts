@@ -15,6 +15,7 @@ import {
 } from "@mharness/session/contracts";
 import {
   createPersistedSession,
+  exportSessionJsonlLines,
   readPersistedSessionHistory,
   type SessionHeader,
   type SessionPersistence,
@@ -179,6 +180,66 @@ export function registerSessionRoutes(
       return reply.code(404).send({ code: "session_not_found" });
     }
     return rawSessionHistorySchema.parse(history);
+  });
+
+  app.get(`${single}/export`, async (request, reply) => {
+    const params = sessionParamsSchema.safeParse(request.params);
+    if (!params.success) return reply.code(400).send({ code: "invalid_request" });
+    const { sessionId } = params.data;
+    const stat = await persistence.stat(sessionId);
+    if (!stat) return reply.code(404).send({ code: "session_not_found" });
+    const handle = await persistence.open(sessionId, "read");
+    if (!handle) return reply.code(404).send({ code: "session_not_found" });
+
+    const activeHandle = handle;
+    const totalEvents = stat.eventCount;
+    let closePromise: Promise<void> | undefined;
+    const closeHandle = () => {
+      closePromise ??= activeHandle.close().catch((error) => {
+        request.log.warn({ err: error, sessionId }, "关闭导出读句柄失败");
+      });
+      return closePromise;
+    };
+
+    let closeConnection: (() => void) | undefined;
+    const release = () => {
+      if (closeConnection) connections.delete(closeConnection);
+      void closeHandle();
+    };
+
+    try {
+      async function* streamLines(): AsyncGenerator<string> {
+        try {
+          yield* exportSessionJsonlLines(activeHandle, {
+            totalEvents,
+            batchSize: 500,
+            yieldBetweenBatches: true,
+          });
+        } finally {
+          await closeHandle();
+        }
+      }
+      const stream = Readable.from(streamLines());
+      closeConnection = () => {
+        stream.destroy();
+        reply.raw.destroy();
+      };
+      connections.add(closeConnection);
+      reply.raw.once("close", release);
+      stream.once("close", release);
+
+      const safeSessionId = sessionId.replace(/[^A-Za-z0-9._-]/g, "_");
+      return reply
+        .code(200)
+        .header("Content-Disposition", `attachment; filename="session-${safeSessionId}.jsonl"`)
+        .header("Cache-Control", "no-store")
+        .type("application/x-ndjson; charset=utf-8")
+        .send(stream);
+    } catch (error) {
+      if (closeConnection) connections.delete(closeConnection);
+      await closeHandle();
+      throw error;
+    }
   });
 
   app.get(`${single}/follow`, async (request, reply) => {
