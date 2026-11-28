@@ -4,6 +4,5 @@
     "lib": ["ES2023"],
     "types": ["node"]
   },
-  "include": ["src"],
-  "exclude": ["src/storage"]
+  "include": ["src"]
 }

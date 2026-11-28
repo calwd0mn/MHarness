@@ -588,12 +588,11 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
       const history = rawSessionHistorySchema.parse(response.json());
       assert.equal(history.inheritedEventCount, child.inherited);
       assert.deepEqual(history.records.map(record => record.event), child.expected);
+      // 启动惰性恢复不写库，父会话物理历史仍保持原前缀
       const parentResponse = await app.inject({ method: "GET", url: `/api/sessions/${child.parentId}` });
       assert.equal(parentResponse.statusCode, 200);
       const parentEvents = rawSessionHistorySchema.parse(parentResponse.json()).records.map(record => record.event);
-      assert.deepEqual(parentEvents.slice(0, child.parentEvents.length), child.parentEvents);
-      assert.deepEqual(parentEvents.slice(child.parentEvents.length).map(({ type, data }) => ({ type, data })), child.parentTail);
-      assert.deepEqual(parentEvents.slice(child.parentEvents.length).map(event => event.seq), child.parentTail.map((_, index) => child.parentEvents.length + index));
+      assert.deepEqual(parentEvents, child.parentEvents);
     }
   } finally { await app.close(); }
 
@@ -603,6 +602,11 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
   const after = new AgentManager(reopened, driver);
   cleanups.push(() => after.close());
   for (const child of children) {
+    const recoveredParent = await after.load(child.parentId);
+    const parentEvents = recoveredParent.session.snapshot().events;
+    assert.deepEqual(parentEvents.slice(0, child.parentEvents.length), child.parentEvents);
+    assert.deepEqual(parentEvents.slice(child.parentEvents.length).map(({ type, data }) => ({ type, data })), child.parentTail);
+    assert.deepEqual(parentEvents.slice(child.parentEvents.length).map(event => event.seq), child.parentTail.map((_, index) => child.parentEvents.length + index));
     const recovered = await after.load(child.id);
     assert.equal(recovered.session.header.parentSession, child.parentId);
     assert.equal(recovered.session.header.isSeeded, true);

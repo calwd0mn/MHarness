@@ -189,7 +189,10 @@ test("检查点失败经真实 SSE 发布安全错误及失败终态，不调用
     assert.equal(submit.statusCode, 202);
     let error = false;
     let ended = false;
-    for await (const frame of stream) {
+    while (true) {
+      const next = await stream.next();
+      if (next.done) break;
+      const frame = next.value;
       assert.notEqual(frame.type, "error");
       assert.doesNotMatch(JSON.stringify(frame), /private-storage-error/);
       if (frame.type === "agent/error") error = true;
@@ -202,10 +205,26 @@ test("检查点失败经真实 SSE 发布安全错误及失败终态，不调用
     assert.equal(calls, 0);
     assert.equal(error, true);
     assert.equal(ended, true);
-    const blocked = await app.inject({ method: "POST", url: url + "/messages", payload: {
+    // 单轨无永久存储封锁：后续请求可继续受理（202），但仍受各自检查点 fail-closed 拦截且 0 模型调用
+    const nextSubmit = await app.inject({ method: "POST", url: url + "/messages", payload: {
       requestId: "new", content: [{ type: "text", text: "test" }],
     } });
-    assert.equal(blocked.statusCode, 503);
+    assert.equal(nextSubmit.statusCode, 202);
+    let secondEnded = false;
+    while (true) {
+      const next = await stream.next();
+      if (next.done) break;
+      const frame = next.value;
+      assert.notEqual(frame.type, "error");
+      assert.doesNotMatch(JSON.stringify(frame), /private-storage-error/);
+      if (frame.type === "event" && frame.event.type === "turn/end") {
+        assert.equal(frame.event.data.reason.kind, "error");
+        secondEnded = true;
+        break;
+      }
+    }
+    assert.equal(secondEnded, true);
+    assert.equal(calls, 0);
   } finally {
     controller.abort();
     await app.close();

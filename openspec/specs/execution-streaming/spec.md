@@ -22,7 +22,7 @@
 - **THEN** 前端从原始结算事件展示可用的部分文字及「输出截断」标记，同进程重连可从快照恢复
 
 ### Requirement: 订阅与 Turn 生命周期独立
-系统 SHALL 由持有数据库实例锁的在线后端通过会话级 SSE 订阅提供实时 follow。成功的订阅先发送全量 snapshot，再按序交付原始 `event`、通用 `agent/error` 及封装于 `assistant-stream` 的 start、chunk、end。订阅同步故障通过终止 `error` 报告。建立或关闭订阅 SHALL 不启动或取消 Turn。独立只读进程 SHALL 仅查询已提交历史。
+系统 SHALL 由持有数据库实例锁的在线后端通过会话级 SSE 订阅提供实时 follow。成功的订阅先发送全量 snapshot，再按序交付原始 `event`、通用 `agent/error` 及封装于 `assistant-stream` 的 start、chunk、end。订阅同步故障通过终止 `error` 报告。建立或关闭订阅 SHALL 不启动或取消 Turn，也不在后台隐式预热激活 `ReActAgent`。当尚未加载运行对象的会话存在崩溃遗留未闭合范围时，在线后端冷 follow SHALL 通过按 `(sessionId, revision)` 键控的有界只读缓存返回附带确定性中断收尾事件的闭合 snapshot（不写入数据库），并在该会话随后被 `AgentManager` 加载激活时补放超过 `snapshot.cursor` 的构造期后缀事件、幂等跳过不高于 `cursor` 的事件。独立只读进程 SHALL 仅查询已提交历史或只读配平视图。
 
 #### Scenario: 浏览器断开
 - **WHEN** Turn 仍在进行时，会话的 SSE 连接关闭
@@ -34,7 +34,11 @@
 
 #### Scenario: 只订阅尚未加载运行对象的会话
 - **WHEN** 用户仅查看持久历史并建立订阅，没有提交新消息
-- **THEN** 系统不为订阅创建 ReActAgent 或请求模型，创建观察连接也不取得 Agent 的运行职责。初始快照从只读持久化句柄读取已提交前缀
+- **THEN** 系统不为订阅创建或后台预热 `ReActAgent`，不请求模型，也不获取会话写句柄；初始快照经只读缓存返回（若持久前缀未闭合则附确定性内存中断收尾事件）
+
+#### Scenario: 冷订阅未闭合崩溃会话后提交新消息激活
+- **WHEN** 某会话在等待审批或生成中崩溃重启，用户先建立冷 follow 订阅（收到含确定性中断收尾事件 `seq=k` 的闭合 snapshot），随后发送新消息触发 `AgentManager.load()` 落盘该修复事件并启动新 Turn（`seq=k+1`）
+- **THEN** 首帧即消除失活审批或运行状态，加载交接时幂等跳过已交付的 `seq<=k`（若并发订阅持有更早 `cursor` 则按序补发差额修复事件），紧接着连续推送 `seq=k+1` 的新 Turn 事件，不发生缺号断流或客户端快照漂移重刷
 
 #### Scenario: 断线期间已经完成
 - **WHEN** 用户重新打开会话，断线时的活动 Turn 已结束
@@ -427,16 +431,16 @@ SSE SHALL 将模型增量投影为 `assistant-stream` 的 `text`、`reasoning` �
 
 ### Requirement: 服务端会话目录
 
-`GET /api/sessions` SHALL 每次读取当前后端的已提交会话清单及可用检查点，再按会话 ID 合并身份兼容的在线会话状态和本进程仍在创建中的已注册会话，返回带有 SSE 覆盖进度的完整 `{ revision, sessions }` 快照。查询 SHALL 不写持久化存储、不读取事件正文、不加载 Agent、不派发目录 SSE，也不推进 `revision`。已提交清单读取失败时 SHALL 返回错误，空目录 SHALL 返回成功与空数组。
+`GET /api/sessions` SHALL 每次从 `SessionPersistence.list()` 读取当前后端的已提交会话清单，并从独立的 `SessionProjectionStore` 读取可用目录检查点，再按会话 ID 合并身份兼容的在线会话状态，返回带有 SSE 覆盖进度的完整 `{ revision, sessions }` 快照。查询 SHALL 不写持久化存储、不读取事件正文、不加载 Agent、不派发目录 SSE，也不推进 `revision`。已提交清单读取失败时 SHALL 返回错误，空目录 SHALL 返回成功与空数组。
 
-摘要包含 `sessionId`、`createdAt`、`updatedAt`、`running`、`blank`，分支可包含 `parentSessionId`。时间为 Unix 毫秒。列表 SHALL 按 `updatedAt` 降序排列，并列时按会话 ID 升序排列。查询 SHALL 保留读取期间发生的较新在线变化，尚未列入持久化清单的临时项仍由创建流程确认或撤回。
+摘要包含 `sessionId`、`createdAt`、`updatedAt`、`running`、`blank`，分支可包含 `parentSessionId`。时间为 Unix 毫秒。列表 SHALL 按 `updatedAt` 降序排列，并列时按会话 ID 升序排列。查询 SHALL 保留读取期间发生的较新在线变化。
 
 #### Scenario: 列出当前实例的会话
-- **WHEN** 当前实例有已保存会话、已发布分支以及已注册但未提交的新会话，另一个实例使用独立存储
-- **THEN** 目录返回当前实例的所有这些条目，且不包含另一实例的条目
+- **WHEN** 当前实例有已提交的普通会话与分支会话（含在线或冷态），另一个实例使用独立存储
+- **THEN** 目录返回当前实例的所有已提交会话条目，且不包含另一实例或尚未完成持久化提交的会话
 
 #### Scenario: 没有会话
-- **WHEN** 目录查询成功，且合并后没有已提交会话或本进程已注册的在线会话和创建临时项
+- **WHEN** 目录查询成功，且当前实例没有任何已提交会话
 - **THEN** 目录返回 HTTP 200、当前 `revision` 和空数组
 
 #### Scenario: 查询发现已提交但未发布 Agent 的分支
@@ -459,49 +463,28 @@ SSE SHALL 将模型增量投影为 `assistant-stream` 的 `text`、`reasoning` �
 - **WHEN** 后端无法读取已提交会话清单，但仍有之前建立的内存目录
 - **THEN** 查询返回错误，客户端保留已展示的目录供后续重试
 
-### Requirement: 目录新增与创建失败撤回
+### Requirement: 会话创建落盘后统一广播目录新增
+`POST /api/sessions` SHALL 以空会话头的确定性持久化提交为唯一成功边界：头提交确认后，尝试保存初始空目录投影并释放写句柄（投影写入或句柄关闭失败仅记录服务端告警，不改变创建成功结论），再与分支初始化统一经 `SessionStore` 触发 `session/created`，由会话目录唯一监听该事件注册条目并广播含完整摘要的 `api-session/added`，随后返回 `201 Created` 和 `{ sessionId }`。空会话头持久化失败 SHALL 直接返回 `500 { code: "session_creation_failed" }`，不注册临时项、不返回 `503 session_creation_unknown`，也不存在创建失败撤回广播。释放已保存会话的 Agent SHALL 保留目录条目。
 
-会话注册进入目录后 SHALL 广播含完整摘要的 `api-session/added`，允许早于持久化。创建结果未知时，后端创建流程 SHALL 独立核实同一次创建的已提交状态，客户端断开后仍继续。只有会话头缺失且写入方确认原事务已经结束、未提交时，后端 SHALL 撤回临时项并广播一次 `api-session/removed`，携带必填的 `reason: "creation-failed"`。核实结果 SHALL 仅应用于仍待核实的同一次创建。单会话历史 GET SHALL 保持只读，不改变目录摘要、版本或核实状态。释放已保存会话的 Agent SHALL 保留目录条目。目录通知 SHALL 由后端状态派生，持久化仍由会话头及日志承担。
+#### Scenario: 空会话落盘确认后广播并支持立即重启恢复
+- **WHEN** 客户端调用 `POST /api/sessions` 创建成功收到 `201`，尚未发送首条消息即重启后端进程
+- **THEN** 创建完成时订阅窗口收到一次 `blank: true` 的 `api-session/added`，重启后 `GET /api/sessions` 与历史查询仍包含该空会话，不会变成 `404`
 
-#### Scenario: 空会话可以在持久化完成前被发现
-- **WHEN** 会话已经注册但会话头尚未提交
-- **THEN** 订阅窗口收到 `api-session/added`，快照也包含该会话，且其 `blank` 为 true
+#### Scenario: 空会话头持久化失败不污染目录
+- **WHEN** `POST /api/sessions` 在提交会话头阶段发生存储故障并回滚
+- **THEN** 接口直接返回 `500 { code: "session_creation_failed" }`，目录快照与 SSE 均不出现该会话，也无需发送撤回帧
 
-#### Scenario: 已广播的创建最终失败
-- **WHEN** 后端确认会话创建失败且会话头未提交
-- **THEN** 后端从快照移除该条目并广播带 `reason: "creation-failed"` 的撤回通知，客户端按会话 ID 幂等移除。首次 POST 若已确认失败，返回 `500 { code: "session_creation_failed" }`
+#### Scenario: 会话头已提交但关闭句柄或初始投影写入失败
+- **WHEN** 空会话头事务已确认提交，随后写句柄 `close()` 报错或初始投影写入告警
+- **THEN** 接口仍返回 `201 Created` 和 `{ sessionId }` 并正常触发 `session/created` 广播新增，单独记录服务端告警，不丢失已提交会话
 
-#### Scenario: 会话头已提交但关闭句柄失败
-- **WHEN** `flush()` 已确认提交，随后 `close()` 失败
-- **THEN** POST 返回 `201 Created` 和 `{ sessionId }`，后端保留同一条目并确认已保存，单独记录关闭错误，不启动核实，也不发送 `api-session/removed`
-
-#### Scenario: 提交报错后需要核实
-- **WHEN** 写入未能给出明确的提交结果
-- **THEN** 后端使用新的 SQLite 读事务核实原会话 ID。响应前确认该次创建已提交时返回 `201 Created` 和 `{ sessionId }`。响应时仍无法确认则返回 `503 { code: "session_creation_unknown", sessionId }` 并保留临时项
-
-#### Scenario: 客户端断开后继续核实
-- **WHEN** POST 返回 `503`，且临时读取失败或无法排除原事务仍会提交
-- **THEN** 即使客户端断开且没有后续请求，后端仍保留临时项并安排重试。确认已提交时保留原条目和版本。确认未提交时先移除临时项，再发布一次撤回通知并推进一个版本。重试次数本身不触发撤回
-
-#### Scenario: 核实必须使用新的已提交视图
-- **WHEN** 提交结果未知，先前的读事务可能仍持有旧快照
-- **THEN** 后端以新的已提交视图核对本次创建身份。读不到会话头时，须先确认原写事务结束，再以新的已提交视图确认头仍不存在才撤回。读取失败或无法取得新的视图时保持待核实
-
-#### Scenario: 同一创建尝试的并发调用及同 ID 重试
-- **WHEN** 后端收到同一次创建的并发调用，或该尝试返回 503 后再次收到同一次调用
-- **THEN** 复用原写入结果和至多一个后台核实任务。同 ID 的新尝试仅在确认旧尝试未提交且写入权已释放后才可开始。找到匹配的已提交头时确认原条目并保持版本，身份冲突不视为成功
-
-#### Scenario: 关停期间创建核实返回或才变为未知
-- **WHEN** 后端开始关停，而在途创建请求随后才得到未知结果，或已启动的核实随后返回
-- **THEN** 不再调度核实，取消等待中的定时器，迟到的后台结果不确认保存、不撤回条目、不改变目录版本
-
-#### Scenario: 旧读取或旧尝试迟到
-- **WHEN** 提交前开始的历史 GET 在创建进入待核实后才返回 `404`，或某次核实返回时当前待核实的已是另一次创建尝试
-- **THEN** 迟到结果不确认保存、不撤回条目，也不改变目录版本
+#### Scenario: 普通新建与分支创建共用同一发布通道
+- **WHEN** 系统分别完成一次普通空会话落盘和一次分支会话首批落盘
+- **THEN** 两者均通过 `SessionStore` 发布 `session/created` 驱动 `api-session/added`（普通空会话派发后立即释放 `SessionStore` 内存引用，不驻留 `ReActAgent`）
 
 #### Scenario: 已保存会话的 Agent 被释放
 - **WHEN** 已保存会话的 Agent 退出注册表
-- **THEN** 目录仍列出该会话，查询到的 `running` 为 false，也不以创建失败撤回该条目
+- **THEN** 目录仍列出该会话，查询到的 `running` 为 `false`
 
 ### Requirement: 目录空会话状态由 Turn 派生
 
@@ -517,9 +500,9 @@ SSE SHALL 将模型增量投影为 `assistant-stream` 的 `text`、`reasoning` �
 
 ### Requirement: 会话目录元数据检查点
 
-后端 SHALL 保存已提交前缀的 `blank`、`lastPromptAt` 和事件数。默认累计 200 条已提交事件或首条待保存事件提交满 5 秒时触发保存。创建提交、已提交的 `turn/end` 和会话释放也 SHALL 触发保存。新空会话首次提交时 SHALL 保存 `blank: true` 和 `lastPromptAt: null`。保存检查点 SHALL 不推进 SSE 进度。
+后端 SHALL 通过独立于核心事件存储的 `SessionProjectionStore` 保存已提交前缀的 `blank`、`lastPromptAt`、继承数和事件数。核心层目录检查点协调器 SHALL 在默认累计 200 条已提交事件或首条待保存已提交事件满 5 秒时触发保存；创建提交、已提交的 `turn/end` 和写句柄关闭也 SHALL 触发保存。新空会话首次提交时 SHALL 保存 `blank: true` 和 `lastPromptAt: null`。检查点写入失败 SHALL 仅记录服务端告警，不阻塞或回滚权威会话头与事件提交，也不推进 SSE 进度。
 
-启动重建及列表查询 SHALL 用已提交元数据和检查点生成冷摘要，不读事件正文。检查点有效并覆盖当前已提交前缀时，目录 SHALL 采用其 `blank`，并取 `createdAt` 和 `lastPromptAt` 的较大值作为 `updatedAt`。后者为 `null` 时取 `createdAt`。缺少有效检查点、检查点落后或无法验证分支继承边界时，目录 SHALL 使用 `blank: false` 和 `updatedAt: createdAt`。
+启动重建及列表查询 SHALL 组合 `SessionPersistence.list()` 与 `SessionProjectionStore` 生成冷摘要，不读事件正文。检查点有效并覆盖当前已提交 `eventCount` 时，目录 SHALL 采用其 `blank`，并取 `createdAt` 和 `lastPromptAt` 的较大值作为 `updatedAt`。后者为 `null` 时取 `createdAt`。缺少有效检查点、检查点落后、检查点读取失败或无法验证分支继承边界时，目录 SHALL 使用 `blank: false` 和 `updatedAt: createdAt`。
 
 #### Scenario: 只有已提交会话头参与重建
 - **WHEN** 后端在新会话头提交前崩溃并重启
@@ -538,7 +521,7 @@ SSE SHALL 将模型增量投影为 `assistant-stream` 的 `text`、`reasoning` �
 - **THEN** 启动重建与 GET 仍包含该会话，以 blank 为 false、updatedAt 为 createdAt 生成冷摘要。其他有效会话不受影响，GET 不推进目录版本
 
 #### Scenario: 旧会话缺少检查点
-- **WHEN** 已提交会话没有可用的目录元数据检查点
+- **WHEN** 已提交会话没有可用的目录元数据检查点，或投影存储未返回该条目
 - **THEN** 目录列出该会话并以创建时间参与排序，无需重放该会话的日志
 
 #### Scenario: 冷分支的检查点缺少可验证的继承边界
@@ -567,9 +550,9 @@ SSE SHALL 将模型增量投影为 `assistant-stream` 的 `text`、`reasoning` �
 
 ### Requirement: 目录通知就绪帧与版本
 
-Web SHALL 使用独立于聊天 follow 的目录 SSE。服务端 SHALL 完成监听器注册后，以 `{ "type": "api-session/ready" }` 作为首个业务帧。Web 收到就绪帧后 SHALL 请求全量 GET 快照。SSE 消息 SHALL 以 JSON `type` 区分帧类型，`api-session/added` 的 `summary` SHALL 是完整会话摘要，`api-session/removed` SHALL 携带会话 ID 与撤回原因。
+Web SHALL 使用独立于聊天 follow 的目录 SSE。服务端 SHALL 完成监听器注册后，以 `{ "type": "api-session/ready" }` 作为首个业务帧。Web 收到就绪帧后 SHALL 请求全量 GET 快照。SSE 消息 SHALL 以 JSON `type` 区分帧类型，`api-session/added` 的 `summary` SHALL 是完整会话摘要，协议不包含创建失败撤回的 `api-session/removed` 帧。
 
-目录 SSE 进度 `revision` SHALL 是实例内从 `0` 开始的非负安全整数。后端每产生一条实时目录变更，SHALL 在同一个更新点修改对应的实时状态、递增进度一次，并将该序号写入变更帧。列表 GET、就绪帧、运行错误、相同值的重复通知及未改变目录摘要的持久化确认 SHALL 保持当前进度。就绪帧和运行错误 SHALL 不带 `revision`。
+目录 SSE 进度 `revision` SHALL 是实例内从 `0` 开始的非负安全整数。后端每产生一条实时目录变更，SHALL 在同一个更新点修改对应的实时状态、递增进度一次，并将该序号写入变更帧。列表 GET、就绪帧、运行错误及相同值的重复通知 SHALL 保持当前进度。就绪帧和运行错误 SHALL 不带 `revision`。
 
 #### Scenario: 新订阅就绪且无目录变更
 - **WHEN** 新连接完成监听器注册，期间只有 Agent 错误或重复报告相同目录字段值
@@ -600,8 +583,8 @@ Web SHALL 使用独立于聊天 follow 的目录 SSE。服务端 SHALL 完成监
 - **THEN** 旧通知不覆盖快照，最终目录保持 `running: false`
 
 #### Scenario: GET 截点后有目录变化
-- **WHEN** 目录读取期间收到比快照 `revision` 更新的新增、状态更新或撤回通知
-- **THEN** Web 在快照上按顺序重放这些通知，同一 ID 只有一个条目，已撤回的条目不被迟到快照恢复
+- **WHEN** 目录读取期间收到比快照 `revision` 更新的新增、非空更新、运行状态或活动时间通知
+- **THEN** Web 在快照上按顺序重放这些通知，同一 ID 只有一个条目
 
 #### Scenario: 断线期间错过通知或后端重启
 - **WHEN** 目录连接断开，在重连前有跨窗口变化或后端进程重启
