@@ -1,0 +1,30 @@
+.row { position: relative; min-width: 0; }
+.header {
+  position: relative; display: flex; align-items: center; gap: 8px;
+  width: 100%; height: 24px; min-width: 0; padding: 0 6px;
+  border: 0; border-radius: var(--mh-radius-detail); overflow: hidden;
+  background: transparent; color: var(--mh-text-secondary);
+  font-size: 13px; line-height: 24px; text-align: left;
+}
+button.header { cursor: pointer; transition: background-color var(--mh-duration) var(--mh-ease), color var(--mh-duration) var(--mh-ease); }
+@media (hover: hover) { button.header:hover { background: var(--mh-hover); color: var(--mh-text); } }
+button.header:active { background: var(--mh-active); }
+button.header:focus-visible { outline: 2px solid var(--mh-focus); outline-offset: 1px; }
+.icon { display: inline-grid; flex: none; place-items: center; width: 16px; height: 16px; color: var(--mh-text-muted); }
+.icon svg { width: 14px; height: 14px; }
+.chevron { transition: transform var(--mh-duration) var(--mh-ease); }
+.chevron[data-expanded] { transform: rotate(90deg); }
+.label { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--mh-text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.label:has(~ .summary) { max-width: 40%; }
+.summary { flex: 1; min-width: 0; overflow: hidden; color: var(--mh-text-muted); font-family: var(--mh-font-mono); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.sweep {
+  position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--mh-sweep) 50%, transparent 100%);
+  background-size: 200% 100%; animation: sweep 1.8s linear infinite;
+}
+.panel { min-width: 0; margin: 4px 0 8px 22px; }
+@keyframes sweep { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .sweep { display: none; }
+  .chevron, button.header { transition: none; }
+}

@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
+import { QueueScenario } from "./fixtures/QueueScenario.tsx";
 import { compareDirectoryEntries } from "./session/directory-controller.ts";
 import "./theme.css";
 import "./style.css";
@@ -23,12 +24,8 @@ const complete = [...records,
   frame(9, "turn/end", { turn: 1, reason: { kind: "completed" } }),
 ];
 let fixtureConnections = 0;
-if (mode === "light" || mode === "dark") {
-  const light = { "--mh-workspace": "#fff", "--mh-sidebar": "#f9fafb", "--mh-surface": "#fff", "--mh-surface-muted": "#f5f6f7", "--mh-text": "#0f1115", "--mh-text-secondary": "#61666b", "--mh-text-muted": "#727780", "--mh-line": "rgb(0 0 0 / 8%)", "--mh-stroke": "rgb(0 0 0 / 14%)", "--mh-hover": "rgb(38 49 72 / 6%)", "--mh-active": "rgb(38 49 72 / 10%)", "--mh-primary": "#0f1115", "--mh-primary-hover": "#43454a", "--mh-on-primary": "#fff", "--mh-focus": "#4176e6", "--mh-error": "#b42318", "--mh-error-surface": "#fff4f2", "--mh-selection": "#e4edfd" };
-  const dark = { "--mh-workspace": "#232324", "--mh-sidebar": "#1b1b1c", "--mh-surface": "#2c2c2e", "--mh-surface-muted": "#353638", "--mh-text": "#f9fafb", "--mh-text-secondary": "#cfd3d6", "--mh-text-muted": "#adb2b8", "--mh-line": "rgb(255 255 255 / 8%)", "--mh-stroke": "rgb(255 255 255 / 16%)", "--mh-hover": "rgb(255 255 255 / 8%)", "--mh-active": "rgb(255 255 255 / 14%)", "--mh-primary": "#f9fafb", "--mh-primary-hover": "#ebeef2", "--mh-on-primary": "#0f1115", "--mh-focus": "#83aaff", "--mh-error": "#ffaaa2", "--mh-error-surface": "#3a2424", "--mh-selection": "#34415b" };
-  document.documentElement.style.colorScheme = mode;
-  for (const [name, value] of Object.entries(mode === "light" ? light : dark)) document.documentElement.style.setProperty(name, value);
-}
+// 显式主题交给 theme.css 的 data-theme 规则，夹具不再维护第二份颜色表。
+if (mode === "light" || mode === "dark") document.documentElement.dataset.theme = mode;
 const fixtureValues = new Map<string, string>([
   ["mharness.sessions.current", JSON.stringify({ sessionId: "fixture" })],
 ]);
@@ -81,4 +78,5 @@ window.fetch = async (input, init) => {
   return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
 };
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<App />);
+// ?scenario=queue 单独展示受控待发队列；其余场景渲染完整工作区。
+if (root) createRoot(root).render(scenario === "queue" ? <QueueScenario /> : <App />);

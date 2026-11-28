@@ -1,0 +1,13 @@
+.dot { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; }
+.mark { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+/* 形状区分状态：进行中空心脉冲环、完成实心圆、警示菱形、失败方块。 */
+.dot[data-state="ongoing"] { color: var(--mh-ongoing); }
+.dot[data-state="ongoing"] .mark { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; animation: pulse 1.6s var(--mh-ease) infinite; }
+.dot[data-state="done"] { color: var(--mh-success); }
+.dot[data-state="warning"] { color: var(--mh-warning); }
+.dot[data-state="warning"] .mark { width: 6px; height: 6px; border-radius: 1px; transform: rotate(45deg); }
+.dot[data-state="error"] { color: var(--mh-error); }
+.dot[data-state="error"] .mark { border-radius: 1.5px; }
+.label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .dot[data-state="ongoing"] .mark { animation: none; } }

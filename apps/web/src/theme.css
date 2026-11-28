@@ -1,4 +1,5 @@
-/* 视觉变量参考 DSH ui-theme；独立命名使页面无需依赖其插件或全局样式。 */
+/* 视觉变量参考 DSH ui-theme；独立命名使页面无需依赖其插件或全局样式。
+ * 主题默认跟随系统明暗偏好；根元素 data-theme="light"|"dark" 可显式覆盖（夹具与后续主题切换使用）。 */
 :root {
   color-scheme: light;
   --mh-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
@@ -34,10 +35,18 @@
   --mh-selection: #e4edfd;
   --mh-scrollbar: rgb(97 102 107 / 24%);
   --mh-shadow-soft: 0 4px 16px rgb(0 0 0 / 3%), 0 0 24px rgb(0 0 0 / 3%);
+  /* 状态语义色：进行中、成功、琥珀警示、危险悬停、代码块底色与运行扫光。 */
+  --mh-ongoing: #2f6fe4;
+  --mh-success: #1f8a4c;
+  --mh-warning: #b45309;
+  --mh-warning-surface: #fff7e6;
+  --mh-danger-hover: #912018;
+  --mh-code-surface: #f6f7f9;
+  --mh-sweep: rgb(65 118 230 / 10%);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     color-scheme: dark;
     --mh-workspace: #232324;
     --mh-sidebar: #1b1b1c;
@@ -58,5 +67,43 @@
     --mh-error-surface: #3a2424;
     --mh-selection: #34415b;
     --mh-scrollbar: rgb(207 211 214 / 24%);
+    --mh-ongoing: #83aaff;
+    --mh-success: #6fd39a;
+    --mh-warning: #f5b454;
+    --mh-warning-surface: #3a2f1c;
+    --mh-danger-hover: #ffc4bd;
+    --mh-code-surface: #1e1e20;
+    --mh-sweep: rgb(131 170 255 / 12%);
   }
+}
+
+/* 与上方系统深色块逐项一致；theme.test.tsx 校验两者不漂移。 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --mh-workspace: #232324;
+  --mh-sidebar: #1b1b1c;
+  --mh-surface: #2c2c2e;
+  --mh-surface-muted: #353638;
+  --mh-text: #f9fafb;
+  --mh-text-secondary: #cfd3d6;
+  --mh-text-muted: #adb2b8;
+  --mh-line: rgb(255 255 255 / 8%);
+  --mh-stroke: rgb(255 255 255 / 16%);
+  --mh-hover: rgb(255 255 255 / 8%);
+  --mh-active: rgb(255 255 255 / 14%);
+  --mh-primary: #f9fafb;
+  --mh-primary-hover: #ebeef2;
+  --mh-on-primary: #0f1115;
+  --mh-focus: #83aaff;
+  --mh-error: #ffaaa2;
+  --mh-error-surface: #3a2424;
+  --mh-selection: #34415b;
+  --mh-scrollbar: rgb(207 211 214 / 24%);
+  --mh-ongoing: #83aaff;
+  --mh-success: #6fd39a;
+  --mh-warning: #f5b454;
+  --mh-warning-surface: #3a2f1c;
+  --mh-danger-hover: #ffc4bd;
+  --mh-code-surface: #1e1e20;
+  --mh-sweep: rgb(131 170 255 / 12%);
 }
