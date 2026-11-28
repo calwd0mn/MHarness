@@ -17,12 +17,11 @@ test("ready 后读取快照，只发布连续重放后的完整目录", async ()
   connections[0].frame({ type: "api-session/ready" });
   connections[0].frame({ type: "api-session/status", revision: 12, sessionId: "a", running: true });
   connections[0].frame({ type: "api-session/added", revision: 13, summary: summary("b") });
-  connections[0].frame({ type: "api-session/added", revision: 14, summary: summary("b", { blank: false }) });
-  connections[0].frame({ type: "api-session/removed", revision: 15, sessionId: "b", reason: "creation-failed" });
+  connections[0].frame({ type: "api-session/updated", revision: 14, sessionId: "b", blank: false, seq: 0 });
   assert.equal(states.length, 0);
   resolveSnapshot({ revision: 12, sessions: [summary("a")] }); await tick();
-  assert.equal(states.length, 1); assert.equal(states[0].revision, 15);
-  assert.deepEqual(states[0].sessions, [summary("a")]);
+  assert.equal(states.length, 1); assert.equal(states[0].revision, 14);
+  assert.deepEqual(states[0].sessions, [summary("a"), summary("b", { blank: false })]);
   connections[0].frame({ type: "api-session/status", revision: 12, sessionId: "a", running: true });
   assert.equal(states.at(-1).sessions[0].running, false);
   controller.dispose();
@@ -212,27 +211,28 @@ test("销毁释放正在读取的代次并取消已排队的重连", async () =>
   await tick();
 });
 
-test("已覆盖的撤回仅提示对账缺失项，保持已安装快照和版本", async () => {
-  let callbacks;
+test("收到已废止的 api-session/removed 帧视为非法帧并触发重连", async () => {
+  const connections = [];
   const states = [];
-  const missing = [];
+  const scheduled = [];
   const controller = new DirectoryController({
-    connect(connection) { callbacks = connection; return { close() {} }; },
+    connect(callbacks) {
+      const connection = { callbacks, closed: false };
+      connections.push(connection);
+      return { close() { connection.closed = true; } };
+    },
     read: async () => ({ revision: 4, sessions: [summary("kept")] }),
     onState: (state) => states.push(state),
-    onCoveredRemoval: (id) => missing.push(id),
+    schedule: (callback) => { scheduled.push(callback); return () => {}; },
   });
   controller.start();
-  callbacks.frame({ type: "api-session/ready" });
+  connections[0].callbacks.frame({ type: "api-session/ready" });
   await tick();
-  callbacks.frame({ type: "api-session/removed", revision: 2, sessionId: "kept", reason: "creation-failed" });
-  callbacks.frame({ type: "api-session/removed", revision: 4, sessionId: "missing", reason: "creation-failed" });
   assert.equal(states.length, 1);
-  assert.equal(states[0].revision, 4);
+  connections[0].callbacks.frame({ type: "api-session/removed", revision: 5, sessionId: "kept", reason: "creation-failed" });
+  assert.equal(connections[0].closed, true);
+  assert.equal(scheduled.length, 1);
+  assert.equal(states.length, 1);
   assert.deepEqual(states[0].sessions, [summary("kept")]);
-  assert.deepEqual(missing, ["missing"]);
-  callbacks.frame({ type: "api-session/status", revision: 5, sessionId: "kept", running: true });
-  assert.equal(states.at(-1).revision, 5);
-  assert.equal(states.at(-1).sessions[0].running, true);
   controller.dispose();
 });

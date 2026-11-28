@@ -32,11 +32,15 @@ function assertValidSessionId(sessionId: string): void {
   }
 }
 
-function normalizeHeader(header: SessionHeader): SessionHeader {
+function normalizeHeader(header: SessionHeader, validateParentId = true): SessionHeader {
   assertValidSessionId(header.sessionId);
   sessionPositionSchema.parse(header.createdAt);
   if (header.isSeeded === true) {
-    assertValidSessionId(header.parentSession);
+    if (validateParentId) {
+      assertValidSessionId(header.parentSession);
+    } else if (typeof header.parentSession !== "string" || header.parentSession.length === 0) {
+      throw new RangeError(`无效的父会话标识: ${JSON.stringify(header.parentSession)}`);
+    }
     return Object.freeze({
       sessionId: header.sessionId,
       createdAt: header.createdAt,
@@ -56,7 +60,7 @@ function parseStoredHeader(headerJson: string, expectedSessionId?: string): Sess
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("损坏的会话头 JSON");
   }
-  const normalized = normalizeHeader(parsed as SessionHeader);
+  const normalized = normalizeHeader(parsed as SessionHeader, false);
   if (expectedSessionId !== undefined && normalized.sessionId !== expectedSessionId) {
     throw new Error(`会话头标识不匹配: 期望 ${expectedSessionId}，实际 ${normalized.sessionId}`);
   }

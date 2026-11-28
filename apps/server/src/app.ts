@@ -1,4 +1,3 @@
-import { recoverInterruptedSession } from "@mharness/session/server";
 import {
   SqliteSessionDatabase,
   SqliteSessionPersistence,
@@ -19,6 +18,7 @@ import { createMockAdapter } from "./model/providers/mock.ts";
 import { createDeepSeekAdapter } from "./model/providers/deepseek.ts";
 import type { ModelConfig } from "./model/runtime.ts";
 import { LlmRuntime } from "./model/runtime.ts";
+import { ColdFollowCache } from "./session/cold-follow-cache.ts";
 import { registerSessionRoutes } from "./session/routes.ts";
 import { SessionDirectory } from "./session/directory.ts";
 import { registerDirectoryEvents } from "./session/directory-events.ts";
@@ -107,13 +107,13 @@ function createHttpApp(logger: boolean) {
 }
 
 /**
- * 打开新版 SQLite 数据库并组装会话创建和持久历史接口。应用开始服务前完成遗留会话修复。
+ * 打开新版 SQLite 数据库并组装会话创建和持久历史接口。启动阶段仅 O(1) 恢复目录投影，遗留会话按需加载时惰性修复。
  * @param path - 新版库路径，父目录必须存在。
  * @param logger - 是否启用 HTTP 日志，默认关闭。
  * @param runTurn - 可替换的 Turn 驱动。缺省时按环境配置选择模型，未配置 Provider 时使用进程内模拟模型。
  * @param options - 可注入工具注册表、共享审批服务和模型 HTTP 传输；默认提供 HTTP 审批渠道。
  * @returns 尚未开始监听的应用；完成 ready 或 listen 后，可通过 getDecorator("sessionCommands") 获取进程内命令；调用方须关闭应用以释放存储及实例锁。
- * @throws 实例锁冲突或存储格式不受支持时拒绝；后续修复失败会使应用启动失败。
+ * @throws 实例锁冲突或存储格式不受支持时拒绝。
  */
 export async function createEventSessionApp(path: string, logger = false, runTurn?: RunTurn, options: { approvalService?: ApprovalService; toolRegistry?: ToolRegistry; modelFetch?: typeof fetch } = {}) {
   const database = await SqliteSessionDatabase.open(path);
@@ -174,20 +174,10 @@ export async function createEventSessionApp(path: string, logger = false, runTur
       return commands;
     } });
     app.addHook("onReady", async () => {
-      for (const { header } of await activePersistence.list()) {
-        const handle = await activePersistence.open(header.sessionId, "write");
-        if (!handle) throw new Error(`待恢复会话已不可见: ${header.sessionId}`);
-        try {
-          await recoverInterruptedSession(handle);
-        } finally {
-          await handle.close();
-        }
-      }
-      directory = await SessionDirectory.restore(activePersistence);
+      directory = await SessionDirectory.restore(activePersistence, projectionStore);
       recovered = true;
     });
     app.addHook("preClose", async () => {
-      commands.creationController(activePersistence, () => directory).close();
       // 活动 /compact 要先收到取消才能结束 HTTP 请求，关闭错误由 onClose 汇总。
       void agents.close().catch(() => {});
     });
@@ -202,7 +192,8 @@ export async function createEventSessionApp(path: string, logger = false, runTur
         await database.close();
       }
     });
-    registerSessionRoutes(app, sessionsPath, activePersistence, commands, agents, () => directory);
+    const coldFollowCache = new ColdFollowCache();
+    registerSessionRoutes(app, sessionsPath, activePersistence, commands, agents, () => directory, { projectionStore, coldFollowCache });
     registerDirectoryEvents(app, `${localConfig.apiPrefix}/session-directory/events`, () => directory);
     registerApprovalRoutes(app, sessionsPath, activePersistence, agents, approvalService);
     return app;

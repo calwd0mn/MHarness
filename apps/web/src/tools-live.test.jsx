@@ -13,7 +13,8 @@ import { LlmRuntime } from "../../server/src/model/runtime.ts";
 import { ToolRegistry, defineLocalTool } from "../../server/src/tools/registry.ts";
 import { defineLocalToolOutput, HarnessError } from "../../server/src/tools/result.ts";
 import { ApprovalService } from "../../server/src/approval/service.ts";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { openTestSqlite } from "../../server/src/test-support/sqlite.ts";
+import { Session } from "@mharness/session/server";
 import { projectTools } from "./session/tools.ts";
 import { App } from "./App.tsx";
 
@@ -39,12 +40,12 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
   const container = document.createElement("div"); document.body.append(container);
   try {
   const path = join(dir, "events.sqlite");
-  const seed = new SqliteSessionPersistence(path);
+  const seed = await openTestSqlite(path);
   try {
     const session = new Session({ sessionId: "recovered", createdAt: 0 });
-    const handle = await seed.create(session.header);
+    const handle = await seed.persistence.create(session.header);
     await handle.flush();
-    seed.bindWriter(handle, session);
+    handle.bind(session);
     session.append({ type: "turn/start", data: { turn: 1 } });
     session.append({ type: "step/start", data: { turn: 1, step: 1 } });
     session.append({ type: "assistant/message", surfaceOp: "append", data: {

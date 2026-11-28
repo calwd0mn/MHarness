@@ -451,3 +451,51 @@ test("AgentManager 向 handle.bind 透传 projectionStore、onProjectionError �
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("publishCreatedEmptySession 经 session/created 广播空会话、不驻留 Agent 且在监听抛错时仍释放内存引用", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-publish-empty-"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const manager = new AgentManager(db.persistence, async () => {});
+  const seen: Array<{ id: string; createdAt: number; blank: boolean }> = [];
+  const offOk = manager.onSessionCreated((session) => {
+    seen.push({
+      id: session.header.sessionId,
+      createdAt: session.header.createdAt,
+      blank: session.listMetadata.blank,
+    });
+  });
+
+  try {
+    const header = { sessionId: "empty-1", createdAt: 123 };
+    manager.publishCreatedEmptySession(header);
+    assert.deepEqual(seen, [{ id: "empty-1", createdAt: 123, blank: true }]);
+    assert.equal(manager.get("empty-1"), undefined);
+
+    // 内存引用已释放，同 ID 再次发布不会报会话已存在冲突。
+    manager.publishCreatedEmptySession(header);
+    assert.equal(seen.length, 2);
+    assert.equal(manager.get("empty-1"), undefined);
+
+    // 监听器抛错时也必须在 finally 中释放内存引用。
+    const offThrow = manager.onSessionCreated(() => {
+      throw new Error("listener boom");
+    });
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      manager.publishCreatedEmptySession({ sessionId: "empty-2", createdAt: 456 });
+    } finally {
+      console.error = origError;
+      offThrow();
+    }
+    assert.equal(manager.get("empty-2"), undefined);
+    manager.publishCreatedEmptySession({ sessionId: "empty-2", createdAt: 456 });
+    assert.equal(seen.at(-1)?.id, "empty-2");
+    assert.equal(manager.get("empty-2"), undefined);
+  } finally {
+    offOk();
+    await manager.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -15,7 +15,7 @@ const { createServer } = await fromRepo('apps/web/node_modules/vite/dist/node/in
 const { createEventSessionApp } = await fromRepo('apps/server/src/app.ts');
 const { createModelTurnDriver } = await fromRepo('apps/server/src/agent/model-turn.ts');
 const { LlmRuntime } = await fromRepo('apps/server/src/model/runtime.ts');
-const { SqliteSessionPersistence } = await fromRepo('packages/session/src/server.ts');
+const { SqliteSessionPersistence } = await fromRepo('packages/session-sqlite/src/index.ts');
 
 const directory = '/api/session-directory/events';
 const sessions = '/api/sessions';
@@ -27,8 +27,6 @@ const dir = await mkdtemp(join(tmpdir(), 'mharness-directory-browser-'));
 let holdNextModel = false;
 let holdNextCreation = false;
 const modelGate = Promise.withResolvers();
-const createGate = Promise.withResolvers();
-const verifyGate = Promise.withResolvers();
 const originalCreate = SqliteSessionPersistence.prototype.create;
 const frames = [];
 const requests = [];
@@ -220,22 +218,12 @@ async function installInstrumentation(context) {
 }
 
 try {
-  // 首次 flush 要晚于真实 added 帧，才能验证两个窗口收到同一临时会话的撤回。
+  // 注入首次空会话头提交失败，验证确定性 500 响应且不污染目录与 SSE。
   SqliteSessionPersistence.prototype.create = async function (...args) {
     const handle = await originalCreate.apply(this, args);
     if (holdNextCreation) {
       holdNextCreation = false;
-      handle.flush = async () => { await createGate.promise; throw new Error('验收注入的首次 SQLite 提交失败'); };
-      const verify = handle.creationVerifier();
-      let firstCheck = true;
-      handle.creationVerifier = () => async () => {
-        if (firstCheck) {
-          firstCheck = false;
-          return 'unknown';
-        }
-        await verifyGate.promise;
-        return verify();
-      };
+      handle.flush = async () => { throw new Error('验收注入的首次 SQLite 提交失败'); };
     }
     return handle;
   };
@@ -407,54 +395,21 @@ try {
 
   holdNextCreation = true;
   const createMarker = frames.length;
+  const beforeSessions = (await json(sessions)).sessions.map((entry) => entry.sessionId);
   const errorResponse = b.waitForResponse((item) => new URL(item.url()).pathname === sessions && item.request().method() === 'POST');
-  // 先等两窗看到临时项才释放待确认响应。提前观察拒绝，避免超时跳过 finally。
   void errorResponse.catch(() => {});
   await b.getByRole('button', { name: '新建会话' }).click();
-  const failedAdded = await wait('双窗口均收到待提交新增', () => {
-    const additions = frames.slice(createMarker).filter(({ path, frame }) => path === directory && frame.type === 'api-session/added');
-    const left = additions.find(({ window }) => window === 'A')?.frame;
-    const right = additions.find(({ window }) => window === 'B')?.frame;
-    if (!left || !right) return;
-    assertEqual(left, right, '两窗应收到同一个临时项');
-    assert.equal(left.summary.blank, true);
-    return left;
-  });
-  const failedId = failedAdded.summary.sessionId;
-  assert.ok((await json(sessions)).sessions.some((entry) => entry.sessionId === failedId && entry.blank));
-  createGate.resolve();
   const failed = await errorResponse;
-  assert.equal(failed.status(), 503);
-  assertEqual(await failed.json(), { code: 'session_creation_unknown', sessionId: failedId });
-  const pending = b.getByText('创建结果未知，暂未确认。', { exact: true });
-  await pending.waitFor();
-  const withdrawalContext = await browser.newContext({ ignoreHTTPSErrors: true });
-  const withdrawalPage = await withdrawalContext.newPage();
-  await setupWindow(withdrawalPage, 'withdrawal');
-  await withdrawalPage.addInitScript(([name, value]) => localStorage.setItem(name, value), [key, hint(failedId)]);
-  await directoryLoad(withdrawalPage, () => withdrawalPage.goto(origin));
-  await selected(withdrawalPage, failedId);
-  await row(withdrawalPage, failedId).waitFor();
-  const withdrawalStart = requests.length;
-  verifyGate.resolve();
-  await wait('双窗口均收到同一 ID 的撤回', () => ['A', 'B'].every((window) => frames.slice(createMarker).some((entry) =>
-    entry.window === window && entry.path === directory && entry.frame.type === 'api-session/removed' &&
-    entry.frame.reason === 'creation-failed' && entry.frame.sessionId === failedId)));
+  assert.equal(failed.status(), 500);
+  assertEqual(await failed.json(), { code: 'session_creation_failed' });
   await b.getByText('创建会话失败，请重试。', { exact: true }).waitFor();
-  await pending.waitFor({ state: 'hidden' });
-  await row(withdrawalPage, failedId).waitFor({ state: 'hidden' });
-  await assertSelection(withdrawalPage, null, '撤回清除已选临时项');
-  await wait('撤回清除临时项的恢复提示', async () => await storage(withdrawalPage) === hint());
-  assert.equal(requests.slice(withdrawalStart).some(({ window, method, path }) =>
-    (window === 'B' || window === 'withdrawal') && method === 'GET' && path === sessions), false, '撤回反馈应通过现有 SSE 更新');
-  await withdrawalContext.close();
-  assert.equal((await json(sessions)).sessions.some((entry) => entry.sessionId === failedId), false);
-  assert.equal(await row(a, failedId).count(), 0);
-  assert.equal(await row(b, failedId).count(), 0);
-  await assertSelection(a, x, '撤回保留 A 选择');
-  await assertSelection(b, y, '撤回保留 B 选择');
-  assertEqual(await storage(a), hint(x), '撤回保留共享提示');
-  log('首次提交失败撤回', { failedId, status: failed.status(), addedRevision: failedAdded.revision });
+  assert.equal(frames.slice(createMarker).some(({ path, frame }) =>
+    path === directory && (frame.type === 'api-session/added' || frame.type === 'api-session/removed')), false, '头提交失败不应广播目录新增或撤回');
+  assertEqual((await json(sessions)).sessions.map((entry) => entry.sessionId), beforeSessions, '头提交失败不应污染目录快照');
+  await assertSelection(a, x, '创建失败保留 A 选择');
+  await assertSelection(b, y, '创建失败保留 B 选择');
+  assertEqual(await storage(a), hint(x), '创建失败保留共享提示');
+  log('首次头提交失败确定性 500 且无目录污染', { status: failed.status() });
 
   const previousRows = await a.locator('nav button small').allTextContents();
   const directoryBlock = block('A', directory, [['A', follow(x)], ['B', directory], ['B', follow(y)]]);
@@ -533,8 +488,6 @@ try {
 } catch (error) {
   failures.push(error);
 } finally {
-  createGate.resolve();
-  verifyGate.resolve();
   modelGate.resolve();
   for (const state of blocks.values()) state.release();
   for (const { proxyResponse, response } of streams) { proxyResponse.destroy(); response.destroy(); }

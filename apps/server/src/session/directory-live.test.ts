@@ -3,24 +3,25 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SqliteSessionPersistence } from "@mharness/session/server";
 import { AgentManager } from "../agent/manager.ts";
 import { createModelTurnDriver } from "../agent/model-turn.ts";
 import { LlmRuntime } from "../model/runtime.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { SessionDirectory } from "./directory.ts";
 
 test("真实 Agent 在首次 Turn 和收尾时同步更新目录", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-live-"));
-  const path = join(dir, "events.sqlite");
-  const storage = new SqliteSessionPersistence(path);
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
-  const manager = new AgentManager(storage, async () => { await gate; });
-  t.after(async () => { finish(); await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  const manager = new AgentManager(storage, async () => { await gate; }, { projectionStore: db.projectionStore });
+  t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "live", createdAt: 1 });
   await writer.flush();
   await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  await db.projectionStore.put({ sessionId: "live", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   const notices: unknown[] = [];
   directory.onObservation(notice => notices.push(notice));
   manager.onLoaded(agent => directory.observeAgent(agent));
@@ -38,16 +39,16 @@ test("真实 Agent 在首次 Turn 和收尾时同步更新目录", async (t) => 
   assert.deepEqual(notices.at(-1), { type: "api-session/status", sessionId: "live", running: false, revision: before + 1 });
 });
 
-
-
 test("批次逐条发布首次 Turn 与真实用户活动并忽略不推进时间的事件", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-batch-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
-  const manager = new AgentManager(storage, async () => {});
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
+  const manager = new AgentManager(storage, async () => {}, { projectionStore: db.projectionStore });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "batch", createdAt: 100 });
   await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  await db.projectionStore.put({ sessionId: "batch", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("batch");
   const observed: { notice: unknown; updatedAt: number | undefined }[] = [];
@@ -63,21 +64,22 @@ test("批次逐条发布首次 Turn 与真实用户活动并忽略不推进时�
     { notice: { type: "api-session/updated", sessionId: "batch", blank: false, seq: 0, revision: 1 }, updatedAt: 100 },
     { notice: { type: "api-session/activity", sessionId: "batch", updatedAt: 120, revision: 2 }, updatedAt: 120 },
   ]);
-  assert.equal((await directory.query(storage, id => manager.get(id))).revision, 2);
+  assert.equal((await directory.query(storage, db.projectionStore, id => manager.get(id))).revision, 2);
 });
 
 test("公开错误先于退出运行，维护和停止保持目录状态准确", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-error-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   let finish!: () => void;
   let entered!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   const reached = new Promise<void>(resolve => { entered = resolve; });
   const manager = new AgentManager(storage, async context => { context.publish({ type: "agent/error", turn: context.turn, message: "公开错误" }); entered(); await gate; });
-  t.after(async () => { finish(); await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "error", createdAt: 1 });
   await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("error");
   const notices: unknown[] = [];
@@ -96,12 +98,13 @@ test("公开错误先于退出运行，维护和停止保持目录状态准确",
 
 test("运行状态监听器同步停止时等待驱动退出", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-reentrant-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   let signal: AbortSignal | undefined;
   const manager = new AgentManager(storage, async context => { signal = context.signal; await gate; });
-  t.after(async () => { finish(); await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "stop", createdAt: 1 });
   await writer.flush(); await writer.close();
   const agent = await manager.load("stop");
@@ -118,11 +121,12 @@ test("运行状态监听器同步停止时等待驱动退出", async (t) => {
 
 test("目录重入通知保持各监听器版本顺序，idle 发布期间拒绝新任务", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-order-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   const manager = new AgentManager(storage, async () => {});
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const sessionId of ["a", "b"]) { const writer = await storage.create({ sessionId, createdAt: 1 }); await writer.flush(); await writer.close(); }
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   const a = await manager.load("a");
   const b = await manager.load("b");
   let rejected = false;
@@ -140,14 +144,15 @@ test("目录重入通知保持各监听器版本顺序，idle 发布期间拒绝
 
 test("失败终态和驱动拒绝只发送目录错误，不改变聊天错误通知", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-failure-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   const manager = new AgentManager(storage, async context => {
     if (context.session.header.sessionId === "reject") throw new Error("secret");
     context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "secret" } } } });
   });
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const sessionId of ["end", "reject"]) { const writer = await storage.create({ sessionId, createdAt: 1 }); await writer.flush(); await writer.close(); }
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const notices: { type: string; sessionId?: string; message?: string }[] = [];
   directory.onObservation(frame => notices.push(frame));
@@ -166,18 +171,23 @@ test("失败终态和驱动拒绝只发送目录错误，不改变聊天错误�
 
 test("清单读取期间通知后 Agent 释放则重读清单", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-query-release-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
-  const manager = new AgentManager(storage, async context => { context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); });
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
+  const manager = new AgentManager(storage, async context => { context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); }, { projectionStore: db.projectionStore });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "query", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("query");
   let release!: () => void; let captured!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const reached = new Promise<void>(resolve => { captured = resolve; });
   let calls = 0; let online = true;
-  const query = directory.query({ list: async () => { calls++; const records = await storage.list(); if (calls === 1) { captured(); await gate; } return records; } }, id => online ? manager.get(id) : undefined);
+  const query = directory.query(
+    { list: async () => { calls++; const records = await storage.list(); if (calls === 1) { captured(); await gate; } return records; } },
+    db.projectionStore,
+    id => online ? manager.get(id) : undefined,
+  );
   await reached;
   agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
   await agent.waitForIdle(); await manager.close(); online = false; release();
@@ -187,10 +197,10 @@ test("清单读取期间通知后 Agent 释放则重读清单", async (t) => {
   assert.equal(snapshot.revision, directory.snapshot().revision);
 });
 
-
 test("真实模型流缺少 finish 只产生一次目录错误，成功不产生错误", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-model-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   const runtime = new LlmRuntime({ mock: { async *generate(request) {
     if (request.route.model === "success") {
       yield { type: "block-start", index: 0, blockType: "text" };
@@ -201,9 +211,9 @@ test("真实模型流缺少 finish 只产生一次目录错误，成功不产生
   } } });
   let model = "missing";
   const manager = new AgentManager(storage, createModelTurnDriver({ runtime, config: () => ({ provider: "mock", model }), systemPrompt: () => "" }));
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "model", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("model");
   const notices: string[] = [];
@@ -222,14 +232,15 @@ test("真实模型流缺少 finish 只产生一次目录错误，成功不产生
 
 test("取消驱动不产生目录错误", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-cancel-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   const manager = new AgentManager(storage, async context => {
     await new Promise<void>(resolve => context.signal.addEventListener("abort", () => resolve(), { once: true }));
     throw new DOMException("cancelled", "AbortError");
   });
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "cancel", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("cancel");
   const errors: unknown[] = [];
@@ -242,11 +253,12 @@ test("取消驱动不产生目录错误", async (t) => {
 
 test("第二次清单读取期间再次离线变化时有界合并", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-query-twice-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   const manager = new AgentManager(storage, async context => { context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); });
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const sessionId of ["first", "second"]) { const writer = await storage.create({ sessionId, createdAt: 1 }); await writer.flush(); await writer.close(); }
-  const directory = await SessionDirectory.restore(storage);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore);
   manager.onLoaded(agent => directory.observeAgent(agent));
   const first = await manager.load("first"); const second = await manager.load("second");
   let releaseFirst!: () => void; let releaseSecond!: () => void;
@@ -254,12 +266,16 @@ test("第二次清单读取期间再次离线变化时有界合并", async (t) =
   const gates = [new Promise<void>(resolve => { releaseFirst = resolve; }), new Promise<void>(resolve => { releaseSecond = resolve; })];
   const reached = [new Promise<void>(resolve => { enteredFirst = resolve; }), new Promise<void>(resolve => { enteredSecond = resolve; })];
   const online = new Set(["first", "second"]); let calls = 0;
-  const query = directory.query({ list: async () => {
-    const index = calls++; const records = await storage.list();
-    if (index === 0) enteredFirst(); else if (index === 1) enteredSecond();
-    if (index < gates.length) await gates[index];
-    return records;
-  } }, id => online.has(id) ? manager.get(id) : undefined);
+  const query = directory.query(
+    { list: async () => {
+      const index = calls++; const records = await storage.list();
+      if (index === 0) enteredFirst(); else if (index === 1) enteredSecond();
+      if (index < gates.length) await gates[index];
+      return records;
+    } },
+    db.projectionStore,
+    id => online.has(id) ? manager.get(id) : undefined,
+  );
   await reached[0];
   first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.stop(); online.delete("first"); releaseFirst();
   await reached[1];
@@ -270,46 +286,32 @@ test("第二次清单读取期间再次离线变化时有界合并", async (t) =
   assert.deepEqual(result.sessions.map(item => item.blank), [false, false]);
 });
 
-test("取消与已标记存储故障并发时仍通知目录错误", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "mh-directory-cancel-storage-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
-  const manager = new AgentManager(storage, async context => {
-    await new Promise<void>(resolve => context.signal.addEventListener("abort", () => resolve(), { once: true }));
-    context.blockStorage(new Error("private storage failure"));
-    throw new Error("private hook failure");
-  });
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
-  const writer = await storage.create({ sessionId: "storage", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage); manager.onLoaded(agent => directory.observeAgent(agent));
-  const agent = await manager.load("storage");
-  const frames: unknown[] = []; const chat: unknown[] = [];
-  directory.onObservation(frame => frames.push(frame));
-  agent.onObservation(frame => { if (frame.type === "agent/error") chat.push(frame); });
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
-  await Promise.resolve(); agent.cancel(); await agent.waitForIdle();
-  assert.deepEqual(frames.filter(frame => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "api-session/error"), [{ type: "api-session/error", sessionId: "storage", message: "本轮执行失败" }]);
-  assert.deepEqual(chat, []);
-});
-
-test("真实 v2 重读检查点落后时保留首读期间已观察活动", async (t) => {
+test("重读检查点落后时保留首读期间已观察活动", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-v2-stale-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite")); storage.upgradeDirectoryMetadata();
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
+  // 不给 AgentManager 注入 projectionStore，使检查点保持在 eventCount=0 的落后状态。
   const manager = new AgentManager(storage, async () => {});
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "stale", createdAt: 1 }); await writer.flush(); await writer.close();
+  await db.projectionStore.put({ sessionId: "stale", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });
   const initial = (await storage.list())[0];
-  assert.equal(initial?.eventCount, 0); assert.equal(initial?.listMetadata?.blank, true);
-  const directory = await SessionDirectory.restore(storage); manager.onLoaded(agent => directory.observeAgent(agent));
+  assert.equal(initial?.eventCount, 0); assert.equal((await db.projectionStore.get("stale"))?.metadata.blank, true);
+  const directory = await SessionDirectory.restore(storage, db.projectionStore); manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("stale");
   let release!: () => void; let entered!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; }); const reached = new Promise<void>(resolve => { entered = resolve; });
   let calls = 0; let online = true; const notices: unknown[] = [];
   directory.onObservation(frame => notices.push(frame));
-  const query = directory.query({ list: async () => { const result = await storage.list(); if (++calls === 1) { entered(); await gate; } return result; } }, id => online ? manager.get(id) : undefined);
+  const query = directory.query(
+    { list: async () => { const result = await storage.list(); if (++calls === 1) { entered(); await gate; } return result; } },
+    db.projectionStore,
+    id => online ? manager.get(id) : undefined,
+  );
   await reached;
   agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] }); await agent.waitForIdle();
   await agent.session.flush(); await agent.stop(); online = false;
-  const record = (await storage.list())[0]; assert.equal(record?.eventCount, 2); assert.equal(record?.listMetadata?.eventCount, 0);
+  const record = (await storage.list())[0]; assert.equal(record?.eventCount, 2); assert.equal((await db.projectionStore.get("stale"))?.eventCount, 0);
   const notificationsBeforeRead = notices.length;
   release(); const result = await query;
   assert.equal(calls, 2); assert.equal(notices.length, notificationsBeforeRead);
@@ -319,17 +321,22 @@ test("真实 v2 重读检查点落后时保留首读期间已观察活动", asyn
 
 test("仅被 GET 发现的分支在第二次读取期间变化并离线", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-v2-fork-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite")); storage.upgradeDirectoryMetadata();
-  const manager = new AgentManager(storage, async () => {});
-  t.after(async () => { await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
+  const manager = new AgentManager(storage, async () => {}, { projectionStore: db.projectionStore });
+  t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "first", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage); manager.onLoaded(agent => directory.observeAgent(agent));
+  const directory = await SessionDirectory.restore(storage, db.projectionStore); manager.onLoaded(agent => directory.observeAgent(agent));
   const first = await manager.load("first");
   let releaseFirst!: () => void; let releaseSecond!: () => void; let enteredFirst!: () => void; let enteredSecond!: () => void;
   const gates = [new Promise<void>(resolve => { releaseFirst = resolve; }), new Promise<void>(resolve => { releaseSecond = resolve; })];
   const reached = [new Promise<void>(resolve => { enteredFirst = resolve; }), new Promise<void>(resolve => { enteredSecond = resolve; })];
   const online = new Set(["first", "fork"]); let calls = 0;
-  const query = directory.query({ list: async () => { const index = calls++; const records = await storage.list(); if (index === 0) enteredFirst(); if (index === 1) enteredSecond(); if (index < 2) await gates[index]; return records; } }, id => online.has(id) ? manager.get(id) : undefined);
+  const query = directory.query(
+    { list: async () => { const index = calls++; const records = await storage.list(); if (index === 0) enteredFirst(); if (index === 1) enteredSecond(); if (index < 2) await gates[index]; return records; } },
+    db.projectionStore,
+    id => online.has(id) ? manager.get(id) : undefined,
+  );
   await reached[0];
   const branch = await manager.initializeFork({ sessionId: "fork", createdAt: 1, isSeeded: true, parentSession: "first" }, async () => []);
   first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.session.flush(); await first.stop(); online.delete("first"); releaseFirst();
@@ -342,13 +349,15 @@ test("仅被 GET 发现的分支在第二次读取期间变化并离线", async 
 
 test("真实 Agent 的全部业务监听按领域参数交付", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-business-"));
-  const storage = new SqliteSessionPersistence(join(dir, "events.sqlite"));
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  const storage = db.persistence;
   let finish!: () => void; let entered!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; }); const reached = new Promise<void>(resolve => { entered = resolve; });
   const manager = new AgentManager(storage, async context => { context.publish({ type: "agent/error", turn: context.turn, message: "公开错误" }); entered(); await gate; });
-  t.after(async () => { finish(); await manager.close(); await storage.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "business", createdAt: 1 }); await writer.flush(); await writer.close();
-  const directory = await SessionDirectory.restore(storage); manager.onLoaded(agent => directory.observeAgent(agent));
+  await db.projectionStore.put({ sessionId: "business", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });
+  const directory = await SessionDirectory.restore(storage, db.projectionStore); manager.onLoaded(agent => directory.observeAgent(agent));
   const business: unknown[] = [];
   directory.on("api-session/status", (id, running) => business.push(["status", id, running]));
   directory.on("api-session/updated", (id, blank, seq) => business.push(["updated", id, blank, seq]));

@@ -42,11 +42,11 @@ beforeEach(async () => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
 
-test("创建结果未知时显示非交互状态并保留选择", async () => {
-  fetch.mockResolvedValueOnce({ status: 503, json: async () => ({ code: "session_creation_unknown", sessionId: "pending" }) });
+test("创建失败时显示失败提示并保留当前选择", async () => {
+  fetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ code: "session_creation_failed" }) });
   await click(button("新建会话"));
-  expect(container.textContent).toContain("创建结果未知");
-  expect(button("核实待保存会话")).toBeUndefined();
+  expect(container.textContent).toContain("创建会话失败，请重试。");
+  expect(container.textContent).not.toContain("创建结果未知");
   expect(localStorage.getItem("mharness.sessions.current")).toBe('{"sessionId":"a"}');
   expect(connections.map(({ url }) => url)).toEqual(["/api/sessions/a/follow"]);
   expect(fetch.mock.calls).toHaveLength(1);

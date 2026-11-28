@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { get, type IncomingMessage } from "node:http";
 import { test } from "node:test";
 import { sessionDirectoryFrameSchema, type SessionDirectoryFrame } from "@mharness/session/contracts";
-import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+import { Session } from "@mharness/session/server";
+import { SqliteSessionPersistence } from "@mharness/session-sqlite";
 import { createEventSessionApp } from "../app.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 
 async function connect(base: string) {
   const request = get(`${base}/api/session-directory/events`, { agent: false, headers: { connection: "close" } });
@@ -53,7 +55,7 @@ test("真实目录连接首先收到 ready", { timeout: 10000 }, async (t) => {
   try { assert.deepEqual(await stream.next(), { type: "api-session/ready" }); } finally { stream.abort.abort(); }
 });
 
-test("两个真实连接按序接收创建、运行、活动、错误、空闲和撤回", { timeout: 15000 }, async (t) => {
+test("两个真实连接按序接收创建、运行、活动、错误和空闲，且头提交失败不广播也不推进版本", { timeout: 15000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-sse-live-")); const path = join(dir, "events.sqlite");
   let finish!: () => void; let entered!: () => void;
   const gate = new Promise<void>((resolve) => { finish = resolve; });
@@ -83,29 +85,47 @@ test("两个真实连接按序接收创建、运行、活动、错误、空闲�
     assert.deepEqual(await both(), { type: "api-session/activity", sessionId, updatedAt: now, revision: 4 });
     assert.deepEqual(await both(), { type: "api-session/error", sessionId, message: "公开错误" });
     finish(); assert.deepEqual(await both(), { type: "api-session/status", sessionId, running: false, revision: 5 });
+
+    // 头提交失败时直接 500，不发 added/removed 也不推进版本。
     const create = SqliteSessionPersistence.prototype.create;
-    t.mock.method(SqliteSessionPersistence.prototype, "create", async function (this: SqliteSessionPersistence, ...args: Parameters<typeof create>) {
+    const failOnce = t.mock.method(SqliteSessionPersistence.prototype, "create", async function (this: SqliteSessionPersistence, ...args: Parameters<typeof create>) {
       const handle = await create.apply(this, args);
       t.mock.method(handle, "flush", async () => { throw new Error("创建失败"); });
       return handle;
     });
     const failed = await fetch(`${base}/api/sessions`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     assert.equal(failed.status, 500);
-    const pending = await both(); assert.equal(pending.type, "api-session/added");
-    if (pending.type !== "api-session/added") throw new Error("预期待确认新增");
-    assert.equal(pending.revision, 6);
-    assert.deepEqual(await both(), { type: "api-session/removed", sessionId: pending.summary.sessionId, reason: "creation-failed", revision: 7 });
+    failOnce.mock.restore();
+
+    const okAfterFail = await fetch(`${base}/api/sessions`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    assert.equal(okAfterFail.status, 201);
+    const { sessionId: secondId } = await okAfterFail.json() as { sessionId: string };
+    const nextAdded = await both();
+    assert.equal(nextAdded.type, "api-session/added");
+    if (nextAdded.type !== "api-session/added") throw new Error("预期后续新增帧");
+    assert.equal(nextAdded.revision, 6);
+    assert.equal(nextAdded.summary.sessionId, secondId);
   } finally { a.abort.abort(); b.abort.abort(); }
 });
 
 test("订阅不扫描清单，GET 安静补齐分支并校正冷摘要", { timeout: 15000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-sse-query-")); const path = join(dir, "events.sqlite");
-  const fixture = new SqliteSessionPersistence(path); fixture.upgradeDirectoryMetadata();
-  const cold = await fixture.create({ sessionId: "cold", createdAt: 1 }); await cold.flush(); await cold.close();
-  const { DatabaseSync } = await import("node:sqlite"); const db = new DatabaseSync(path);
-  db.exec("DELETE FROM mh_session_list_metadata WHERE session_id='cold'");
+  const fixture = await openTestSqlite(path);
+  try {
+    const cold = await fixture.persistence.create({ sessionId: "cold", createdAt: 1 });
+    await cold.flush(); await cold.close();
+    const child = new Session({ sessionId: "branch", createdAt: 2, isSeeded: true, parentSession: "cold" }, { seed: { kind: "fork", events: [] } });
+    const branch = await fixture.persistence.create(child.header, { inheritedEventCount: 0 });
+    await branch.append(child.snapshot().events); await branch.close();
+    await fixture.projectionStore.put({ sessionId: "branch", eventCount: 1, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });
+  } finally {
+    await fixture.close();
+  }
+
   const app = await createEventSessionApp(path);
-  t.after(async () => { await app.close(); db.close(); await fixture.close(); await rm(dir, { recursive: true, force: true }); });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path);
+  t.after(async () => { await app.close(); db.close(); await rm(dir, { recursive: true, force: true }); });
   const base = await app.listen({ port: 0, host: "127.0.0.1" });
   const list = SqliteSessionPersistence.prototype.list; const open = SqliteSessionPersistence.prototype.open;
   let lists = 0; let opens = 0;
@@ -114,9 +134,7 @@ test("订阅不扫描清单，GET 安静补齐分支并校正冷摘要", { timeo
   const a = await connect(base); const b = await connect(base);
   try {
     assert.deepEqual(await a.next(), { type: "api-session/ready" }); assert.deepEqual(await b.next(), { type: "api-session/ready" });
-    const child = new Session({ sessionId: "branch", createdAt: 2, isSeeded: true, parentSession: "cold" }, { seed: { kind: "fork", events: [] } });
-    const branch = await fixture.create(child.header, { inheritedEventCount: 0 }); await branch.append(child.snapshot().events); await branch.close();
-    db.prepare("INSERT INTO mh_session_list_metadata VALUES (?, 1, NULL, 0, 0)").run("cold");
+    db.prepare("INSERT OR REPLACE INTO mh_session_projections (session_id, event_count, inherited_count, blank, last_prompt_at) VALUES (?, 0, 0, 1, NULL)").run("cold");
     assert.equal(lists, 0); assert.equal(opens, 0);
     const snapshot = await (await fetch(`${base}/api/sessions`)).json() as { revision: number; sessions: { sessionId: string; blank: boolean }[] };
     assert.equal(snapshot.revision, 0); assert.equal(snapshot.sessions.find((item) => item.sessionId === "branch")?.blank, true);
@@ -141,8 +159,6 @@ test("订阅不扫描清单，GET 安静补齐分支并校正冷摘要", { timeo
     await b.closed;
   } finally { a.abort.abort(); b.abort.abort(); }
 });
-
-
 
 test("真实目录心跳不触发清单扫描或打开日志", { timeout: 10000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-sse-heartbeat-"));

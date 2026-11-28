@@ -81,12 +81,25 @@ export class AgentManager {
     return task;
   }
   /**
-   * 观察之后成功发布的分支；回调可立即查询 Agent 和完整初始快照。
+   * 观察之后成功发布的普通空会话或分支；回调可立即查询完整初始快照（分支同时可查询 Agent）。
    * @param listener - 接收新发布 Session 的观察者。
    * @returns 解除订阅的函数。
    */
   onSessionCreated(listener: (session: Session) => void): () => void {
     return this.#sessions.on("session/created", listener);
+  }
+
+  /**
+   * 为已确认提交的普通空会话派发 `session/created` 通知，派发后立即释放内存引用且不创建或驻留 Agent。
+   * @param header - 已提交空会话的会话头。
+   */
+  publishCreatedEmptySession(header: SessionHeader): void {
+    const session = this.#sessions.prepare(header);
+    try {
+      this.#sessions.publish(session);
+    } finally {
+      this.#sessions.release(session);
+    }
   }
 
   /**

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { createSessionResponseSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
+import { createSessionResponseSchema, followFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
 import { startMockMcp } from "../../mock-mcp/src/server.ts";
 
 async function waitFor<T>(check: () => Promise<T | undefined>): Promise<T> {
@@ -122,18 +122,62 @@ test("强制终止后仅恢复已派发未知结果与尚未派发声明", { tim
     assert.equal(messages.filter(value => typeof value === "object" && value !== null && "model" in value).length, 1);
     const exited = once(child, "exit"); child.kill(); await exited;
     const replacement = await start();
-    const history = rawSessionHistorySchema.parse(await (await fetch(replacement.origin + url)).json());
-    const recovered = history.records;
-    assert.deepEqual(recovered.slice(0, prefix.length), prefix);
-    const results = recovered.filter(record => record.event.type === "tool/result").map(record => record.event);
+    // 启动零写库：重启后物理已提交历史仍保持崩溃前缀
+    assert.deepEqual(rawSessionHistorySchema.parse(await (await fetch(replacement.origin + url)).json()).records, prefix);
+    // 冷 follow 返回确定性闭合投影，且不写库、不请求模型、不重放工具副作用
+    const followAbort = new AbortController();
+    const followResponse = await fetch(replacement.origin + url + "/follow", { signal: followAbort.signal });
+    assert.equal(followResponse.status, 200);
+    assert.ok(followResponse.body);
+    const reader = followResponse.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let snapshotFrame: ReturnType<typeof followFrameSchema.parse> | undefined;
+    try {
+      while (!snapshotFrame) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const dataLine = block.split("\n").find((line) => line.startsWith("data:"));
+          if (dataLine) {
+            snapshotFrame = followFrameSchema.parse(JSON.parse(dataLine.slice(5).trim()));
+            break;
+          }
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      followAbort.abort();
+      await reader.cancel().catch(() => {});
+    }
+    assert.equal(snapshotFrame.type, "snapshot");
+    const projected = snapshotFrame.records;
+    assert.deepEqual(projected.slice(0, prefix.length), prefix);
+    const results = projected.filter(record => record.event.type === "tool/result").map(record => record.event);
     assert.deepEqual(results.map(event => event.type === "tool/result" && [event.data.message.source.callId, event.data.error?.code]), [["write", "TOOL_OUTCOME_UNKNOWN"], ["read", "TOOL_NOT_STARTED"]]);
     assert.ok(results[0]?.type === "tool/result" && results[1]?.type === "tool/result");
     assert.equal(results[0].data.operationId, operation.data.operationId);
     assert.deepEqual(results[0].sourceEventSeqs, [call.seq]);
     assert.deepEqual(results[1].sourceEventSeqs, [declaration.seq]);
-    assert.equal(recovered.filter(record => record.event.type === "step/end").length, 1);
-    assert.equal(recovered.filter(record => record.event.type === "turn/end").length, 1);
-    assert.deepEqual(recovered.at(-1)?.event.data, { turn: 1, reason: { kind: "interrupted" } });
+    assert.equal(projected.filter(record => record.event.type === "step/end").length, 1);
+    assert.equal(projected.filter(record => record.event.type === "turn/end").length, 1);
+    assert.deepEqual(projected.at(-1)?.event.data, { turn: 1, reason: { kind: "interrupted" } });
+    // 冷 follow 后物理库仍未被修改
+    assert.deepEqual(rawSessionHistorySchema.parse(await (await fetch(replacement.origin + url)).json()).records, prefix);
+    // 重发已受理 requestId 触发按需加载落盘确定性收尾（幂等去重，不触发新模型或工具调用）
+    const dedup = await fetch(replacement.origin + url + "/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requestId: "crash", content: [{ type: "text", text: "开始" }] }),
+    });
+    assert.equal(dedup.status, 202);
+    const history = rawSessionHistorySchema.parse(await (await fetch(replacement.origin + url)).json());
+    const recovered = history.records;
+    assert.deepEqual(recovered, projected);
     assert.equal(replacement.messages.filter(value => typeof value === "object" && value !== null && "model" in value).length, 0);
     assert.equal(requests.length, 1);
     assert.deepEqual(upstream.effects(), ["一次效果"]);

@@ -15,6 +15,7 @@ function observedAgent(session: Session): ReActAgent {
     header: session.header,
     access: "write",
     inheritedEventCount: 0,
+    bind: () => {},
     read: async () => session.snapshot().events,
     append: async () => {},
     flush: async () => {},
@@ -101,4 +102,157 @@ test("慢消费者的待发送窗口超限后以终止错误要求重新同步",
   assert.doesNotMatch(result.value ?? "", /"type":"chunk"/);
   assert.equal((await stream.next()).done, true);
   await agent.stop();
+});
+
+test("冷快照在 yield initial 暂停期间触发 onLoaded 时无缝补放构造期后缀且不重复", async () => {
+  const session = new Session({ sessionId: "s", createdAt: 1 }, {
+    seed: {
+      kind: "restore",
+      inheritedEventCount: 0,
+      events: [
+        { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } },
+        { type: "turn/end", seq: 1, time: 10, data: { turn: 1, reason: { kind: "interrupted" } } },
+      ],
+    },
+  });
+  const agent = observedAgent(session);
+  let onLoadedListener: ((value: ReActAgent) => void) | undefined;
+  const manager = {
+    get: () => undefined,
+    onLoaded: (listener: (value: ReActAgent) => void) => {
+      onLoadedListener = listener;
+      return () => {};
+    },
+  };
+  const signal = new AbortController();
+  // 模拟冷快照只读到 seq=0（尚未包含 seq=1 的确定性收尾）
+  const stream = followSession(manager, async () => ({
+    sessionId: "s",
+    inheritedEventCount: 0,
+    cursor: 0,
+    records: [{ type: "event", event: { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } } }],
+  }), "s", signal.signal);
+  try {
+    // 消费首帧后生成器暂停在 `yield initial`
+    const first = await stream.next();
+    assert.match(first.value ?? "", /"cursor":0/);
+    assert.ok(onLoadedListener);
+    // 在生成器停留在 `yield initial` 期间触发加载并紧接着追加新 Turn 事件
+    onLoadedListener(agent);
+    session.append({ type: "turn/start", data: { turn: 2 } });
+
+    const second = await stream.next();
+    assert.match(second.value ?? "", /"seq":1/);
+    assert.match(second.value ?? "", /"type":"turn\/end"/);
+
+    const third = await stream.next();
+    assert.match(third.value ?? "", /"seq":2/);
+    assert.match(third.value ?? "", /"type":"turn\/start"/);
+  } finally {
+    signal.abort();
+    await stream.return(undefined);
+    await agent.stop();
+  }
+});
+
+test("冷快照已包含确定性收尾时 onLoaded 幂等跳过不高于 cursor 的事件并无缝衔接新 Turn", async () => {
+  const session = new Session({ sessionId: "s", createdAt: 1 }, {
+    seed: {
+      kind: "restore",
+      inheritedEventCount: 0,
+      events: [
+        { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } },
+        { type: "turn/end", seq: 1, time: 10, data: { turn: 1, reason: { kind: "interrupted" } } },
+      ],
+    },
+  });
+  const agent = observedAgent(session);
+  let onLoadedListener: ((value: ReActAgent) => void) | undefined;
+  const manager = {
+    get: () => undefined,
+    onLoaded: (listener: (value: ReActAgent) => void) => {
+      onLoadedListener = listener;
+      return () => {};
+    },
+  };
+  const signal = new AbortController();
+  const stream = followSession(manager, async () => ({
+    sessionId: "s",
+    inheritedEventCount: 0,
+    cursor: 1,
+    records: [
+      { type: "event", event: { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } } },
+      { type: "event", event: { type: "turn/end", seq: 1, time: 10, data: { turn: 1, reason: { kind: "interrupted" } } } },
+    ],
+  }), "s", signal.signal);
+  try {
+    const first = await stream.next();
+    assert.match(first.value ?? "", /"cursor":1/);
+    const waiting = stream.next();
+    // 稍后触发 onLoaded 并追加 seq=2
+    await Promise.resolve();
+    assert.ok(onLoadedListener);
+    onLoadedListener(agent);
+    session.append({ type: "turn/start", data: { turn: 2 } });
+
+    const next = await waiting;
+    assert.match(next.value ?? "", /"seq":2/);
+    assert.match(next.value ?? "", /"type":"turn\/start"/);
+  } finally {
+    signal.abort();
+    await stream.return(undefined);
+    await agent.stop();
+  }
+});
+
+test("onLoaded 补放构造期后缀超出待发送窗口上限时发出终止同步错误", async () => {
+  const bigText = "x".repeat(1_048_576);
+  const session = new Session({ sessionId: "s", createdAt: 1 }, {
+    seed: {
+      kind: "restore",
+      inheritedEventCount: 0,
+      events: [
+        { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } },
+        {
+          type: "user/message",
+          seq: 1,
+          time: 11,
+          surfaceOp: "append",
+          data: { id: "u1", role: "user", source: { kind: "user" }, turn: 1, requestId: "r1", content: [{ type: "text", text: bigText }] },
+        },
+      ],
+    },
+  });
+  const agent = observedAgent(session);
+  let onLoadedListener: ((value: ReActAgent) => void) | undefined;
+  const manager = {
+    get: () => undefined,
+    onLoaded: (listener: (value: ReActAgent) => void) => {
+      onLoadedListener = listener;
+      return () => {};
+    },
+  };
+  const signal = new AbortController();
+  const stream = followSession(manager, async () => ({
+    sessionId: "s",
+    inheritedEventCount: 0,
+    cursor: 0,
+    records: [{ type: "event", event: { type: "turn/start", seq: 0, time: 10, data: { turn: 1 } } }],
+  }), "s", signal.signal);
+  try {
+    await stream.next();
+    const waiting = stream.next();
+    await Promise.resolve();
+    assert.ok(onLoadedListener);
+    onLoadedListener(agent);
+
+    const failure = await waiting;
+    assert.match(failure.value ?? "", /"type":"error"/);
+    assert.match(failure.value ?? "", /"code":"follow_sync_failed"/);
+    assert.equal((await stream.next()).done, true);
+  } finally {
+    signal.abort();
+    await stream.return(undefined);
+    await agent.stop();
+  }
 });

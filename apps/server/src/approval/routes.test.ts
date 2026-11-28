@@ -73,14 +73,37 @@ test("恢复仅保留 asked 时拒绝迟到答复且不重启审批", async (t) 
   await handle.close();
   await sqlite.close();
   const app = await createEventSessionApp(path);
+  const controller = new AbortController();
   try {
+    const origin = await app.listen({ host: "127.0.0.1", port: 0 });
     const result = await app.inject({ method: "POST", url: "/api/sessions/old/approvals/old-approval/decision", payload: { outcome: "allowed-once" } });
     assert.equal(result.statusCode, 409);
     assert.deepEqual(result.json(), { code: "approval_not_active" });
+    // 启动不写库，GET /:sessionId 保持物理已提交前缀
     const history = (await app.inject({ method: "GET", url: "/api/sessions/old" })).json();
     assert.equal(history.records.filter((r: { event: { type: string } }) => r.event.type === "approval/decided").length, 0);
-    assert.equal(history.records.filter((r: { event: { type: string } }) => r.event.type === "tool/result").length, 1);
-  } finally { await app.close(); }
+    assert.equal(history.records.filter((r: { event: { type: string } }) => r.event.type === "tool/result").length, 0);
+    // 冷 follow 返回确定性闭合视图，消除失活审批且仍不写库
+    const response = await fetch(`${origin}/api/sessions/old/follow`, { signal: controller.signal });
+    assert.equal(response.status, 200);
+    assert.ok(response.body);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (!buffer.includes("\n\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += chunk.value;
+    }
+    const firstFrame = JSON.parse(buffer.slice(0, buffer.indexOf("\n\n")).slice(6)) as {
+      type: string;
+      records: { event: { type: string } }[];
+    };
+    assert.equal(firstFrame.type, "snapshot");
+    assert.equal(firstFrame.records.filter((r) => r.event.type === "approval/decided").length, 0);
+    assert.equal(firstFrame.records.filter((r) => r.event.type === "tool/result").length, 1);
+    assert.equal(firstFrame.records.at(-1)?.event.type, "turn/end");
+    await reader.cancel();
+  } finally { controller.abort(); await app.close(); }
 });
 
 test("无渠道结局可由批次保存配对错误且正文不执行", async (t) => {

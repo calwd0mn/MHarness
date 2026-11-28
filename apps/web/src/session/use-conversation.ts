@@ -4,7 +4,6 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   createSessionResponseSchema,
   promptResponseSchema,
-  sessionCreationPendingSchema,
 } from "@mharness/session/contracts";
 import { localConfig } from "../../../../config/local.ts";
 import {
@@ -42,8 +41,7 @@ const initialState: FollowState = {
  * 管理会话目录、选中会话及草稿。关闭会话仅清空本页选择并释放 follow，不取消后台任务。
  * 本页选择需要保存时，follow 等待该次保存完成或失败后再打开。清空共享提示尚未完成时提供等待状态。
  * 目录同步失败时保留已展示目录和恢复提示，卸载时释放两条订阅。
- * 创建返回 503 时仅通过目录撤回或完整快照对账；目录出现该 ID 不代表已确认保存。
- * @returns 页面状态和动作。pendingCreations 为本页尚未对账的未知创建 ID，creationWithdrawn 表示本页未知创建已被撤回或被在途对账确认为缺失；目录重试独立于选中会话的 follow，草稿在页面存活期间按会话保存。
+ * @returns 页面状态和动作；目录重试独立于选中会话的 follow，草稿在页面存活期间按会话保存。
  */
 export function useConversation() {
   const approvals = useApprovals();
@@ -57,11 +55,6 @@ export function useConversation() {
   const directoryRef = useRef(directory);
   const initialized = useRef(false);
   const creationSequence = useRef(0);
-  const removedIds = useRef(new Set<string>());
-  const snapshotKnownIds = useRef(new Set<string>());
-  const completedSnapshot = useRef(0);
-  const directoryMembers = useRef(new Set<string>());
-  const creationInFlight = useRef(false);
   const [directoryFailed, setDirectoryFailed] = useState(false);
   const directoryController = useRef<DirectoryController | null>(null);
   function updateDirectory(next: typeof directory) { directoryRef.current = next; setDirectory(next); }
@@ -95,14 +88,6 @@ export function useConversation() {
   }
   const [notice, setNotice] = useState("");
   const [creating, setCreating] = useState(false);
-  const [pendingCreationChecks, setPendingCreationChecks] = useState<{ id: string; sequence: number }[]>([]);
-  const pendingRef = useRef(pendingCreationChecks);
-  const [creationWithdrawn, setCreationWithdrawn] = useState(false);
-  const pendingCreations = pendingCreationChecks.map(({ id }) => id);
-  function updatePending(items: typeof pendingCreationChecks) { pendingRef.current = items; setPendingCreationChecks(items); }
-  function forgetPendingCreation(id: string) {
-    updatePending(pendingRef.current.filter((item) => item.id !== id));
-  }
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const controller = useRef<FollowController | null>(null);
@@ -175,35 +160,12 @@ export function useConversation() {
         if (!response.ok) throw new Error("目录读取失败");
         return response.json() as Promise<unknown>;
       },
-      onSnapshotStart: () => {
-        snapshotKnownIds.current = new Set(directoryRef.current.entries.map((entry) => entry.sessionId));
-        return creationSequence.current;
-      },
+      onSnapshotStart: () => creationSequence.current,
       onFailure: () => setDirectoryFailed(true),
-      onCoveredRemoval(id) {
-        if (creationInFlight.current) removedIds.current.add(id);
-        if (pendingRef.current.some((item) => item.id === id)) setCreationWithdrawn(true);
-        forgetPendingCreation(id);
-        const current = directoryRef.current;
-        if (!Object.hasOwn(current.protectedIds, id)) return;
-        const protectedIds = { ...current.protectedIds };
-        delete protectedIds[id];
-        const selected = current.selected === id ? null : current.selected;
-        const selectionWrite = current.selected === id ? saveSelection(browserStorage(), null) ?? undefined : current.selectionWrite;
-        updateDirectory({ ...current, entries: current.entries.filter((entry) => entry.sessionId !== id), selected, protectedIds, selectionWrite });
-      },
       onState(next: DirectoryState) {
         const current = directoryRef.current;
         const protectedIds = { ...current.protectedIds };
-        const listedIds = new Set(next.sessions.map((entry) => entry.sessionId));
-        const withdrawnIds = new Set(next.withdrawn ?? []);
-        directoryMembers.current = listedIds;
-        if (next.snapshotToken !== undefined) completedSnapshot.current++;
-        if (next.snapshotToken !== undefined && creationInFlight.current) {
-          for (const id of next.removed) if (snapshotKnownIds.current.has(id)) removedIds.current.add(id);
-        }
-        for (const id of next.withdrawn ?? []) { if (creationInFlight.current) removedIds.current.add(id); delete protectedIds[id]; }
-        for (const entry of next.sessions) { if (!next.errorOnly) { removedIds.current.delete(entry.sessionId); delete protectedIds[entry.sessionId]; } }
+        for (const entry of next.sessions) { if (!next.errorOnly) delete protectedIds[entry.sessionId]; }
         if (next.snapshotToken !== undefined) {
           for (const [id, sequence] of Object.entries(protectedIds)) if (sequence <= next.snapshotToken) delete protectedIds[id];
         }
@@ -218,14 +180,7 @@ export function useConversation() {
         else if (desired && !selected) selectionWrite = saveSelection(browserStorage(), null) ?? undefined;
         initialized.current = true;
         updateDirectory({ entries, selected, protectedIds, selectionWrite });
-        const readStartedAt = next.snapshotToken;
-        const remaining = pendingRef.current.filter(({ id, sequence }) =>
-          !withdrawnIds.has(id) && (readStartedAt === undefined || listedIds.has(id) || (sequence > readStartedAt && !snapshotKnownIds.current.has(id))),
-        );
-        if (remaining.length < pendingRef.current.length) setCreationWithdrawn(true);
-        updatePending(remaining);
         setDirectoryFailed(false);
-        if (readStartedAt !== undefined && remaining.some(({ id, sequence }) => sequence > readStartedAt && !listedIds.has(id))) instance.retry();
       },
     });
     directoryController.current = instance; instance.start();
@@ -233,7 +188,6 @@ export function useConversation() {
   }, []);
 
   function confirmCreation(sessionId: string, revision: number) {
-    forgetPendingCreation(sessionId);
     const current = directoryRef.current;
     const exists = current.entries.some((entry) => entry.sessionId === sessionId);
     const now = Date.now();
@@ -254,27 +208,14 @@ export function useConversation() {
   async function createSession() {
     if (creating) return;
     const revision = selectionRevision.current;
-    const snapshotCount = completedSnapshot.current;
     setCreating(true);
-    creationInFlight.current = true;
-    removedIds.current.clear();
     setNotice("");
-    setCreationWithdrawn(false);
     try {
       const response = await fetch(`${api}/sessions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (response.status === 503) {
-        const result = sessionCreationPendingSchema.parse(await response.json());
-        if (mounted.current && !removedIds.current.has(result.sessionId)) {
-          const pending = { id: result.sessionId, sequence: ++creationSequence.current };
-          updatePending([...pendingRef.current.filter((item) => item.id !== pending.id), pending]);
-          if (completedSnapshot.current > snapshotCount && !directoryMembers.current.has(result.sessionId)) directoryController.current?.retry();
-        } else if (mounted.current) setCreationWithdrawn(true);
-        return;
-      }
       if (!response.ok) throw new Error();
       const { sessionId } = createSessionResponseSchema.parse(
         await response.json(),
@@ -284,8 +225,6 @@ export function useConversation() {
     } catch {
       if (mounted.current && selectionRevision.current === revision) setNotice("创建会话失败，请重试。");
     } finally {
-      creationInFlight.current = false;
-      removedIds.current.clear();
       if (mounted.current) setCreating(false);
     }
   }
@@ -371,5 +310,5 @@ export function useConversation() {
       state.inheritedEventCount,
     ).status === "accepted";
   const visibleMessages = state.sessionId === selected ? messages(state) : [];
-  return { approvals, sessions, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, createSession, pendingCreations, creationWithdrawn, send, cancel, submission, confirmedRecord, visibleMessages, compaction };
+  return { approvals, sessions, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, createSession, send, cancel, submission, confirmedRecord, visibleMessages, compaction };
 }

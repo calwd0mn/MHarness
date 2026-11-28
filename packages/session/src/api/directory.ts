@@ -13,7 +13,6 @@ export const sessionDirectorySnapshotSchema = z.strictObject({ revision: positio
 /** 目录变更帧；每次实际变更占一个实例内版本。 */
 export const sessionDirectoryMutationSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("api-session/added"), revision: position, summary: sessionSummarySchema }),
-  z.strictObject({ type: z.literal("api-session/removed"), revision: position, sessionId, reason: z.literal("creation-failed") }),
   z.strictObject({ type: z.literal("api-session/updated"), revision: position, sessionId, blank: z.literal(false), seq: position }),
   z.strictObject({ type: z.literal("api-session/status"), revision: position, sessionId, running: z.boolean() }),
   z.strictObject({ type: z.literal("api-session/activity"), revision: position, sessionId, updatedAt: position }),

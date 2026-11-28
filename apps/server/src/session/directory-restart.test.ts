@@ -7,20 +7,28 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { sessionDirectorySnapshotSchema } from "@mharness/session/contracts";
-import { SqliteSessionPersistence } from "@mharness/session/server";
 import { createEventSessionApp } from "../app.ts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { SessionDirectory } from "./directory.ts";
 
 const exitDuringFirstTurn = `
   import assert from "node:assert/strict";
-  import { Session, SqliteSessionPersistence } from "@mharness/session/server";
+  import { Session } from "@mharness/session/server";
+  import { SqliteSessionDatabase, SqliteSessionPersistence, SqliteSessionProjectionStore } from "@mharness/session-sqlite";
   const [path, mode] = process.argv.slice(1);
-  const store = new SqliteSessionPersistence(path);
-  store.upgradeDirectoryMetadata();
+  const database = await SqliteSessionDatabase.open(path);
+  const store = new SqliteSessionPersistence(database);
+  const projections = new SqliteSessionProjectionStore(database);
   const session = new Session({ sessionId: "first-turn", createdAt: 10 });
   const handle = await store.create(session.header);
   await handle.flush();
-  store.bindWriter(handle, session);
+  await projections.put({
+    sessionId: "first-turn",
+    eventCount: 0,
+    inheritedEventCount: 0,
+    metadata: { blank: true, lastPromptAt: null },
+  });
+  handle.bind(session);
   session.append({ type: "turn/start", time: 20, data: { turn: 1 } });
   assert.equal(session.listMetadata.blank, false);
   if (mode === "committed") await session.flush();
@@ -33,22 +41,27 @@ for (const mode of ["uncommitted", "committed"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "mharness-directory-restart-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const path = join(dir, "events.sqlite");
-    await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module",
+    await promisify(execFile)(process.execPath, ["--experimental-transform-types", "--input-type=module",
       "-e", exitDuringFirstTurn, path, mode], { cwd: fileURLToPath(new URL("../../", import.meta.url)), timeout: 10_000 });
 
     const expected = { revision: 0, sessions: [
       { sessionId: "first-turn", createdAt: 10, updatedAt: 10, running: false, blank },
     ] };
-    const reopened = new SqliteSessionPersistence(path, { readOnly: true });
+    const reopened = await openTestSqlite(path);
     try {
-      const [entry] = await reopened.list();
+      const [entry] = await reopened.persistence.list();
       assert.equal(entry?.eventCount, blank ? 0 : 1);
-      assert.deepEqual(entry?.listMetadata, { blank: true, lastPromptAt: null, eventCount: 0, inheritedEventCount: 0 });
-      // 应用启动会修复未结束的 Turn，须在修复前验证落后检查点的冷摘要。
-      t.mock.method(reopened, "open", async () => { assert.fail("冷目录不应打开事件日志"); });
-      const directory = await SessionDirectory.restore(reopened);
+      assert.deepEqual(await reopened.projectionStore.get("first-turn"), {
+        sessionId: "first-turn",
+        eventCount: 0,
+        inheritedEventCount: 0,
+        metadata: { blank: true, lastPromptAt: null },
+      });
+      // 启动惰性恢复不写库，直接验证落后检查点在冷目录中的降级行为。
+      t.mock.method(reopened.persistence, "open", async () => { assert.fail("冷目录不应打开事件日志"); });
+      const directory = await SessionDirectory.restore(reopened.persistence, reopened.projectionStore);
       assert.deepEqual(directory.snapshot(), expected);
-      assert.deepEqual(await directory.query(reopened, () => undefined), expected);
+      assert.deepEqual(await directory.query(reopened.persistence, reopened.projectionStore, () => undefined), expected);
     } finally {
       await reopened.close();
     }

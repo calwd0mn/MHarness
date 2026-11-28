@@ -2,14 +2,10 @@ import { sessionDirectoryFrameSchema, sessionDirectorySnapshotSchema, type Sessi
 
 /** 目录摘要及仅在本页收到的执行错误。 */
 export type DirectoryEntry = SessionSummary & { lastAgentError?: string };
-/** 已连续合并的目录及本次合并中有效撤回的标识。 */
+/** 已连续合并的目录快照。 */
 export interface DirectoryState {
   revision: number;
   sessions: DirectoryEntry[];
-  /** 本次确认缺失的先前可见项或收到撤回的项，供调用方对账。 */
-  removed: string[];
-  /** 本次有效撤回，不包含仅由快照缺项推断的条目。 */
-  withdrawn?: string[];
   /** 仅安装快照时携带读取开始时的调用方令牌。 */
   snapshotToken?: number;
   /** 错误帧只更新错误信息，不确认目录成员关系。 */
@@ -22,8 +18,6 @@ interface Options {
   read(signal: AbortSignal): Promise<unknown>;
   /** 收到完整合并结果；读取中保留上一次结果。 */
   onState(state: DirectoryState): void;
-  /** 目录进度已覆盖迟到的撤回且该会话仍缺失时，通知调用方对账本地创建条目。 */
-  onCoveredRemoval?(sessionId: string): void;
   /** 读取失败后调用，等待调用方主动重试。 */
   onFailure?(): void;
   /** 快照读取开始时捕获调用方对账令牌。 */
@@ -37,14 +31,11 @@ interface Generation {
   ready: boolean;
   installed: boolean;
   buffer: SessionDirectoryMutation[];
-
   token?: number;
 }
 
 function apply(state: DirectoryState, frames: readonly SessionDirectoryMutation[]): DirectoryState | null {
   const entries = new Map(state.sessions.map((item) => [item.sessionId, item]));
-  const removed = new Set(state.removed);
-  const withdrawn = new Set(state.withdrawn);
   let revision = state.revision;
   for (const frame of frames) {
     if (frame.revision <= revision) continue;
@@ -55,10 +46,6 @@ function apply(state: DirectoryState, frames: readonly SessionDirectoryMutation[
       entries.set(frame.summary.sessionId, previous?.lastAgentError !== undefined
         ? { ...frame.summary, lastAgentError: previous.lastAgentError }
         : frame.summary);
-    } else if (frame.type === "api-session/removed") {
-      entries.delete(frame.sessionId);
-      removed.add(frame.sessionId);
-      withdrawn.add(frame.sessionId);
     } else {
       const entry = entries.get(frame.sessionId);
       if (!entry) continue;
@@ -71,8 +58,6 @@ function apply(state: DirectoryState, frames: readonly SessionDirectoryMutation[
     ...state,
     revision,
     sessions: [...entries.values()].sort(compareDirectoryEntries),
-    removed: [...removed].filter((id) => !entries.has(id)),
-    withdrawn: [...withdrawn].filter((id) => !entries.has(id)),
   };
 }
 
@@ -138,20 +123,14 @@ export class DirectoryController {
     }
     if (!generation.ready) { this.reconnect(); return; }
     if (frame.type === "api-session/error") {
-
       if (!this.state?.sessions.some((entry) => entry.sessionId === frame.sessionId)) return;
-      this.state = { ...this.state, removed: [], withdrawn: [], snapshotToken: undefined, errorOnly: true, sessions: this.state.sessions.map((entry) => entry.sessionId === frame.sessionId ? { ...entry, lastAgentError: frame.message } : entry) };
+      this.state = { ...this.state, snapshotToken: undefined, errorOnly: true, sessions: this.state.sessions.map((entry) => entry.sessionId === frame.sessionId ? { ...entry, lastAgentError: frame.message } : entry) };
       this.options.onState(this.state); return;
     }
     if (!generation.installed) { generation.buffer.push(frame); return; }
     if (!this.state) return;
-    if (frame.revision <= this.state.revision) {
-      if (frame.type === "api-session/removed" && !this.state.sessions.some((entry) => entry.sessionId === frame.sessionId)) {
-        this.options.onCoveredRemoval?.(frame.sessionId);
-      }
-      return;
-    }
-    const next = apply({ ...this.state, removed: [], withdrawn: [], snapshotToken: undefined, errorOnly: false }, [frame]);
+    if (frame.revision <= this.state.revision) return;
+    const next = apply({ ...this.state, snapshotToken: undefined, errorOnly: false }, [frame]);
     if (!next) { this.reconnect(); return; }
     if (next.revision !== this.state.revision) { this.state = next; this.options.onState(next); }
   }
@@ -160,20 +139,12 @@ export class DirectoryController {
       const snapshot = sessionDirectorySnapshotSchema.parse(await this.options.read(generation.abort.signal));
       if (this.generation !== generation) return;
       const previous = new Map(this.state?.sessions.map((entry) => [entry.sessionId, entry]));
-      const removed = [...previous.keys()];
-      const withdrawn: string[] = [];
-      for (const frame of generation.buffer) {
-        // 快照已经吸收这些撤回；保留 ID 供待核实创建对账。
-        if (frame.type === "api-session/removed" && frame.revision <= snapshot.revision) { removed.push(frame.sessionId); withdrawn.push(frame.sessionId); }
-      }
       const candidate = apply({
         revision: snapshot.revision,
         sessions: snapshot.sessions.map((entry) => {
           const error = previous.get(entry.sessionId)?.lastAgentError;
           return error === undefined ? entry : { ...entry, lastAgentError: error };
         }),
-        removed,
-        withdrawn,
         snapshotToken: generation.token,
       }, generation.buffer);
       if (!candidate) { this.reconnect(); return; }

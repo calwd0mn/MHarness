@@ -10,26 +10,40 @@ import {
   promptRequestSchema,
   promptResponseSchema,
   rawSessionHistorySchema,
-  sessionCreationPendingSchema,
   sessionParamsSchema,
   sessionDirectorySnapshotSchema,
 } from "@mharness/session/contracts";
-import { readPersistedSessionHistory, type SessionPersistence } from "@mharness/session/server";
+import {
+  createPersistedSession,
+  readPersistedSessionHistory,
+  type SessionHeader,
+  type SessionPersistence,
+  type SessionProjectionStore,
+} from "@mharness/session/server";
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import type { AgentManager } from "../agent/manager.ts";
 import { AgentError } from "../agent/react-agent.ts";
-import { SessionCreationController, type SessionCommandController } from "../commands.ts";
+import type { SessionCommandController } from "../commands.ts";
+import { ColdFollowCache } from "./cold-follow-cache.ts";
 import { followSession } from "./follow.ts";
 import { SessionDirectory } from "./directory.ts";
 
 const jsonMediaType = /^[\t ]*application\/json[\t ]*(?:;[\t ]*(?:[!#$%&'*+.^_`|~\w-]+=(?:[!#$%&'*+.^_`|~\w-]+|"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*")[\t ]*)?)*$/i;
+const emptyProjectionStore: Pick<SessionProjectionStore, "list"> = { list: async () => new Map() };
 
 /** 压缩命令由调用方持有；冲突表示该标识已被使用且本次未受理。 */
 export interface CompactCommands {
   /** 等待已知终态；成功须确认批次并等待 flush，HTTP 连接关闭不会取消操作。 */
   compact?(request: CompactRequest & { sessionId: string }): Promise<CompactResponse | { code: "compaction_id_conflict" } | { commandId: string; result: { kind: "error"; text: string } }>;
+}
+
+/** 会话路由可选装配项：提供独立目录投影存储、冷观察缓存及空会话发布回调。 */
+export interface RegisterSessionRoutesOptions {
+  readonly projectionStore?: SessionProjectionStore;
+  readonly coldFollowCache?: ColdFollowCache;
+  readonly publishCreatedEmptySession?: (header: SessionHeader) => void;
 }
 
 /**
@@ -38,24 +52,28 @@ export interface CompactCommands {
  * @param path - 会话集合路由。
  * @param persistence - 在线存储，创建提交及历史读取在此完成。
  * @param commands - 接收已校验的提交和取消命令；未提供压缩处理器时返回不可用。
- * @param agents - 供 follow 观察已加载 Agent，订阅不触发加载。
+ * @param agents - 供 follow 观察已加载 Agent 及广播空会话创建，订阅不触发加载。
  * @param directoryProvider - 提供当前实例的目录投影，必须在装配时提供。
+ * @param options - 可选目录投影存储、冷观察缓存与空会话创建发布回调。
  */
 export function registerSessionRoutes(
   app: FastifyInstance,
   path: string,
   persistence: SessionPersistence,
-  commands: Pick<SessionCommandController, "prompt" | "cancel"> & Partial<Pick<SessionCommandController, "creationController">> & CompactCommands,
-  agents: Pick<AgentManager, "get" | "onLoaded">,
+  commands: Pick<SessionCommandController, "prompt" | "cancel"> & CompactCommands,
+  agents: Pick<AgentManager, "get" | "onLoaded"> & Partial<Pick<AgentManager, "publishCreatedEmptySession">>,
   directoryProvider: () => SessionDirectory,
+  options?: RegisterSessionRoutesOptions,
 ): void {
   if (!directoryProvider) throw new Error("缺少目录查询依赖");
   const getDirectory = directoryProvider;
+  const projectionStore = options?.projectionStore;
+  const coldFollowCache = options?.coldFollowCache ?? new ColdFollowCache();
+  const publishCreatedEmptySession = options?.publishCreatedEmptySession
+    ?? (agents.publishCreatedEmptySession ? (header: SessionHeader) => agents.publishCreatedEmptySession!(header) : undefined);
   const single = `${path}/:sessionId`;
   const connections = new Set<() => void>();
-  const creations = commands.creationController?.(persistence, getDirectory) ?? new SessionCreationController(persistence, getDirectory);
   app.addHook("preClose", async () => {
-    creations.close();
     for (const close of connections) close();
   });
 
@@ -64,23 +82,27 @@ export function registerSessionRoutes(
       return reply.code(400).send({ code: "invalid_request" });
     }
     const sessionId = randomUUID();
-    const header = { sessionId, createdAt: Date.now() };
-    const result = await creations.create(header, (error) => {
-      request.log.error({ err: error, sessionId }, "关闭新会话句柄失败");
+    const header: SessionHeader = { sessionId, createdAt: Date.now() };
+    const result = await createPersistedSession(persistence, header, {
+      ...(projectionStore ? { projectionStore } : {}),
+      onProjectionError: (error) => {
+        request.log.warn({ err: error, sessionId }, "写入初始会话目录投影失败");
+      },
+      reportCloseError: (error) => {
+        request.log.warn({ err: error, sessionId }, "关闭新会话句柄失败");
+      },
     });
-    if (result.status === "unknown") {
-      request.log.error({ err: result.error, sessionId }, "无法确认新会话是否已提交");
-      return reply.code(503).send(sessionCreationPendingSchema.parse({ code: "session_creation_unknown", sessionId }));
-    }
     if (result.status === "failed") {
       request.log.error({ err: result.error, sessionId }, "创建会话失败");
       return reply.code(500).send({ code: "session_creation_failed" });
     }
-    if (result.status === "conflict") return reply.code(409).send({ code: "session_creation_conflict" });
+    publishCreatedEmptySession?.(header);
     return reply.code(201).send(createSessionResponseSchema.parse({ sessionId }));
   });
 
-  app.get(path, async () => sessionDirectorySnapshotSchema.parse(await getDirectory().query(persistence, (id) => agents.get(id))));
+  app.get(path, async () => sessionDirectorySnapshotSchema.parse(
+    await getDirectory().query(persistence, projectionStore ?? emptyProjectionStore, (id) => agents.get(id)),
+  ));
 
   app.post(`${single}/messages`, async (request, reply) => {
     const params = sessionParamsSchema.safeParse(request.params);
@@ -171,7 +193,7 @@ export function registerSessionRoutes(
     reply.raw.once("close", release);
     const stream = Readable.from(followSession(
       agents,
-      () => readPersistedSessionHistory(persistence, sessionId),
+      () => coldFollowCache.read(persistence, sessionId),
       sessionId,
       connection.signal,
       (error) => app.log.error({ err: error }, "会话订阅失败"),

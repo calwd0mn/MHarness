@@ -39,23 +39,32 @@ export async function* followSession(
   let overflowed = false;
   let agent: ReActAgent | undefined;
   let unsubscribe: (() => void) | undefined;
+  let cursor = -1;
+  let coldSnapshotReady = false;
   const notify = () => wake?.();
+  const enqueue = (frame: IncrementalFrame) => {
+    if (overflowed) return;
+    pendingBytes += Buffer.byteLength(JSON.stringify(frame));
+    // 网络背压不能阻塞 Turn；超出连接窗口后让客户端从完整快照恢复。
+    if (pendingBytes > maxPendingBytes) {
+      overflowed = true;
+      frames = [];
+      notify();
+      return;
+    }
+    frames.push(frame);
+    notify();
+  };
   const connect = (next: ReActAgent) => {
     if (next.session.header.sessionId !== sessionId || agent) return;
     agent = next;
-    unsubscribe = next.onObservation((frame) => {
-      if (overflowed) return;
-      pendingBytes += Buffer.byteLength(JSON.stringify(frame));
-      // 网络背压不能阻塞 Turn；超出连接窗口后让客户端从完整快照恢复。
-      if (pendingBytes > maxPendingBytes) {
-        overflowed = true;
-        frames = [];
-        notify();
-        return;
+    if (coldSnapshotReady) {
+      for (const event of next.session.snapshot().events.slice(cursor + 1)) {
+        if (overflowed) break;
+        enqueue({ type: "event", event });
       }
-      frames.push(frame);
-      notify();
-    });
+    }
+    unsubscribe = next.onObservation(enqueue);
   };
   // 持久读取可能跨过首次加载，提前注册才能观察加载后的首批事件。
   const offLoaded = agents.onLoaded(connect);
@@ -90,8 +99,9 @@ export async function* followSession(
       if (!signal.aborted) yield sse(syncError("无法读取会话快照"));
       return;
     }
+    cursor = snapshot.cursor;
+    if (!agent) coldSnapshotReady = true;
     yield initial;
-    let cursor = snapshot.cursor;
     while (!signal.aborted) {
       if (overflowed) {
         yield sse(syncError("客户端读取过慢，请重新同步"));

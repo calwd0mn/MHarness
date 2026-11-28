@@ -17,7 +17,6 @@ export {
   cancelTurnParamsSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
-  sessionCreationPendingSchema,
   sessionParamsSchema,
   submitMessageRequestSchema,
   submitMessageResponseSchema,

@@ -8,8 +8,8 @@ import { commandCards, lastTurn } from "../../session/view.ts";
 import type { useConversation } from "../../session/use-conversation.ts";
 
 
-/** 显示最近一次有效目录及创建入口；未知创建和撤回以非交互状态提示，目录读取失败时提供独立重试。 */
-export function SessionNavigation({ sessions, selected, setSelected, creating, createSession, pendingCreations, creationWithdrawn, directoryFailed, retryDirectory }: Pick<ReturnType<typeof useConversation>, "sessions" | "selected" | "setSelected" | "creating" | "createSession" | "pendingCreations" | "creationWithdrawn" | "directoryFailed" | "retryDirectory">) {
+/** 显示最近一次有效目录及创建入口；目录读取失败时提供独立重试。 */
+export function SessionNavigation({ sessions, selected, setSelected, creating, createSession, directoryFailed, retryDirectory }: Pick<ReturnType<typeof useConversation>, "sessions" | "selected" | "setSelected" | "creating" | "createSession" | "directoryFailed" | "retryDirectory">) {
   const [expanded, setExpanded] = useState(true);
   return (
     <aside className={"sidebar " + styles["sidebar"]}>
@@ -34,8 +34,6 @@ export function SessionNavigation({ sessions, selected, setSelected, creating, c
           </svg>
           新建会话
         </Button>
-        {pendingCreations.length > 0 && <p role="status">创建结果未知，暂未确认。</p>}
-        {creationWithdrawn && <p role="status">创建会话失败，请重试。</p>}
         <Button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "收起会话导航" : "展开会话导航"}</Button>
         {expanded && <div className={"session-directory " + styles["session-directory"]}>
           <h2 className={"section-label " + styles["section-label"]}>会话</h2>

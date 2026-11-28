@@ -76,13 +76,16 @@ test("重复选择当前行仍阻止迟到创建抢回选择且不回写", async
   } finally { await h.dispose(); }
 });
 
-test("已确认选择被撤回时写空并关闭 follow，follow 错误可重试", async () => {
+test("已确认选择在重连快照中缺失时写空并关闭 follow，follow 错误可重试", async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true; const h = harness({ [key]: { sessionId: "a" } });
   try { await h.mount(); await h.ready(); await h.snapshot(0, [row("a")]);
     await act(async () => h.sources[1].frame({ type: "error", error: { code: "follow_sync_failed", message: "失败", details: {} } }));
     expect(localStorage.getItem(key)).toBe('{"sessionId":"a"}'); await h.click("重新同步"); expect(h.sources[2].url).toBe("/api/sessions/a/follow");
     localStorage.setItem(key, '{"sessionId":"b"}');
-    await act(async () => h.sources[0].frame({ type: "api-session/removed", revision: 1, sessionId: "a", reason: "creation-failed" }));
+    vi.useFakeTimers(); await act(async () => { h.sources[0].onerror(); await vi.advanceTimersByTimeAsync(250); }); vi.useRealTimers();
+    const nextDir = h.sources.findLast((s) => s.url === "/api/session-directory/events");
+    await act(async () => nextDir.frame({ type: "api-session/ready" }));
+    await h.snapshot(1, []);
     expect(localStorage.getItem(key)).toBe("{}"); expect(h.sources[2].closed).toBe(true);
   } finally { await h.dispose(); }
 });
@@ -183,15 +186,18 @@ test("异步锁写入完成后才打开 follow，等待期间关闭不会迟到�
   } finally { if (previous) Object.defineProperty(navigator, "locks", previous); else delete navigator.locks; await h.dispose(); }
 });
 
-test("等待写入时选中项撤回，旧 follow 不会迟到打开", async () => {
+test("等待写入时选中项在重连快照中缺失，旧 follow 不会迟到打开", async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true; const h = harness(); const queue = [];
   const previous = Object.getOwnPropertyDescriptor(navigator, "locks");
   Object.defineProperty(navigator, "locks", { configurable: true, value: { request(_name, callback) { return new Promise((resolve) => queue.push(() => resolve(callback()))); } } });
   try {
     await h.mount(); await h.ready(); await h.snapshot(0, [row("a")]); await h.click("会话 1");
-    await act(async () => h.sources[0].frame({ type: "api-session/removed", revision: 1, sessionId: "a", reason: "creation-failed" }));
+    vi.useFakeTimers(); await act(async () => { h.sources[0].onerror(); await vi.advanceTimersByTimeAsync(250); }); vi.useRealTimers();
+    const nextDir = h.sources.findLast((s) => s.url === "/api/session-directory/events");
+    await act(async () => nextDir.frame({ type: "api-session/ready" }));
+    await h.snapshot(1, []);
     await act(async () => queue.shift()()); await act(async () => queue.shift()());
-    expect(h.sources).toHaveLength(1); expect(localStorage.getItem(key)).toBe("{}");
+    expect(h.sources.some((source) => source.url.endsWith("/follow"))).toBe(false); expect(localStorage.getItem(key)).toBe("{}");
   } finally { if (previous) Object.defineProperty(navigator, "locks", previous); else delete navigator.locks; await h.dispose(); }
 });
 

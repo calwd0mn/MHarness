@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Session, SqliteSessionPersistence, type SessionPersistence } from "@mharness/session/server";
+import {
+  MemorySessionProjectionStore,
+  Session,
+  type SessionPersistence,
+  type SessionPersistenceSnapshot,
+  type SessionProjectionRecord,
+  type SessionProjectionStore,
+} from "@mharness/session/server";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { DatabaseSync } from "node:sqlite";
 import { sessionDirectoryFrameSchema, sessionDirectorySnapshotSchema } from "@mharness/session/contracts";
+import { openTestSqlite } from "../test-support/sqlite.ts";
 import { SessionDirectory } from "./directory.ts";
 
-test("目录快照排序并只在实际新增和撤回时推进版本", () => {
+test("目录快照排序并只在实际新增时推进版本，不再提供临时/撤回方法", () => {
   const directory = new SessionDirectory();
   assert.deepEqual(directory.snapshot(), { revision: 0, sessions: [] });
   assert.equal(directory.register(new Session({ sessionId: "b", createdAt: 1 })), true);
@@ -17,8 +24,9 @@ test("目录快照排序并只在实际新增和撤回时推进版本", () => {
   assert.equal(directory.register(new Session({ sessionId: "a", createdAt: 9 })), false);
   assert.deepEqual(directory.snapshot().sessions.map((item) => item.sessionId), ["c", "a", "b"]);
   assert.equal(directory.snapshot().revision, 3);
-  directory.remove("a"); directory.remove("a");
-  assert.equal(directory.snapshot().revision, 4);
+  for (const removedMethod of ["confirm", "markUnknown", "remove", "isPending", "isUnknown"]) {
+    assert.equal(removedMethod in directory, false, `${removedMethod} 应已移除`);
+  }
 });
 
 test("完整初始日志决定空状态和单调活动时间", () => {
@@ -35,31 +43,39 @@ test("契约限制安全整数并严格区分变更、就绪和错误帧", () =>
   assert.equal(sessionDirectoryFrameSchema.safeParse({ type: "api-session/ready", revision: 0 }).success, false);
   assert.equal(sessionDirectoryFrameSchema.safeParse({ type: "api-session/error", sessionId: "s", message: "错误" }).success, true);
   assert.equal(sessionDirectoryFrameSchema.safeParse({ type: "api-session/updated", sessionId: "s", revision: 1, blank: false, seq: -1 }).success, false);
+  assert.equal(sessionDirectoryFrameSchema.safeParse({ type: "api-session/removed", sessionId: "s", revision: 1, reason: "creation-failed" }).success, false);
 });
 
-test("恢复使用检查点而不打开事件日志", async (t) => {
+test("恢复组合 persistence.list 与 projectionStore.list 而不打开事件日志", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-restore-directory-"));
-  const persistence = new SqliteSessionPersistence(join(dir, "events.sqlite"));
-  t.after(async () => { await persistence.close(); await rm(dir, { recursive: true, force: true }); });
-  persistence.upgradeDirectoryMetadata();
-  const uncommitted = await persistence.create({ sessionId: "pending", createdAt: 1 });
-  const blank = await persistence.create({ sessionId: "blank", createdAt: 2 });
+  const db = await openTestSqlite(join(dir, "events.sqlite"));
+  t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }); });
+  const uncommitted = await db.persistence.create({ sessionId: "pending", createdAt: 1 });
+  const blank = await db.persistence.create({ sessionId: "blank", createdAt: 2 });
   await blank.flush(); await blank.close();
-  const active = await persistence.create({ sessionId: "active", createdAt: 3 });
-  await active.append([{ type: "turn/start", seq: 0, time: 4, data: { turn: 1 } },
-    { type: "user/message", seq: 1, time: 9, surfaceOp: "append", data: { id: "u", role: "user", source: { kind: "user" }, turn: 1, requestId: "r", content: [] } }]);
+  await db.projectionStore.put({
+    sessionId: "blank",
+    eventCount: 0,
+    inheritedEventCount: 0,
+    metadata: { blank: true, lastPromptAt: null },
+  });
+  const active = await db.persistence.create({ sessionId: "active", createdAt: 3 });
+  await active.append([
+    { type: "turn/start", seq: 0, time: 4, data: { turn: 1 } },
+    { type: "user/message", seq: 1, time: 9, surfaceOp: "append", data: { id: "u", role: "user", source: { kind: "user" }, turn: 1, requestId: "r", content: [] } },
+  ]);
   await active.close();
-  const fixture = new DatabaseSync(join(dir, "events.sqlite"));
-  fixture.prepare("DELETE FROM mh_session_list_metadata WHERE session_id=?").run("active");
-  fixture.close();
-  t.mock.method(persistence, "open", async () => { throw new Error("不应读取日志"); });
-  const directory = await SessionDirectory.restore(persistence);
-  assert.deepEqual(directory.snapshot(), { revision: 0, sessions: [
-    { sessionId: "active", createdAt: 3, updatedAt: 3, running: false, blank: false },
-    { sessionId: "blank", createdAt: 2, updatedAt: 2, running: false, blank: true },
-  ] });
+  // active 没有 projection 记录，应安全降级为 blank: false, updatedAt: createdAt
+  t.mock.method(db.persistence, "open", async () => { throw new Error("不应读取日志"); });
+  const directory = await SessionDirectory.restore(db.persistence, db.projectionStore);
+  assert.deepEqual(directory.snapshot(), {
+    revision: 0,
+    sessions: [
+      { sessionId: "active", createdAt: 3, updatedAt: 3, running: false, blank: false },
+      { sessionId: "blank", createdAt: 2, updatedAt: 2, running: false, blank: true },
+    ],
+  });
   await uncommitted.close();
-
 });
 
 test("在线目录投影随接受事件增量更新", () => {
@@ -72,17 +88,20 @@ test("在线目录投影随接受事件增量更新", () => {
 
 test("清单读取期间发布分支后重读以覆盖注册版本", async () => {
   const directory = new SessionDirectory();
+  const projections = new MemorySessionProjectionStore();
   let release!: () => void;
   let entered!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const reached = new Promise<void>((resolve) => { entered = resolve; });
   const branch = new Session({ sessionId: "branch", createdAt: 1, isSeeded: true, parentSession: "parent" }, { seed: { kind: "fork", events: [] } });
   let calls = 0;
-  const persistence = { list: async () => {
-    if (++calls === 1) { entered(); await gate; return []; }
-    return [{ header: branch.header, inheritedEventCount: 0, eventCount: 1 }];
-  } } as Pick<SessionPersistence, "list">;
-  const query = directory.query(persistence, () => ({ session: branch, state: "idle" }));
+  const persistence: Pick<SessionPersistence, "list"> = {
+    list: async () => {
+      if (++calls === 1) { entered(); await gate; return []; }
+      return [{ header: branch.header, inheritedEventCount: 0, eventCount: 1, revision: "1:0" }];
+    },
+  };
+  const query = directory.query(persistence, projections, () => ({ session: branch, state: "idle" }));
   await reached;
   directory.register(branch);
   release();
@@ -100,70 +119,111 @@ test("批次追加保留已有目录投影并推进活动时间", () => {
   assert.deepEqual(session.listMetadata, { blank: false, lastPromptAt: 9 });
 });
 
-test("损坏检查点只降级对应会话", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "mharness-bad-checkpoint-"));
-  const path = join(dir, "events.sqlite");
-  const persistence = new SqliteSessionPersistence(path);
-  t.after(async () => { await persistence.close(); await rm(dir, { recursive: true, force: true }); });
-  persistence.upgradeDirectoryMetadata();
-  for (const [sessionId, createdAt] of [["blank", 1], ["overflow", 2], ["activity", 3]] as const) {
-    const handle = await persistence.create({ sessionId, createdAt });
-    await handle.flush(); await handle.close();
-  }
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(path);
-  try {
-    db.exec("UPDATE mh_session_list_metadata SET last_prompt_at=9223372036854775807 WHERE session_id='overflow'; UPDATE mh_session_list_metadata SET last_prompt_at=10 WHERE session_id='activity'");
-  } finally { db.close(); }
-  await persistence.close();
-  const { createEventSessionApp } = await import("../app.ts");
-  const app = await createEventSessionApp(path);
-  const response = await app.inject({ method: "GET", url: "/api/sessions" });
-  assert.equal(response.statusCode, 200);
-  const result = response.json() as { revision: number; sessions: unknown[] };
-  await app.close();
-  assert.equal(result.revision, 0);
-  assert.deepEqual(result.sessions, [
-    { sessionId: "activity", createdAt: 3, updatedAt: 3, running: false, blank: false },
-    { sessionId: "overflow", createdAt: 2, updatedAt: 2, running: false, blank: false },
-    { sessionId: "blank", createdAt: 1, updatedAt: 1, running: false, blank: true },
-  ]);
+test("分支缺少 session/end-seed 或普通会话继承数非零时投影安全降级", async () => {
+  const snapshots: SessionPersistenceSnapshot[] = [
+    { header: { sessionId: "bad-fork", createdAt: 10, isSeeded: true, parentSession: "p" }, inheritedEventCount: 2, eventCount: 2, revision: "1:2" },
+    { header: { sessionId: "bad-plain", createdAt: 20 }, inheritedEventCount: 1, eventCount: 2, revision: "1:2" },
+  ];
+  const projections = new MemorySessionProjectionStore();
+  await projections.put({ sessionId: "bad-fork", inheritedEventCount: 2, eventCount: 2, metadata: { blank: true, lastPromptAt: 99 } });
+  await projections.put({ sessionId: "bad-plain", inheritedEventCount: 1, eventCount: 2, metadata: { blank: true, lastPromptAt: 99 } });
+  const directory = await SessionDirectory.restore({ list: async () => snapshots }, projections);
+  assert.deepEqual(directory.snapshot(), {
+    revision: 0,
+    sessions: [
+      { sessionId: "bad-plain", createdAt: 20, updatedAt: 20, running: false, blank: false },
+      { sessionId: "bad-fork", createdAt: 10, updatedAt: 10, running: false, blank: false, parentSessionId: "p" },
+    ],
+  });
 });
 
-test("业务监听新增和撤回按版本交付并隔离摘要", () => {
+test("非法投影记录均安全降级为 blank=false 且 updatedAt=createdAt，不影响有效会话且不推进版本", async () => {
+  const snapshots: SessionPersistenceSnapshot[] = [
+    { header: { sessionId: "valid-blank", createdAt: 10 }, inheritedEventCount: 0, eventCount: 0, revision: "0:0" },
+    { header: { sessionId: "valid-active", createdAt: 11 }, inheritedEventCount: 0, eventCount: 2, revision: "2:0" },
+    { header: { sessionId: "overflow-prompt", createdAt: 12 }, inheritedEventCount: 0, eventCount: 2, revision: "2:0" },
+    { header: { sessionId: "negative-prompt", createdAt: 13 }, inheritedEventCount: 0, eventCount: 2, revision: "2:0" },
+    { header: { sessionId: "zero-with-prompt", createdAt: 14 }, inheritedEventCount: 0, eventCount: 0, revision: "0:0" },
+    { header: { sessionId: "inherited-gt-count", createdAt: 15 }, inheritedEventCount: 0, eventCount: 1, revision: "1:0" },
+    { header: { sessionId: "stale-count", createdAt: 16 }, inheritedEventCount: 0, eventCount: 2, revision: "2:0" },
+    { header: { sessionId: "branch-bad-inherited", createdAt: 17, isSeeded: true, parentSession: "valid-active" }, inheritedEventCount: Number.NaN, eventCount: 2, revision: "2:0" },
+  ];
+  const badMap = new Map<string, SessionProjectionRecord>([
+    ["valid-blank", { sessionId: "valid-blank", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } }],
+    ["valid-active", { sessionId: "valid-active", eventCount: 2, inheritedEventCount: 0, metadata: { blank: false, lastPromptAt: 99 } }],
+    ["overflow-prompt", { sessionId: "overflow-prompt", eventCount: 2, inheritedEventCount: 0, metadata: { blank: false, lastPromptAt: Number.MAX_SAFE_INTEGER + 1 } }],
+    ["negative-prompt", { sessionId: "negative-prompt", eventCount: 2, inheritedEventCount: 0, metadata: { blank: false, lastPromptAt: -1 } }],
+    ["zero-with-prompt", { sessionId: "zero-with-prompt", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: 50 } }],
+    ["inherited-gt-count", { sessionId: "inherited-gt-count", eventCount: 1, inheritedEventCount: 2, metadata: { blank: true, lastPromptAt: null } }],
+    ["stale-count", { sessionId: "stale-count", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } }],
+    ["branch-bad-inherited", { sessionId: "branch-bad-inherited", eventCount: 2, inheritedEventCount: 1, metadata: { blank: true, lastPromptAt: null } }],
+  ]);
+  const persistence: Pick<SessionPersistence, "list"> = { list: async () => snapshots };
+  const projectionStore: Pick<SessionProjectionStore, "list"> = { list: async () => badMap };
+
+  const directory = await SessionDirectory.restore(persistence, projectionStore);
+  assert.equal(directory.snapshot().revision, 0);
+  const byId = new Map(directory.snapshot().sessions.map((s) => [s.sessionId, s]));
+  assert.deepEqual(byId.get("valid-blank"), { sessionId: "valid-blank", createdAt: 10, updatedAt: 10, running: false, blank: true });
+  assert.deepEqual(byId.get("valid-active"), { sessionId: "valid-active", createdAt: 11, updatedAt: 99, running: false, blank: false });
+  for (const id of ["overflow-prompt", "negative-prompt", "zero-with-prompt", "inherited-gt-count", "stale-count"]) {
+    const expectedCreatedAt = snapshots.find((s) => s.header.sessionId === id)!.header.createdAt;
+    assert.deepEqual(byId.get(id), { sessionId: id, createdAt: expectedCreatedAt, updatedAt: expectedCreatedAt, running: false, blank: false }, `${id} 应降级`);
+  }
+  assert.deepEqual(byId.get("branch-bad-inherited"), {
+    sessionId: "branch-bad-inherited", createdAt: 17, updatedAt: 17, running: false, blank: false, parentSessionId: "valid-active",
+  });
+
+  const queried = await directory.query(persistence, projectionStore, () => undefined);
+  assert.equal(queried.revision, 0);
+  assert.deepEqual(queried.sessions, directory.snapshot().sessions);
+});
+
+test("projectionStore.list 抛错时 restore 和 query 均安全降级且不推进版本", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const persistence: Pick<SessionPersistence, "list"> = {
+    list: async () => [{ header: { sessionId: "s1", createdAt: 42 }, inheritedEventCount: 0, eventCount: 0, revision: "0:0" }],
+  };
+  const failingProjectionStore: Pick<SessionProjectionStore, "list"> = {
+    list: async () => { throw new Error("projection unavailable"); },
+  };
+  const directory = await SessionDirectory.restore(persistence, failingProjectionStore);
+  assert.deepEqual(directory.snapshot(), {
+    revision: 0,
+    sessions: [{ sessionId: "s1", createdAt: 42, updatedAt: 42, running: false, blank: false }],
+  });
+  const queried = await directory.query(persistence, failingProjectionStore, () => undefined);
+  assert.deepEqual(queried, directory.snapshot());
+});
+
+test("业务监听新增按版本交付并隔离摘要", () => {
   const directory = new SessionDirectory();
-  const frames: unknown[] = []; const added: unknown[] = []; const removed: string[] = [];
+  const frames: unknown[] = []; const added: unknown[] = [];
   const observedBlank: boolean[] = [];
-  directory.on("api-session/added", summary => { added.push({ ...summary }); Reflect.set(summary, "blank", false); });
-  const off = directory.on("api-session/removed", id => removed.push(id));
-  directory.onObservation(frame => { frames.push(structuredClone(frame)); if (frame.type === "api-session/added") Reflect.set(frame.summary, "blank", false); });
-  directory.onObservation(frame => { if (frame.type === "api-session/added") observedBlank.push(frame.summary.blank); });
+  directory.on("api-session/added", (summary) => { added.push({ ...summary }); Reflect.set(summary, "blank", false); });
+  directory.onObservation((frame) => { frames.push(structuredClone(frame)); if (frame.type === "api-session/added") Reflect.set(frame.summary, "blank", false); });
+  directory.onObservation((frame) => { if (frame.type === "api-session/added") observedBlank.push(frame.summary.blank); });
   const session = new Session({ sessionId: "new", createdAt: 1 });
-  assert.equal(directory.register(session, true), true);
-  assert.equal(directory.register(session, true), false);
+  assert.equal(directory.register(session), true);
+  assert.equal(directory.register(session), false);
   assert.equal(directory.snapshot().sessions[0]?.blank, true);
-  directory.confirm("new");
   assert.equal(directory.snapshot().revision, 1);
-  directory.remove("new"); directory.remove("new"); off(); off();
-  directory.register(new Session({ sessionId: "other", createdAt: 2 }), true); directory.remove("other");
+  directory.register(new Session({ sessionId: "other", createdAt: 2 }));
   assert.deepEqual(observedBlank, [true, true]);
   assert.deepEqual(added, [
     { sessionId: "new", createdAt: 1, updatedAt: 1, running: false, blank: true },
     { sessionId: "other", createdAt: 2, updatedAt: 2, running: false, blank: true },
   ]);
-  assert.deepEqual(removed, ["new"]);
   assert.deepEqual(frames, [
     { type: "api-session/added", revision: 1, summary: added[0] },
-    { type: "api-session/removed", revision: 2, sessionId: "new", reason: "creation-failed" },
-    { type: "api-session/added", revision: 3, summary: added[1] },
-    { type: "api-session/removed", revision: 4, sessionId: "other", reason: "creation-failed" },
+    { type: "api-session/added", revision: 2, summary: added[1] },
   ]);
 });
 
 test("业务监听同步重入保持完整帧顺序", () => {
   const directory = new SessionDirectory(); const revisions: number[] = [];
-  directory.on("api-session/added", summary => { if (summary.sessionId === "a") directory.register(new Session({ sessionId: "b", createdAt: 2 })); });
-  directory.onObservation(frame => { if ("revision" in frame) revisions.push(frame.revision); });
+  directory.on("api-session/added", (summary) => { if (summary.sessionId === "a") directory.register(new Session({ sessionId: "b", createdAt: 2 })); });
+  directory.onObservation((frame) => { if ("revision" in frame) revisions.push(frame.revision); });
   directory.register(new Session({ sessionId: "a", createdAt: 1 }));
   assert.deepEqual(revisions, [1, 2]);
 });
@@ -172,7 +232,7 @@ test("监听器抛错不阻止后续监听和目录版本", (t) => {
   const directory = new SessionDirectory(); const received: string[] = [];
   t.mock.method(console, "error", () => {});
   directory.on("api-session/added", () => { throw new Error("listener failure"); });
-  directory.on("api-session/added", summary => received.push(summary.sessionId));
+  directory.on("api-session/added", (summary) => received.push(summary.sessionId));
   directory.register(new Session({ sessionId: "safe", createdAt: 1 }));
   assert.deepEqual(received, ["safe"]); assert.equal(directory.snapshot().revision, 1);
 });
@@ -183,6 +243,8 @@ test("业务监听参数类型随事件收窄", () => {
   if (false) {
     // @ts-expect-error updated 的第二个参数固定为 false。
     directory.on("api-session/updated", (_id: string, _blank: true) => {});
+    // @ts-expect-error removed 事件已移除。
+    directory.on("api-session/removed", () => {});
     // @ts-expect-error 未定义的事件不可订阅。
     directory.on("api-session/unknown", () => {});
   }
