@@ -32,7 +32,7 @@ test("演示入口使用本页选择，不更改真实站点存储", async () =>
     await act(async () => { await import("./fixture.tsx"); });
     expect(realStorage.getItem("mharness.sessions.current")).toBe('{"sessionId":"real"}');
     expect(realStorage.getItem("mharness.session-directory.v1")).toBe('{"selected":"legacy"}');
-    expect(container.querySelector('[aria-current="page"]').textContent).toContain("fixture");
+    expect(container.querySelector('[aria-current="page"]').getAttribute("data-session-id")).toBe("fixture");
     let response;
     await act(async () => { response = await fetch("/api/sessions", { method: "POST", body: "{}" }); });
     expect(response.status).toBe(201);
@@ -41,17 +41,28 @@ test("演示入口使用本页选择，不更改真实站点存储", async () =>
     expect(directory.sessions.filter((entry) => entry.sessionId === sessionId)).toHaveLength(1);
     expect(directory.sessions.map((entry) => entry.sessionId)).toEqual([sessionId, "fixture"]);
     await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent.includes("新建会话")).click());
-    expect(container.querySelector('[aria-current="page"]').textContent).toContain("fixture-2");
-    expect([...container.querySelectorAll("nav button small")].filter((item) => item.textContent === "fixture-2")).toHaveLength(1);
+    expect(container.querySelector('[aria-current="page"]')).toBeNull();
+    const textarea = container.querySelector("textarea");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(textarea, "演示新消息");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(JSON.parse(window.localStorage.getItem("mharness.sessions.current")).sessionId).toBe("fixture-2");
+    expect(container.querySelector("header").textContent).toContain("演示新消息");
+    expect(container.querySelector('nav button[data-session-id="fixture-2"]')).toBeNull();
     vi.useFakeTimers();
     await act(async () => { sources[0].onerror(); await vi.advanceTimersByTimeAsync(250); });
     vi.useRealTimers();
     expect(sources).toHaveLength(2);
-    expect(container.querySelector('[aria-current="page"]').textContent).toContain("fixture-2");
-    expect([...container.querySelectorAll("nav button small")].filter((item) => item.textContent === "fixture-2")).toHaveLength(1);
-    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent.includes("fixture" ) && !button.textContent.includes("fixture-")).click());
-    expect(container.textContent).not.toContain("fixture-2");
-    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent.includes("关闭会话")).click());
+    expect(JSON.parse(window.localStorage.getItem("mharness.sessions.current")).sessionId).toBe("fixture-2");
+    expect(container.querySelector("header").textContent).toContain("演示新消息");
+    expect(container.querySelector('nav button[data-session-id="fixture-2"]')).toBeNull();
+    await act(async () => container.querySelector('nav button[data-session-id="fixture"]').click());
+    expect(container.querySelector('[aria-current="page"]').getAttribute("data-session-id")).toBe("fixture");
+    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent.includes("新建会话")).click());
     expect(realStorage.getItem("mharness.sessions.current")).toBe('{"sessionId":"real"}');
     const active = new EventSource("/api/session-directory/events");
     const closed = new EventSource("/api/session-directory/events");

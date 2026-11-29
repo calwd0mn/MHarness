@@ -89,3 +89,14 @@ test("isSessionTurnRunning 精确判定运行态且在断线/跨会话/继承/�
   // confirmedRecord 为 true 时不再由 accepted 支撑运行态
   assert.equal(isSessionTurnRunning({ selected: "s1", directoryRunning: undefined, state: readyIdle, isCompacting: false, submissionStatus: "accepted", confirmedRecord: true }), false);
 });
+
+test("lastTurn 将 turn/start 与全部 turn/end reason.kind 映射为自然中文", () => {
+  const endRecord = (reason) => [{ type: "event", event: { seq: 1, time: 1, type: "turn/end", data: { turn: 1, reason } } }];
+  assert.equal(lastTurn([{ type: "event", event: { seq: 0, time: 0, type: "turn/start", data: { turn: 1 } } }]), "正在处理");
+  assert.equal(lastTurn(endRecord({ kind: "completed" })), "已完成");
+  assert.equal(lastTurn(endRecord({ kind: "aborted" })), "已取消");
+  assert.equal(lastTurn(endRecord({ kind: "blocked" })), "已阻塞");
+  assert.equal(lastTurn(endRecord({ kind: "max-tokens" })), "已达上限");
+  assert.equal(lastTurn(endRecord({ kind: "interrupted" })), "已中断");
+  assert.equal(lastTurn(endRecord({ kind: "error", error: { code: "UNKNOWN", message: "模型失败" } })), "失败：模型失败");
+});

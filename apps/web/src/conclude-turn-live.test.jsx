@@ -112,7 +112,7 @@ test("结束意向保留到批次完成，后续明确错误仍展示并持久�
     expect(container.textContent).toContain("批次说明");
     expect(container.textContent).toContain("成功结果 1");
     expect(container.textContent).toContain("明确业务失败");
-    expect(container.textContent).toContain("本轮结束：completed");
+    expect(container.textContent).toContain("已完成");
     await act(async () => root.unmount()); root = undefined;
     await app.close(); app = undefined;
     app = await createEventSessionApp(db, false, driver);
@@ -140,7 +140,7 @@ test("结束意向保留到批次完成，后续明确错误仍展示并持久�
     expect(container.textContent).toContain("批次说明");
     expect(container.textContent).toContain("成功结果 1");
     expect(container.textContent).toContain("明确业务失败");
-    expect(container.textContent).toContain("本轮结束：completed");
+    expect(container.textContent).toContain("已完成");
     expect(calls).toEqual([["finish", 1], ["fail", 2]]);
     expect(requests).toHaveLength(1);
   } finally {

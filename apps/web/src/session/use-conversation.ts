@@ -23,6 +23,14 @@ import {
 } from "./directory.ts";
 import { isSessionTurnRunning, lastTurn, messages } from "./view.ts";
 import { compareDirectoryEntries, DirectoryController, type DirectoryEntry, type DirectoryState } from "./directory-controller.ts";
+import {
+  deriveTitleFromRecords,
+  loadTitles,
+  mergeTitle,
+  saveTitle,
+  type SessionTitleMap,
+  type TitleSource,
+} from "./titles.ts";
 
 
 const api = localConfig.apiPrefix;
@@ -38,7 +46,7 @@ const initialState: FollowState = {
 };
 
 /**
- * 管理会话目录、选中会话及草稿。关闭会话仅清空本页选择并释放 follow，不取消后台任务。
+ * 管理会话目录、选中会话、渐进标题缓存及草稿。点击新建会话切回欢迎态并释放 follow，提交首条消息时惰性创建。
  * 本页选择需要保存时，follow 等待该次保存完成或失败后再打开。清空共享提示尚未完成时提供等待状态。
  * 目录同步失败时保留已展示目录和恢复提示，卸载时释放两条订阅。
  * @returns 页面状态和动作；目录重试独立于选中会话的 follow，草稿在页面存活期间按会话保存。
@@ -57,17 +65,37 @@ export function useConversation() {
   const creationSequence = useRef(0);
   const [directoryFailed, setDirectoryFailed] = useState(false);
   const directoryController = useRef<DirectoryController | null>(null);
-  function updateDirectory(next: typeof directory) { directoryRef.current = next; setDirectory(next); }
+  const selectedRef = useRef<string | null>(null);
+  function updateDirectory(next: typeof directory) { directoryRef.current = next; selectedRef.current = next.selected; setDirectory(next); }
   const { selected, selectionWrite } = directory;
-  const sessions = directory.entries.filter((entry) => !entry.blank || entry.sessionId === selected).map((entry) => entry.sessionId);
+  const visibleEntries = directory.entries.filter((entry) => !entry.blank);
+  const sessions = visibleEntries.map((entry) => entry.sessionId);
+  const [titles, setTitles] = useState<SessionTitleMap>(() => loadTitles(browserStorage()));
+  const titlesRef = useRef(titles);
+  titlesRef.current = titles;
+  const [welcomeDraft, setWelcomeDraft] = useState("");
+  const welcomeDraftRef = useRef(welcomeDraft);
+  welcomeDraftRef.current = welcomeDraft;
+  const [focusToken, setFocusToken] = useState(0);
+  const creatingRef = useRef(false);
+  const ownBlankIds = useRef(new Set<string>());
   const selectionRevision = useRef(0);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  function recordTitle(sessionId: string, rawText: string, source: TitleSource) {
+    const { map, changed } = mergeTitle(titlesRef.current, sessionId, rawText, source);
+    if (!changed) return;
+    // 先更新内存状态再尽力写盘，避免 localStorage 不可写时冲掉同页其他会话的内存标题。
+    titlesRef.current = map;
+    setTitles(map);
+    saveTitle(browserStorage(), sessionId, rawText, source);
+  }
   function setSelected(id: string | null) {
     const current = directoryRef.current;
     if (id !== null && !current.entries.some((entry) => entry.sessionId === id)) return;
     selectionRevision.current++;
     if (current.selected === id) return;
+    setNotice("");
     const selectionWrite = saveSelection(browserStorage(), id) ?? undefined;
     updateDirectory({ ...current, selected: id, selectionWrite });
   }
@@ -79,16 +107,24 @@ export function useConversation() {
   const submissionsRef = useRef(submissions);
   submissionsRef.current = submissions;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const draftRevisions = useRef<Record<string, number>>({});
-  const text = selected ? (drafts[selected] ?? "") : "";
+  const text = selected !== null ? (drafts[selected] ?? "") : welcomeDraft;
   function setText(value: string | ((current: string) => string)) {
-    if (!selected) return;
+    if (selected === null) {
+      const next = typeof value === "function" ? value(welcomeDraftRef.current) : value;
+      welcomeDraftRef.current = next;
+      setWelcomeDraft(next);
+      return;
+    }
     draftRevisions.current[selected] = (draftRevisions.current[selected] ?? 0) + 1;
-    setDrafts((previous) => ({ ...previous, [selected]: typeof value === "function" ? value(previous[selected] ?? "") : value }));
+    const next = typeof value === "function" ? value(draftsRef.current[selected] ?? "") : value;
+    draftsRef.current = { ...draftsRef.current, [selected]: next };
+    setDrafts((previous) => ({ ...previous, [selected]: next }));
   }
   const [notice, setNotice] = useState("");
   const [creating, setCreating] = useState(false);
-  const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const controller = useRef<FollowController | null>(null);
   useEffect(() => {
@@ -107,6 +143,10 @@ export function useConversation() {
       },
       onState(next) {
         if (next.sessionId) approvals.observe(next.sessionId, next.records);
+        if (next.sessionId && next.records.length > 0) {
+          const derived = deriveTitleFromRecords(next.records, next.inheritedEventCount);
+          if (derived) recordTitle(next.sessionId, derived.title, derived.source);
+        }
         setState(next);
         if (next.sessionId)
           setSubmissions((previous) => {
@@ -145,9 +185,6 @@ export function useConversation() {
     return () => { active = false; };
   }, [selected, selectionWrite]);
   useEffect(() => {
-    setNotice("");
-  }, [selected]);
-  useEffect(() => {
     const instance = new DirectoryController({
       connect(callbacks) {
         const source = new EventSource(`${api}/session-directory/events`);
@@ -165,7 +202,10 @@ export function useConversation() {
       onState(next: DirectoryState) {
         const current = directoryRef.current;
         const protectedIds = { ...current.protectedIds };
-        for (const entry of next.sessions) { if (!next.errorOnly) delete protectedIds[entry.sessionId]; }
+        for (const entry of next.sessions) {
+          if (!next.errorOnly) delete protectedIds[entry.sessionId];
+          if (!entry.blank) ownBlankIds.current.delete(entry.sessionId);
+        }
         if (next.snapshotToken !== undefined) {
           for (const [id, sequence] of Object.entries(protectedIds)) if (sequence <= next.snapshotToken) delete protectedIds[id];
         }
@@ -177,7 +217,10 @@ export function useConversation() {
         const selected = desired && entries.some((entry) => entry.sessionId === desired) ? desired : null;
         let selectionWrite = current.selectionWrite;
         if (restoring) selectionWrite = confirmInitialSelection(browserStorage(), initialHint, selected !== null) ?? undefined;
-        else if (desired && !selected) selectionWrite = saveSelection(browserStorage(), null) ?? undefined;
+        else if (desired && !selected) {
+          setNotice("");
+          selectionWrite = saveSelection(browserStorage(), null) ?? undefined;
+        }
         initialized.current = true;
         updateDirectory({ entries, selected, protectedIds, selectionWrite });
         setDirectoryFailed(false);
@@ -205,47 +248,24 @@ export function useConversation() {
     updateDirectory({ entries, selected, protectedIds, selectionWrite });
   }
 
-  async function createSession() {
-    if (creating) return;
-    const revision = selectionRevision.current;
-    setCreating(true);
+  function startNewSession() {
+    const current = directoryRef.current;
     setNotice("");
-    try {
-      const response = await fetch(`${api}/sessions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (!response.ok) throw new Error();
-      const { sessionId } = createSessionResponseSchema.parse(
-        await response.json(),
-      );
-      if (!mounted.current) return;
-      confirmCreation(sessionId, revision);
-    } catch {
-      if (mounted.current && selectionRevision.current === revision) setNotice("创建会话失败，请重试。");
-    } finally {
-      if (mounted.current) setCreating(false);
-    }
+    setFocusToken((value) => value + 1);
+    if (current.selected === null) return;
+    const entry = current.entries.find((item) => item.sessionId === current.selected);
+    if (entry?.blank && ownBlankIds.current.has(current.selected)) return;
+    setSelected(null);
   }
 
-  async function send(event?: FormEvent) {
-    event?.preventDefault();
-    const id = selected;
-    const content = text;
-    if (!id || !content.trim()) return;
-    if (content.trim() === "/compact") {
-      if (compaction.submit(id)) {
-        setDrafts((previous) => ({ ...previous, [id]: "" }));
-        setNotice("");
-      }
-      return;
-    }
+  async function sendToSession(id: string, content: string) {
     const item = makeSubmission(submissionsRef.current[id], content, () =>
       crypto.randomUUID(),
     );
+    submissionsRef.current = { ...submissionsRef.current, [id]: item };
     setSubmissions((previous) => ({ ...previous, [id]: item }));
     const draftRevision = draftRevisions.current[id] ?? 0;
+    draftsRef.current = { ...draftsRef.current, [id]: "" };
     setDrafts((previous) => ({ ...previous, [id]: "" }));
     setNotice("");
     try {
@@ -264,8 +284,10 @@ export function useConversation() {
             ? { ...previous, [id]: { ...item, status: "busy" } }
             : previous,
         );
-        if ((draftRevisions.current[id] ?? 0) === draftRevision && submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted")
+        if ((draftRevisions.current[id] ?? 0) === draftRevision && submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted") {
+          draftsRef.current = { ...draftsRef.current, [id]: content };
           setDrafts((previous) => ({ ...previous, [id]: content }));
+        }
         if (selectedRef.current === id) {
           setNotice("助手正在处理，请等待或取消当前任务。");
         }
@@ -273,6 +295,7 @@ export function useConversation() {
       }
       if (!response.ok) throw new Error();
       promptResponseSchema.parse(await response.json());
+      recordTitle(id, content, "first-message");
       setSubmissions((previous) =>
         previous[id]?.requestId === item.requestId
           ? { ...previous, [id]: { ...item, status: "accepted" } }
@@ -286,6 +309,67 @@ export function useConversation() {
           : previous,
       );
     }
+  }
+
+  async function send(event?: FormEvent) {
+    event?.preventDefault();
+    const id = selectedRef.current;
+    const content = id !== null ? (draftsRef.current[id] ?? "") : welcomeDraftRef.current;
+    if (!content.trim()) return;
+    if (id === null) {
+      if (content.trim() === "/compact") {
+        setNotice("当前没有可压缩的会话，请先发送消息。");
+        return;
+      }
+      if (creatingRef.current) return;
+      const revision = selectionRevision.current;
+      creatingRef.current = true;
+      setCreating(true);
+      setNotice("");
+      try {
+        const response = await fetch(`${api}/sessions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (!response.ok) throw new Error();
+        const { sessionId } = createSessionResponseSchema.parse(
+          await response.json(),
+        );
+        if (!mounted.current) return;
+        ownBlankIds.current.add(sessionId);
+        if (selectionRevision.current !== revision) {
+          confirmCreation(sessionId, revision);
+          return;
+        }
+        confirmCreation(sessionId, revision);
+        selectedRef.current = sessionId;
+        welcomeDraftRef.current = "";
+        setWelcomeDraft("");
+        creatingRef.current = false;
+        setCreating(false);
+        await sendToSession(sessionId, content);
+      } catch {
+        if (mounted.current && selectionRevision.current === revision) {
+          setNotice("创建会话失败，请重试。");
+        }
+      } finally {
+        if (mounted.current && creatingRef.current) {
+          creatingRef.current = false;
+          setCreating(false);
+        }
+      }
+      return;
+    }
+    if (content.trim() === "/compact") {
+      if (compaction.submit(id)) {
+        draftsRef.current = { ...draftsRef.current, [id]: "" };
+        setDrafts((previous) => ({ ...previous, [id]: "" }));
+        setNotice("");
+      }
+      return;
+    }
+    await sendToSession(id, content);
   }
   async function cancel() {
     const id = selected;
@@ -320,5 +404,5 @@ export function useConversation() {
     submissionStatus: submission?.status,
     confirmedRecord: Boolean(confirmedRecord),
   });
-  return { approvals, sessions, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, createSession, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning };
+  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning };
 }

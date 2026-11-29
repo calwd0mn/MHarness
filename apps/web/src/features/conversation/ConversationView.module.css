@@ -7,6 +7,10 @@
   min-height: 360px;
   overflow: hidden;
 }
+.shell-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
 .sidebar {
   display: flex;
   flex-direction: column;
@@ -45,16 +49,9 @@
 .session-list { display: flex; flex-direction: column; gap: 4px; min-height: 0; padding: 4px; overflow: auto; }
 .session-list button { display: block; flex: none; width: 100%; padding: 10px 12px; border-radius: var(--mh-radius-compact); text-align: left; }
 .session-list button.selected { background: var(--mh-active); }
-.session-list small {
-  display: block;
-  overflow: hidden;
-  color: var(--mh-text-muted);
-  font-family: var(--mh-font-mono);
-  font-size: 11px;
-  line-height: 18px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.session-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-time { display: block; color: var(--mh-text-muted); font-size: 11px; line-height: 16px; }
 .directory-empty { margin: 4px 10px; color: var(--mh-text-muted); font-size: 13px; }
 
 .conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -64,9 +61,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 84px;
-  padding: 16px 32px;
+  min-height: 52px;
+  padding: 10px 24px;
 }
+.header-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.sidebar-toggle { flex: none; }
 .conversation-header > div { min-width: 0; }
 .conversation-header h2 { margin: 0; font-size: 15px; line-height: 24px; font-weight: 500; }
 .conversation-header p { margin: 2px 0 0; color: var(--mh-text-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
@@ -157,6 +156,7 @@
 
 @media (max-width: 700px) {
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); min-height: 480px; }
+  .shell-collapsed { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .sidebar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;

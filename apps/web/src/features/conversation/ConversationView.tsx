@@ -1,17 +1,33 @@
 import styles from "./ConversationView.module.css";
 import { projectTools } from "../../session/tools.ts";
 import { ToolCard } from "./ToolCard.tsx";
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
 import { Button } from "../../components/ui/Button.tsx";
+import { StateDot } from "../../components/ui/StateDot.tsx";
 import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
+import { formatRelativeTime, resolveSessionTitle } from "../../session/titles.ts";
 import { commandCards, lastTurn } from "../../session/view.ts";
 import type { useConversation } from "../../session/use-conversation.ts";
 
 
-/** 显示最近一次有效目录及创建入口；目录读取失败时提供独立重试。 */
-export function SessionNavigation({ sessions, selected, setSelected, creating, createSession, directoryFailed, retryDirectory }: Pick<ReturnType<typeof useConversation>, "sessions" | "selected" | "setSelected" | "creating" | "createSession" | "directoryFailed" | "retryDirectory">) {
-  const [expanded, setExpanded] = useState(true);
+/** 显示最近一次有效非空目录及新建入口；收起时返回 null 以释放网格列宽。 */
+export function SessionNavigation({
+  visibleEntries,
+  titles,
+  selected,
+  setSelected,
+  startNewSession,
+  directoryFailed,
+  retryDirectory,
+  open,
+  onToggle,
+  toggleRef,
+}: Pick<
+  ReturnType<typeof useConversation>,
+  "visibleEntries" | "titles" | "selected" | "setSelected" | "startNewSession" | "directoryFailed" | "retryDirectory"
+> & { open: boolean; onToggle: () => void; toggleRef?: Ref<HTMLButtonElement> }) {
+  if (!open) return null;
   return (
     <aside className={"sidebar " + styles["sidebar"]}>
         <div className={"brand " + styles["brand"]}>
@@ -22,8 +38,7 @@ export function SessionNavigation({ sessions, selected, setSelected, creating, c
         </div>
         <Button
           className={"new-session " + styles["new-session"]}
-          onClick={() => void createSession()}
-          disabled={creating}
+          onClick={() => startNewSession()}
         >
           <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path
@@ -35,56 +50,81 @@ export function SessionNavigation({ sessions, selected, setSelected, creating, c
           </svg>
           新建会话
         </Button>
-        <Button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "收起会话导航" : "展开会话导航"}</Button>
-        {expanded && <div className={"session-directory " + styles["session-directory"]}>
+        <Button ref={toggleRef} aria-expanded={open} onClick={onToggle}>收起会话导航</Button>
+        <div className={"session-directory " + styles["session-directory"]}>
           <h2 className={"section-label " + styles["section-label"]}>会话</h2>
           {directoryFailed && <p role="alert">目录读取失败 <Button onClick={retryDirectory}>重试目录</Button></p>}
           <nav className={"session-list " + styles["session-list"]} aria-label="会话">
-            {sessions.map((id, index) => (
+            {visibleEntries.map((entry) => (
               <Button
-                key={id}
-                className={selected === id ? "selected " + styles.selected : ""}
-                aria-current={selected === id ? "page" : undefined}
-                onClick={() => setSelected(id)}
+                key={entry.sessionId}
+                data-session-id={entry.sessionId}
+                className={selected === entry.sessionId ? "selected " + styles.selected : ""}
+                aria-current={selected === entry.sessionId ? "page" : undefined}
+                onClick={() => setSelected(entry.sessionId)}
               >
-                会话 {index + 1}
-                <small>{id}</small>
+                <span className={styles["session-row-top"]}>
+                  <span className={styles["session-title"]}>{resolveSessionTitle(titles, entry.sessionId)}</span>
+                  {entry.running && <StateDot state="ongoing" label="运行中" />}
+                </span>
+                <small className={styles["session-time"]}>{formatRelativeTime(entry.updatedAt)}</small>
               </Button>
             ))}
           </nav>
-          {sessions.length === 0 && <p className={"directory-empty " + styles["directory-empty"]}>还没有会话</p>}
-        </div>}
+          {visibleEntries.length === 0 && <p className={"directory-empty " + styles["directory-empty"]}>还没有会话</p>}
+        </div>
       </aside>
   );
 }
 
-/** 显示所选会话和运行状态；关闭会话只释放本页 follow，取消任务独立作用于后端运行。 */
-export function ConversationHeader({ selected, sessions, state, cancel, compaction, setSelected, selectionClearPending }: Pick<ReturnType<typeof useConversation>, "selected" | "sessions" | "state" | "cancel" | "compaction" | "setSelected" | "selectionClearPending">) {
+/** 显示所选会话标题、自然中文轮次状态及收起态侧栏展开入口。 */
+export function ConversationHeader({
+  selected,
+  titles,
+  state,
+  compaction,
+  selectionClearPending,
+  directoryFailed,
+  retryDirectory,
+  sidebarOpen,
+  onOpenSidebar,
+  toggleRef,
+}: Pick<
+  ReturnType<typeof useConversation>,
+  "selected" | "titles" | "state" | "compaction" | "selectionClearPending" | "directoryFailed" | "retryDirectory"
+> & { sidebarOpen: boolean; onOpenSidebar: () => void; toggleRef?: Ref<HTMLButtonElement> }) {
   return (
     <header className={"conversation-header " + styles["conversation-header"]}>
+      <div className={styles["header-main"]}>
+        {!sidebarOpen && (
+          <Button
+            ref={toggleRef}
+            className={"sidebar-toggle " + styles["sidebar-toggle"]}
+            aria-expanded={false}
+            onClick={onOpenSidebar}
+          >
+            展开会话导航
+          </Button>
+        )}
+        {selected ? (
           <div>
-            <h2>
-              {selected
-                ? `会话 ${sessions.indexOf(selected) + 1}`
-                : "开始一个会话"}
-            </h2>
-            <p role={selectionClearPending ? "status" : undefined}>
-              {selected
-                ? state.sessionId !== selected || state.status === "syncing" || state.status === "idle"
-                  ? "正在同步"
-                  : state.status === "ready"
-                    ? (lastTurn(state.records) ?? "已连接")
-                    : "同步失败"
-                : selectionClearPending ? "正在清除恢复提示" : "创建会话后即可发送消息"}
+            <h2>{resolveSessionTitle(titles, selected)}</h2>
+            <p>
+              {state.sessionId !== selected || state.status === "syncing" || state.status === "idle"
+                ? "正在同步"
+                : state.status === "ready"
+                  ? (lastTurn(state.records) ?? "已连接")
+                  : "同步失败"}
             </p>
           </div>
-          {compaction.label && <p role="status">{compaction.label}</p>}
-          {compaction.activityLabel && <p role="status">{compaction.activityLabel}</p>}
-          {selected && <>
-            <Button onClick={() => setSelected(null)}>关闭会话</Button>
-            <Button onClick={() => void cancel()}>取消任务</Button>
-          </>}
-        </header>
+        ) : selectionClearPending ? (
+          <p role="status">正在清除恢复提示</p>
+        ) : null}
+      </div>
+      {!sidebarOpen && directoryFailed && <p role="alert">目录读取失败 <Button onClick={retryDirectory}>重试目录</Button></p>}
+      {compaction.label && <p role="status">{compaction.label}</p>}
+      {compaction.activityLabel && <p role="status">{compaction.activityLabel}</p>}
+    </header>
   );
 }
 
@@ -145,7 +185,7 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                 <p>
                   {selected
                     ? "在下方输入内容，开始本次对话。"
-                    : "点击「新建会话」，开始与助手对话。"}
+                    : "在下方直接输入消息，即可开始新对话。"}
                 </p>
               </div>
             )}
@@ -236,12 +276,14 @@ type ComposerProps = Pick<
   ReturnType<typeof useConversation>,
   "text" | "setText" | "selected" | "submission" | "send" | "cancel" | "creating" | "isTurnRunning"
 > & {
+  /** 递增时自动聚焦输入框（如点击「新建会话」后）。 */
+  focusToken?: number;
   /** 预留：后续后端权威 Inbox 接入后允许运行期间入队。 */
   canQueueWhenRunning?: boolean;
   onQueue?: (text: string) => void;
 };
 
-/** 显示当前会话的受控输入区，支持自动增高、IME 守卫与发送/取消合一主按钮。 */
+/** 显示当前会话的受控输入区，支持自动增高、IME 守卫、欢迎态惰性发送与发送/取消合一主按钮。 */
 export function Composer({
   text,
   setText,
@@ -251,6 +293,7 @@ export function Composer({
   cancel,
   creating,
   isTurnRunning,
+  focusToken,
   canQueueWhenRunning,
   onQueue,
 }: ComposerProps) {
@@ -260,6 +303,12 @@ export function Composer({
   useEffect(() => {
     ime.reset();
   }, [selected]);
+
+  useEffect(() => {
+    if (focusToken && focusToken > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusToken]);
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -272,7 +321,7 @@ export function Composer({
 
   const canQueue = Boolean(canQueueWhenRunning && onQueue);
   const showCancel = isTurnRunning && !canQueue;
-  const canSubmit = Boolean(selected && text.trim() && !creating && submission?.status !== "sending");
+  const canSubmit = Boolean(text.trim() && !creating && submission?.status !== "sending");
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -310,8 +359,8 @@ export function Composer({
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={onKeyDown}
+        readOnly={creating}
         placeholder="输入消息…"
-        disabled={!selected}
       />
       {showCancel ? (
         <Button

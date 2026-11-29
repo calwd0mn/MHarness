@@ -110,16 +110,25 @@ export function messages(state: FollowState): Message[] {
   }
   return result;
 }
-/** 从最新轮次事件派生当前状态。 */
+const turnEndLabels = {
+  completed: "已完成",
+  aborted: "已取消",
+  blocked: "已阻塞",
+  "max-tokens": "已达上限",
+  interrupted: "已中断",
+} as const;
+
+/** 从最新轮次事件派生当前自然中文状态。 */
 export function lastTurn(
   records: readonly RawSessionEventFrame[],
 ): string | undefined {
   for (let i = records.length - 1; i >= 0; i--) {
     const event = records[i].event;
-    if (event.type === "turn/end")
+    if (event.type === "turn/end") {
       return event.data.reason.kind === "error"
-        ? `本轮失败：${event.data.reason.error.message}`
-        : `本轮结束：${event.data.reason.kind}`;
+        ? `失败：${event.data.reason.error.message}`
+        : turnEndLabels[event.data.reason.kind];
+    }
     if (event.type === "turn/start") return "正在处理";
   }
 }

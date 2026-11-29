@@ -161,7 +161,7 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     expect((await nativeFetch(`${base}/api/sessions/${sessionId}/cancel`, { method: "POST" })).status).toBe(202);
     do { frame = await source.next(); } while (frame.event?.type !== "turn/end");
     expect(container.textContent).toContain("取消片段"); expect(container.textContent).toContain("已取消");
-    await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent.includes("会话 2")).click());
+    await act(async () => container.querySelector('nav button[data-session-id="recovered"]').click());
     await until(() => source.queue.length > 0); expect((await source.next()).type).toBe("snapshot");
     expect(container.textContent).toContain("未开始"); expect(container.textContent).toContain("TOOL_NOT_STARTED");
     expect(container.textContent).toContain('{"n":99}');

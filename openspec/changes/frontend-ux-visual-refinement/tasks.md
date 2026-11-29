@@ -12,7 +12,7 @@
 
 ## 3. 纯惰性会话创建、侧栏真折叠与顶栏精简
 
-- [ ] 3.1 更新 `useConversation`、`SessionNavigation` 与 `ConversationHeader`：侧栏严格仅展示 `blank: false` 非空会话并渲染渐进缓存标题、运行呼吸点与相对时间（不主动捡取目录中的空会话）；实现侧栏收起时收缩列宽释放主区域并保留展开入口；移除顶栏「关闭会话」与「取消任务」按钮，将真实 `turn/end` 全枚举（`completed / aborted / blocked / max-tokens / interrupted / error`）映射为自然中文并在存在压缩或同步状态反馈时保持可见；落地纯惰性会话创建（从非空会话点击「新建会话」仅切回 `selected = null` 欢迎态并聚焦输入框；欢迎态直接可编辑草稿，提交普通消息时绑定 `creating` 互斥锁串行 `POST /api/sessions` → 同步刷新 `selectedRef`/`submissionsRef` 并 `confirmCreation` → `POST /messages`，处理创建失败保留草稿、创建在途切走会话中止自动发消息及欢迎态 `/compact` 拦截提示）。同步更新并通过 `session-selection.test.jsx`、`directory-sync.test.jsx`、`dev-fixture.test.jsx`、`app.test.jsx`、`tools-live.test.jsx`、`conclude-turn-live.test.jsx` 与 `mcp-turn-acceptance.test.jsx`。
+- [x] 3.1 更新 `useConversation`、`SessionNavigation` 与 `ConversationHeader`：侧栏严格仅展示 `blank: false` 非空会话并渲染渐进缓存标题、运行呼吸点与相对时间（不主动捡取目录中的空会话）；实现侧栏收起时收缩列宽释放主区域并保留展开入口；移除顶栏「关闭会话」与「取消任务」按钮，将真实 `turn/end` 全枚举（`completed / aborted / blocked / max-tokens / interrupted / error`）映射为自然中文并在存在压缩或同步状态反馈时保持可见；落地纯惰性会话创建（从非空会话点击「新建会话」仅切回 `selected = null` 欢迎态并聚焦输入框；欢迎态直接可编辑草稿，提交普通消息时绑定 `creating` 互斥锁串行 `POST /api/sessions` → 同步刷新 `selectedRef`/`submissionsRef` 并 `confirmCreation` → `POST /messages`，处理创建失败保留草稿、创建在途切走会话中止自动发消息及欢迎态 `/compact` 拦截提示）。同步更新并通过 `session-selection.test.jsx`、`directory-sync.test.jsx`、`dev-fixture.test.jsx`、`app.test.jsx`、`tools-live.test.jsx`、`conclude-turn-live.test.jsx` 与 `mcp-turn-acceptance.test.jsx`。
 
 ## 4. 工具/推理/命令紧凑披露视图与底部审批瀑布流面板
 

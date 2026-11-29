@@ -224,4 +224,20 @@ describe("Composer", () => {
     const textareaBlock = css.match(/\.composer\s+textarea\s*\{[^}]*\}/)?.[0] ?? "";
     expect(textareaBlock).toContain("resize: none");
   });
+
+  test("欢迎态（selected 为 null）可直接编辑与提交，focusToken 递增时自动聚焦输入框", () => {
+    const props = renderComposer({ selected: null, text: "首条欢迎消息", focusToken: 0 });
+    const textarea = container.querySelector("textarea")!;
+    const sendButton = container.querySelector('button[aria-label="发送"]') as HTMLButtonElement;
+    expect(textarea.disabled).toBe(false);
+    expect(sendButton.disabled).toBe(false);
+
+    dispatchKeyDown(textarea, { key: "Enter" });
+    expect(props.send).toHaveBeenCalledTimes(1);
+
+    textarea.blur();
+    expect(document.activeElement).not.toBe(textarea);
+    renderComposer({ selected: null, text: "", focusToken: 1 });
+    expect(document.activeElement).toBe(textarea);
+  });
 });

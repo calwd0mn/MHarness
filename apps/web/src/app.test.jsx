@@ -24,7 +24,11 @@ let container;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const sendFrame = async (connection, frame) => { await act(async () => { connection.frame(frame); }); await flush(); };
 const click = async (button) => { await act(async () => { button.click(); }); await flush(); };
-const button = (text) => [...container.querySelectorAll("button")].find(item => item.textContent.includes(text) || item.getAttribute("aria-label")?.includes(text));
+const button = (text) => {
+  if (text === "会话 1") return container.querySelector('nav button[data-session-id="a"]');
+  if (text === "会话 2") return container.querySelector('nav button[data-session-id="b"]');
+  return [...container.querySelectorAll("button")].find(item => item.textContent.includes(text) || item.getAttribute("aria-label")?.includes(text));
+};
 const enter = async (value) => { const textarea = container.querySelector("textarea"); await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(textarea, value); textarea.dispatchEvent(new Event("input", { bubbles: true })); }); };
 const submit = async () => { await act(async () => { container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); }); await flush(); };
 
@@ -42,13 +46,17 @@ beforeEach(async () => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
 
-test("创建失败时显示失败提示并保留当前选择", async () => {
-  fetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ code: "session_creation_failed" }) });
+test("欢迎态首条消息创建失败时显示失败提示并保留欢迎草稿", async () => {
   await click(button("新建会话"));
+  expect(localStorage.getItem("mharness.sessions.current")).toBe("{}");
+  expect(fetch).not.toHaveBeenCalled();
+  fetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ code: "session_creation_failed" }) });
+  await enter("首条消息");
+  await submit();
   expect(container.textContent).toContain("创建会话失败，请重试。");
   expect(container.textContent).not.toContain("创建结果未知");
-  expect(localStorage.getItem("mharness.sessions.current")).toBe('{"sessionId":"a"}');
-  expect(connections.map(({ url }) => url)).toEqual(["/api/sessions/a/follow"]);
+  expect(container.querySelector("textarea").value).toBe("首条消息");
+  expect(localStorage.getItem("mharness.sessions.current")).toBe("{}");
   expect(fetch.mock.calls).toHaveLength(1);
 });
 
@@ -484,7 +492,7 @@ test("断线等待期间保留画面，重连只安装新 follow 快照", async 
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
   expect(connections).toHaveLength(2);
   await sendFrame(connections[1], snapshot("a"));
-  expect(container.textContent).not.toContain("你好");
+  expect(container.querySelector(".messages").textContent).not.toContain("你好");
   expect(container.textContent).toContain("已连接");
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -513,7 +521,7 @@ test("终止错误保留已显示内容并等待主动重试", async () => {
   await click(button("重新同步"));
   expect(connections).toHaveLength(2);
   await sendFrame(connections[1], snapshot("a"));
-  expect(container.textContent).not.toContain("你好");
+  expect(container.querySelector(".messages").textContent).not.toContain("你好");
 });
 
 test("继承的同编号消息不能确认子会话的新提交", async () => {
@@ -744,13 +752,18 @@ test("输入更新时助手代码节点与复制反馈保持稳定", async () =>
   expect(container.textContent).toContain("已复制");
 });
 
-test("会话导航可折叠并用可访问状态说明当前展开情况", async () => {
+test("会话导航可折叠并释放网格列宽，用可访问状态说明当前展开情况", async () => {
+  const main = container.querySelector("main.shell");
   const toggle = button("收起会话导航");
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(main.classList.contains("shell-collapsed")).toBe(false);
   await click(toggle);
+  expect(main.classList.contains("shell-collapsed")).toBe(true);
+  expect(container.querySelector("aside.sidebar")).toBeNull();
   expect(button("展开会话导航").getAttribute("aria-expanded")).toBe("false");
   expect(container.querySelector('nav[aria-label="会话"]')).toBeNull();
   await click(button("展开会话导航"));
+  expect(main.classList.contains("shell-collapsed")).toBe(false);
   expect(container.querySelector('nav[aria-label="会话"]')).not.toBeNull();
 });
 
@@ -806,24 +819,35 @@ test("迟到忙碌响应不覆盖切走前主动清空的草稿", async () => {
   expect(container.querySelector("textarea").value).toBe("");
 });
 
-test("迟到创建成功加入目录但不抢显式选择，即使切回原会话", async () => {
+test("迟到创建成功加入目录但不抢显式选择，也不发首条消息且保留欢迎草稿", async () => {
+  await click(button("新建会话"));
   let resolve; fetch.mockImplementation(() => new Promise(r => { resolve = r; }));
-  await click(button("新建会话")); await click(button("会话 2")); await click(button("会话 1"));
+  await enter("欢迎草稿");
+  await submit();
+  await click(button("会话 2")); await click(button("会话 1"));
   await act(async () => resolve({ ok: true, json: async () => ({ sessionId: "c" }) })); await flush();
-  expect(container.querySelector('nav [aria-current="page"] small').textContent).toBe("a");
-  expect([...container.querySelectorAll("nav button small")].some((item) => item.textContent === "c")).toBe(false);
+  expect(container.querySelector('nav [aria-current="page"]').getAttribute("data-session-id")).toBe("a");
+  expect(container.querySelector('nav button[data-session-id="c"]')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await click(button("新建会话"));
+  expect(container.querySelector("textarea").value).toBe("欢迎草稿");
 });
 
 test("迟到创建失败不污染新会话通知", async () => {
+  await click(button("新建会话"));
   let reject; fetch.mockImplementation(() => new Promise((_, r) => { reject = r; }));
-  await click(button("新建会话")); await click(button("会话 2"));
+  await enter("欢迎消息");
+  await submit();
+  await click(button("会话 2"));
   await act(async () => reject(new Error("failed"))); await flush();
   expect(container.textContent).not.toContain("创建会话失败");
 });
 
 test("创建请求卸载后完成不订阅新会话", async () => {
-  let resolve; fetch.mockImplementation(() => new Promise(r => { resolve = r; }));
   await click(button("新建会话"));
+  let resolve; fetch.mockImplementation(() => new Promise(r => { resolve = r; }));
+  await enter("欢迎消息");
+  await submit();
   await act(async () => root.unmount());
   await act(async () => resolve({ ok: true, json: async () => ({ sessionId: "c" }) })); await flush();
   expect(connections).toHaveLength(1);
@@ -907,7 +931,7 @@ test("完整事件增量展示正文和工具结果，终态关闭审批并保�
   await sendFrame(connections[0], record(8, "step/end", { turn: 1, step: 1 }));
   await sendFrame(connections[0], record(9, "turn/end", { turn: 1, reason: { kind: "completed" } }));
   await act(async () => resolve({ status: 200, ok: true, json: async () => ({ id: "p", outcome: "allowed-once" }) })); await flush();
-  expect(container.textContent).toContain("工具结果"); expect(container.textContent).toContain("本轮结束：completed");
+  expect(container.textContent).toContain("工具结果"); expect(container.textContent).toContain("已完成");
   expect(container.textContent).not.toContain("已允许");
 });
 
@@ -1001,7 +1025,7 @@ test("只有受理事件的活动 Turn 快照保持忙碌并接收首步", async
   await sendFrame(connections[0], record(2, "step/start", { turn: 1, step: 1 }));
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "start", attemptId: "a1", revision: 1, turn: 1, step: 1 } });
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "a1", revision: 2, index: 0, chunk: { type: "text", delta: "开始" } } });
-  expect(container.textContent.split("等待")).toHaveLength(2); expect(container.textContent).toContain("开始"); expect(connections).toHaveLength(1);
+  expect(container.querySelector(".messages").textContent.split("等待")).toHaveLength(2); expect(container.textContent).toContain("开始"); expect(connections).toHaveLength(1);
 });
 
 function sharedCompactionFixture() {

@@ -243,7 +243,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
         const delivered = sources[0].delivered;
         expect(delivered.filter(frame => frame.type === "agent/error" || frame.type === "error")).toHaveLength(0);
         expect(container.textContent).toContain("验收回答");
-        expect(container.textContent).toContain("本轮结束：completed");
+        expect(container.textContent).toContain("已完成");
         expect((await (await nativeFetch(origin + path)).json()).records).toEqual(prefix);
         const live = activeSession.snapshot().events;
         expect(live.slice(0, prefix.length)).toEqual(prefix.map(record => record.event));
@@ -479,7 +479,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     expect(declarations.flatMap(event => event.data.message.content.filter(part => part.type === "tool-call").map(part => [part.id, part.name, JSON.parse(part.arguments).text]))).toEqual(scenario.calls);
     const answers = declarations.flatMap(event => event.data.message.content.filter(part => part.type === "text" && part.text === "验收回答"));
     expect(answers).toHaveLength(scenario.reason === "completed" ? 1 : 0);
-    expect(container.textContent.split("开始验收").length - 1).toBe(1);
+    expect(container.querySelector(".messages").textContent.split("开始验收").length - 1).toBe(1);
     expect(container.textContent.split("验收回答").length - 1).toBe(scenario.reason === "completed" ? 1 : 0);
     expect(results.map(event => event.data.error?.code ?? null)).toEqual(scenario.codes);
     for (const declaration of declarations) for (const call of declaration.data.message.content.filter(part => part.type === "tool-call")) {
@@ -540,7 +540,9 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       expect(card?.querySelector("summary")?.textContent).toContain(`${name} · ${status}`);
       expect(card?.textContent).toContain(id === "w" ? "写入" : scenario.calls[index][2]);
     }
-    expect(container.textContent).toContain(scenario.reason === "error" ? "本轮失败：工具超时，最终结果未确认" : `本轮结束：${scenario.reason}`);
+    const reasonLabels = { completed: "已完成", aborted: "已取消", blocked: "已阻塞", "max-tokens": "已达上限", interrupted: "已中断" };
+    const expectedTurnStatus = scenario.reason === "error" ? "失败：工具超时，最终结果未确认" : reasonLabels[scenario.reason];
+    expect(container.textContent).toContain(expectedTurnStatus);
     if (scenario.reason === "completed") expect(container.textContent).toContain("验收回答");
     for (const code of scenario.codes.filter(Boolean)) expect(container.textContent).toContain(code);
     await Promise.all(held.map(item => item.release()));
@@ -553,7 +555,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     const snapshot = await sources[finalSourceIndex].next();
     expect(snapshot.type).toBe("snapshot");
     expect(snapshot.records).toEqual(history.records);
-    expect(container.textContent).toContain(scenario.reason === "error" ? "本轮失败：工具超时，最终结果未确认" : `本轮结束：${scenario.reason}`);
+    expect(container.textContent).toContain(expectedTurnStatus);
     if (scenario.reason === "completed") expect(container.textContent).toContain("验收回答");
     for (const code of scenario.codes.filter(Boolean)) expect(container.textContent).toContain(code);
     expect(requests).toHaveLength(expectedRequests);

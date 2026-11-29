@@ -151,8 +151,10 @@ async function seed(text) {
   return sessionId;
 }
 
-const row = (page, id) => page.locator('nav button small').filter({ hasText: id });
-const selection = (page) => page.locator('nav [aria-current="page"] small').allTextContents();
+const row = (page, id) => page.locator('nav button[data-session-id="' + id + '"]');
+const firstRowId = (page) => page.locator('nav button').first().getAttribute('data-session-id');
+const allRowIds = (page) => page.locator('nav button').evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-session-id')));
+const selection = (page) => page.locator('nav [aria-current="page"]').evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-session-id')));
 async function evaluate(page, fn, arg) {
   const { value } = await wait('浏览器脚本执行', async () => ({ value: await page.evaluate(fn, arg) }));
   return value;
@@ -165,6 +167,7 @@ const selected = (page, id) => wait('选中 ' + id, async () => {
 });
 const assertSelection = async (page, id, label) => assertEqual(await selection(page), id ? [id] : [], label);
 const hint = (id) => JSON.stringify(id ? { sessionId: id } : {});
+const shortTitle = (id) => '会话 · ' + id.slice(0, 6);
 
 async function choose(page, id) {
   await row(page, id).click();
@@ -172,15 +175,22 @@ async function choose(page, id) {
   await wait('共享键更新为 ' + id, async () => await storage(page) === hint(id));
 }
 
-async function create(page) {
-  const [result] = await Promise.all([
-    page.waitForResponse((item) => new URL(item.url()).pathname === sessions && item.request().method() === 'POST'),
-    page.getByRole('button', { name: '新建会话' }).click(),
-  ]);
-  assert.equal(result.status(), 201);
-  const { sessionId } = await result.json();
-  await selected(page, sessionId);
-  await wait('共享键保存新会话', async () => await storage(page) === hint(sessionId));
+async function lazyCreateAndSend(page, text) {
+  const beforePosts = requests.filter(({ method, path }) => method === 'POST' && path === sessions).length;
+  await page.getByRole('button', { name: '新建会话' }).click();
+  await wait('切回欢迎态', async () => (await selection(page)).length === 0);
+  assert.equal(requests.filter(({ method, path }) => method === 'POST' && path === sessions).length, beforePosts, '点击新建会话不得发 POST /api/sessions');
+  await page.getByLabel('消息', { exact: true }).fill(text);
+  const createPromise = page.waitForResponse((item) => new URL(item.url()).pathname === sessions && item.request().method() === 'POST');
+  const messagePromise = page.waitForResponse((item) => new URL(item.url()).pathname.endsWith('/messages') && item.request().method() === 'POST');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  const created = await createPromise;
+  assert.equal(created.status(), 201);
+  const { sessionId } = await created.json();
+  const sent = await messagePromise;
+  assert.equal(new URL(sent.url()).pathname, sessions + '/' + sessionId + '/messages');
+  assert.equal(sent.status(), 202);
+  await wait('共享键保存惰性新会话', async () => await storage(page) === hint(sessionId));
   return sessionId;
 }
 
@@ -316,10 +326,10 @@ try {
   }));
   await a.getByText('另一窗口提示保持', { exact: true }).waitFor();
   await wait('A 侧栏已按 X 的最新活动重排', async () =>
-    await a.locator('nav button small').first().textContent() === x);
+    await firstRowId(a) === x);
   const afterIdle = await seed('确认两个窗口已应用前一轮目录更新');
   await wait('两个窗口已处理空闲之后的可见目录项', async () => {
-    const firstRows = await Promise.all([a, b].map((page) => page.locator('nav button small').first().textContent()));
+    const firstRows = await Promise.all([a, b].map((page) => firstRowId(page)));
     return firstRows.every((id) => id === afterIdle);
   });
   await evaluate(a, (name) => navigator.locks.request(name, () => {}), key);
@@ -330,21 +340,26 @@ try {
   log('独立选择和普通更新不回写', { selectionA: x, selectionB: z, writes: baselineWrites.map((items) => items.length) });
 
   const yMarker = frames.length;
-  const y = await create(b);
+  const { sessionId: y } = await json(sessions, 'POST', {}, 201);
   await wait('A 收到 Y 的空会话实时新增', () => frames.slice(yMarker).some(({ window, path, frame }) =>
     window === 'A' && path === directory && frame.type === 'api-session/added' && frame.summary.sessionId === y && frame.summary.blank));
+  await evaluate(b, ([name, value]) => localStorage.setItem(name, value), [key, hint(y)]);
+  await directoryLoad(b, () => b.reload());
+  await b.locator('.conversation-header').getByText(shortTitle(y), { exact: true }).waitFor();
+  await b.locator('.conversation-header').getByText('已连接', { exact: true }).waitFor();
+  assert.equal(await row(b, y).count(), 0);
   await json(sessions + '/' + z + '/messages', 'POST', {
     requestId: randomUUID(), content: [{ type: 'text', text: '验证 Y 新增后的目录消费顺序' }],
   }, 202);
   await history(z, 2);
   await wait('A 侧栏已消费 Y 新增之后的 Z 活动重排', async () =>
-    await a.locator('nav button small').first().textContent() === z);
+    await firstRowId(a) === z);
   assert.equal(await row(a, y).count(), 0);
-  await assertSelection(a, x, 'B 新建保持 A 原选中');
+  await assertSelection(a, x, 'Y 空会话新增保持 A 原选中');
   const emptyFollowStart = frames.length;
   await directoryLoad(a, () => a.reload());
-  await selected(a, y);
-  assert.equal(await row(a, y).count(), 1);
+  await a.locator('.conversation-header').getByText(shortTitle(y), { exact: true }).waitFor();
+  assert.equal(await row(a, y).count(), 0);
   await wait('A 收到恢复空会话的 follow 快照', () => frames.slice(emptyFollowStart).some(({ window, path, frame }) =>
     window === 'A' && path === follow(y) && frame.type === 'snapshot' && frame.records.length === 0));
   await a.locator('.conversation-header').getByText('已连接', { exact: true }).waitFor();
@@ -354,14 +369,16 @@ try {
   await directoryLoad(a, () => a.reload());
   await selected(a, x);
   assert.equal(await row(a, y).count(), 0);
-  await assertSelection(b, y, 'A 改选后 B 保持 Y');
-  await a.getByRole('button', { name: '关闭会话' }).click();
-  await wait('明确清除共享选择', async () => await storage(a) === hint());
+  await b.locator('.conversation-header').getByText(shortTitle(y), { exact: true }).waitFor();
+  const postsBeforeNew = requests.filter(({ method, path }) => method === 'POST' && path === sessions).length;
+  await a.getByRole('button', { name: '新建会话' }).click();
+  await wait('点击新建会话切回欢迎态并清除共享选择', async () => await storage(a) === hint());
+  assert.equal(requests.filter(({ method, path }) => method === 'POST' && path === sessions).length, postsBeforeNew, '从非空会话点击新建会话不得发 POST /api/sessions');
   await directoryLoad(a, () => a.reload());
   await row(a, x).waitFor();
   await assertSelection(a, null, '清空提示后刷新');
   assert.equal(await row(a, y).count(), 0);
-  await assertSelection(b, y, 'A 清空后 B 保持 Y');
+  await b.locator('.conversation-header').getByText(shortTitle(y), { exact: true }).waitFor();
   assertEqual(await writes(a), [], '空提示刷新不得回写');
 
   await choose(a, x);
@@ -388,39 +405,58 @@ try {
   const revealed = firstTurnFrames.findIndex((frame) => frame.type === 'api-session/updated');
   assert.ok(started >= 0 && started < revealed, '运行通知必须早于首次 Turn 更新');
   await row(a, y).waitFor();
+  await row(b, y).waitFor();
   assert.equal(await row(a, y).count(), 1);
   await assertSelection(a, x, '首次 Turn 不改变 A 选择');
   await history(y, 1);
   log('空会话过滤、三种刷新、无痕和首次 Turn', { y, firstTurnSeq: 0 });
 
+  const postsBeforeWelcome = requests.filter(({ method, path }) => method === 'POST' && path === sessions).length;
+  await b.getByRole('button', { name: '新建会话' }).click();
+  await wait('B 切回欢迎态写空共享提示', async () => await storage(b) === hint());
+  assert.equal(requests.filter(({ method, path }) => method === 'POST' && path === sessions).length, postsBeforeWelcome, 'B 点击新建会话不得发 POST /api/sessions');
   holdNextCreation = true;
   const createMarker = frames.length;
   const beforeSessions = (await json(sessions)).sessions.map((entry) => entry.sessionId);
+  await b.getByLabel('消息', { exact: true }).fill('触发创建失败的首句');
   const errorResponse = b.waitForResponse((item) => new URL(item.url()).pathname === sessions && item.request().method() === 'POST');
   void errorResponse.catch(() => {});
-  await b.getByRole('button', { name: '新建会话' }).click();
+  await b.getByRole('button', { name: '发送', exact: true }).click();
   const failed = await errorResponse;
   assert.equal(failed.status(), 500);
   assertEqual(await failed.json(), { code: 'session_creation_failed' });
   await b.getByText('创建会话失败，请重试。', { exact: true }).waitFor();
+  assert.equal(await b.getByLabel('消息', { exact: true }).inputValue(), '触发创建失败的首句', '创建失败必须保留欢迎草稿');
   assert.equal(frames.slice(createMarker).some(({ path, frame }) =>
     path === directory && (frame.type === 'api-session/added' || frame.type === 'api-session/removed')), false, '头提交失败不应广播目录新增或撤回');
   assertEqual((await json(sessions)).sessions.map((entry) => entry.sessionId), beforeSessions, '头提交失败不应污染目录快照');
   await assertSelection(a, x, '创建失败保留 A 选择');
-  await assertSelection(b, y, '创建失败保留 B 选择');
-  assertEqual(await storage(a), hint(x), '创建失败保留共享提示');
-  log('首次头提交失败确定性 500 且无目录污染', { status: failed.status() });
+  await assertSelection(b, null, '创建失败保持 B 欢迎态');
+  assertEqual(await storage(a), hint(), '创建失败保留欢迎态共享提示');
+  // 故障解除后直接用保留的欢迎草稿重试，完成串行 POST /sessions (201) + POST /messages (202)
+  const retryCreate = b.waitForResponse((item) => new URL(item.url()).pathname === sessions && item.request().method() === 'POST');
+  const retryMessage = b.waitForResponse((item) => new URL(item.url()).pathname.endsWith('/messages') && item.request().method() === 'POST');
+  await b.getByRole('button', { name: '发送', exact: true }).click();
+  const retriedSession = await retryCreate;
+  assert.equal(retriedSession.status(), 201);
+  const { sessionId: lazyRecovered } = await retriedSession.json();
+  const retriedMsg = await retryMessage;
+  assert.equal(new URL(retriedMsg.url()).pathname, sessions + '/' + lazyRecovered + '/messages');
+  assert.equal(retriedMsg.status(), 202);
+  await history(lazyRecovered, 1);
+  await row(a, lazyRecovered).waitFor();
+  await row(b, lazyRecovered).waitFor();
+  log('首次头提交失败确定性 500、草稿保留与惰性重试成功', { status: failed.status(), lazyRecovered });
 
-  const previousRows = await a.locator('nav button small').allTextContents();
-  const directoryBlock = block('A', directory, [['A', follow(x)], ['B', directory], ['B', follow(y)]]);
+  const previousRows = await allRowIds(a);
+  const directoryBlock = block('A', directory, [['A', follow(x)], ['B', directory], ['B', follow(lazyRecovered)]]);
   await wait('A 目录请求已断开并尝试重连', () => directoryBlock.blockedAttempts === 1);
   directoryBlock.assertPeersConnected();
   const missedMarker = frames.length;
-  const missed = await create(b);
-  await send(b, missed, '断线期间的新会话');
+  const missed = await lazyCreateAndSend(b, '断线期间的新会话');
   await history(missed, 1);
-  directoryBlock.assertPeersConnected(follow(y));
-  assertEqual(await a.locator('nav button small').allTextContents(), previousRows, '断线期间保留既有侧栏');
+  directoryBlock.assertPeersConnected(follow(lazyRecovered));
+  assertEqual(await allRowIds(a), previousRows, '断线期间保留既有侧栏');
   await assertSelection(a, x, '断线期间保留 A 选择');
   assert.equal(await row(a, missed).count(), 0);
   assert.equal(frames.slice(missedMarker).some(({ window, path, frame }) => window === 'A' && path === directory &&
@@ -434,9 +470,10 @@ try {
   assert.equal(requests.filter(({ window, method, path }) => window === 'A' && method === 'GET' && path === sessions).length, beforeDirectoryGet + 1);
   log('目录断线快照补齐', { missed, snapshots: 1, blockedAttempts: directoryBlock.blockedAttempts });
 
-  const streaming = await create(b);
+  const { sessionId: streaming } = await json(sessions, 'POST', {}, 201);
+  await evaluate(b, ([name, value]) => localStorage.setItem(name, value), [key, hint(streaming)]);
+  await directoryLoad(b, () => b.reload());
   await directoryLoad(a, () => a.reload());
-  await selected(a, streaming);
   await wait('两个窗口已收到初始 follow 快照', () => ['A', 'B'].every((peer) =>
     frames.some(({ window, path, frame }) => window === peer && path === follow(streaming) && frame.type === 'snapshot')));
   holdNextModel = true;
@@ -471,7 +508,7 @@ try {
 
   async function formalOnce(page) {
     await page.locator('article.assistant').getByText(answer, { exact: true }).waitFor();
-    await page.getByText('本轮结束：completed', { exact: true }).waitFor();
+    await page.locator('.conversation-header').getByText('已完成', { exact: true }).waitFor();
     assert.equal(await page.locator('article.assistant').count(), 1);
     assert.equal(await page.getByText('正在生成', { exact: true }).count(), 0);
   }
