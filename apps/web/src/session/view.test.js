@@ -100,3 +100,39 @@ test("lastTurn 将 turn/start 与全部 turn/end reason.kind 映射为自然中�
   assert.equal(lastTurn(endRecord({ kind: "interrupted" })), "已中断");
   assert.equal(lastTurn(endRecord({ kind: "error", error: { code: "UNKNOWN", message: "模型失败" } })), "失败：模型失败");
 });
+
+test("commandCards 为每个命令卡派生准确的语义状态 state", async () => {
+  const { commandCards } = await import("./view.ts");
+  const event = (seq, type, data) => ({ type: "event", event: { seq, time: seq, type, data } });
+  const records = [
+    event(0, "command/run", { commandId: "inh", name: "compact", source: { kind: "user" } }),
+    event(1, "command/run", { commandId: "ok-custom", name: "compact", source: { kind: "user" } }),
+    event(2, "command/done", { commandId: "ok-custom", kind: "success", text: "自定义成功文案" }),
+    event(3, "command/run", { commandId: "err-cmd", name: "compact", source: { kind: "user" } }),
+    event(4, "command/done", { commandId: "err-cmd", kind: "error", text: "忙碌" }),
+    event(5, "command/run", { commandId: "cmp-ok", name: "compact", source: { kind: "user" } }),
+    event(6, "compaction/end", { sourceCommandId: "cmp-ok", status: "succeeded" }),
+    event(7, "command/run", { commandId: "cmp-fail", name: "compact", source: { kind: "user" } }),
+    event(8, "compaction/end", { sourceCommandId: "cmp-fail", status: "failed" }),
+    event(9, "command/run", { commandId: "cmp-cancel", name: "compact", source: { kind: "user" } }),
+    event(10, "compaction/end", { sourceCommandId: "cmp-cancel", status: "cancelled" }),
+    event(11, "command/run", { commandId: "running", name: "compact", source: { kind: "user" } }),
+  ];
+
+  const readyCards = commandCards({ records, inheritedEventCount: 1, status: "ready" });
+  assert.deepEqual(
+    readyCards.map((c) => [c.id, c.state]),
+    [
+      ["inh", "warning"],
+      ["ok-custom", "done"],
+      ["err-cmd", "error"],
+      ["cmp-ok", "done"],
+      ["cmp-fail", "error"],
+      ["cmp-cancel", "warning"],
+      ["running", "ongoing"],
+    ],
+  );
+
+  const failedSyncCards = commandCards({ records: [event(0, "command/run", { commandId: "x", name: "compact", source: { kind: "user" } })], inheritedEventCount: 0, status: "failed" });
+  assert.equal(failedSyncCards[0].state, "warning");
+});

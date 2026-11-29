@@ -98,7 +98,11 @@
 .messages article p { margin: 6px 0; line-height: 1.8; white-space: pre-wrap; }
 .messages article p:last-child { margin-bottom: 0; }
 .messages article small { display: block; color: var(--mh-text-muted); font-size: 12px; line-height: 20px; }
-.messages article button { margin: 8px 8px 0 0; box-shadow: 0 0 0 0.5px var(--mh-stroke); }
+.messages article button:not([aria-expanded]) { margin: 8px 8px 0 0; box-shadow: 0 0 0 0.5px var(--mh-stroke); }
+.reasoning-row { margin: 6px 0; }
+.reasoning-body { margin: 0; color: var(--mh-text-secondary); font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
+.command-card { min-width: 0; }
+.command-detail { display: flex; flex-direction: column; gap: 8px; }
 .messages .error { margin: 0; padding: 12px 16px; border-radius: var(--mh-radius-control); background: var(--mh-error-surface); color: var(--mh-error); overflow-wrap: anywhere; }
 .messages [role="status"] { margin: 0; color: var(--mh-text-secondary); }
 

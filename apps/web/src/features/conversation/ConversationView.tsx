@@ -1,14 +1,32 @@
 import styles from "./ConversationView.module.css";
-import { projectTools } from "../../session/tools.ts";
+import { latestReasoningLine, projectTools, type ToolView } from "../../session/tools.ts";
 import { ToolCard } from "./ToolCard.tsx";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
 import { Button } from "../../components/ui/Button.tsx";
+import { DisclosureRow } from "../../components/ui/DisclosureRow.tsx";
 import { StateDot } from "../../components/ui/StateDot.tsx";
 import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
 import { formatRelativeTime, resolveSessionTitle } from "../../session/titles.ts";
 import { commandCards, lastTurn } from "../../session/view.ts";
 import type { useConversation } from "../../session/use-conversation.ts";
+
+function ReasoningIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="5" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M8 5.5v2.75l1.75 1.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function CommandIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M5 5l3 3-3 3M9 11h3" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 
 /** 显示最近一次有效非空目录及新建入口；收起时返回 null 以释放网格列宽。 */
@@ -129,7 +147,7 @@ export function ConversationHeader({
 }
 
 /** 显示当前会话消息与同步反馈。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel">) {
+export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel"> & { tools?: readonly ToolView[] }) {
   const area = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
   const [following, setFollowing] = useState(true);
@@ -202,22 +220,58 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
           )}
           {[...visibleMessages.map((message) => ({ kind: "message" as const, order: message.order, message })),
             ...(state.sessionId === selected ? commandCards(state) : []).map((card) => ({ kind: "command" as const, order: card.order, card })),
-            ...(state.sessionId === selected ? projectTools(state.records) : []).map((tool) => ({ kind: "tool" as const, order: tool.order, tool }))]
-            .sort((a, b) => a.order - b.order).map((entry) => entry.kind === "command" ? <article key={`${selected}:command:${entry.card.id}`}><strong>/{entry.card.name}{entry.card.args}</strong><p>{entry.card.result}</p>{entry.card.summary && <details><summary>查看摘要</summary><AssistantMarkdown text={entry.card.summary} /></details>}</article> : entry.kind === "tool" ? <ToolCard key={`${selected}:${entry.tool.key}`} tool={entry.tool} approvals={approvals} sessionId={selected ?? ""} enabled={state.sessionId === selected && state.status === "ready"} /> : (() => {
+            ...(tools ?? (state.sessionId === selected ? projectTools(state.records) : [])).map((tool) => ({ kind: "tool" as const, order: tool.order, tool }))]
+            .sort((a, b) => a.order - b.order).map((entry) => {
+              if (entry.kind === "command") {
+                const label = entry.card.args ? `/${entry.card.name}${entry.card.args}` : `/${entry.card.name}`;
+                const multiline = entry.card.result.includes("\n");
+                const expandable = Boolean(entry.card.summary || multiline);
+                return (
+                  <article key={`${selected}:command:${entry.card.id}`} className={"command-card " + styles["command-card"]}>
+                    <DisclosureRow
+                      icon={<CommandIcon />}
+                      label={label}
+                      summary={entry.card.result}
+                      state={entry.card.state}
+                      className="command-row"
+                    >
+                      {expandable ? (
+                        <div className={styles["command-detail"]}>
+                          {multiline && <p>{entry.card.result}</p>}
+                          {entry.card.summary && <AssistantMarkdown text={entry.card.summary} />}
+                        </div>
+                      ) : undefined}
+                    </DisclosureRow>
+                  </article>
+                );
+              }
+              if (entry.kind === "tool") {
+                return <ToolCard key={`${selected}:${entry.tool.key}`} tool={entry.tool} approvals={approvals} sessionId={selected ?? ""} />;
+              }
               const message = entry.message;
               if (message.role === "系统") return <p key={message.key} role="status">{message.text}</p>;
               return (
-            <article
-              key={message.key}
-              className={message.role === "你" ? "user " + styles.user : "assistant " + styles.assistant}
-            >
-              <strong>{message.role}</strong>
-              {message.reasoning && <details><summary>推理</summary><p>{message.reasoning}</p></details>}
-              {message.role === "助手" ? <AssistantMarkdown text={message.text} /> : <p>{message.text}</p>}
-              {message.note && <small>{message.note}</small>}
-            </article>
+                <article
+                  key={message.key}
+                  className={message.role === "你" ? "user " + styles.user : "assistant " + styles.assistant}
+                >
+                  <strong>{message.role}</strong>
+                  {message.reasoning && (
+                    <DisclosureRow
+                      icon={<ReasoningIcon />}
+                      label="推理"
+                      summary={latestReasoningLine(message.reasoning, message.note === "正在生成")}
+                      state={message.note === "正在生成" ? "ongoing" : undefined}
+                      className={"reasoning-row " + styles["reasoning-row"]}
+                    >
+                      <p className={styles["reasoning-body"]}>{message.reasoning}</p>
+                    </DisclosureRow>
+                  )}
+                  {message.role === "助手" ? <AssistantMarkdown text={message.text} /> : <p>{message.text}</p>}
+                  {message.note && <small>{message.note}</small>}
+                </article>
               );
-            })())}
+            })}
           {submission && !confirmedRecord && (
             <article className={"user " + styles["user"]}>
               <strong>你</strong>

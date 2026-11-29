@@ -16,8 +16,8 @@
 
 ## 4. 工具/推理/命令紧凑披露视图与底部审批瀑布流面板
 
-- [ ] 4.1 重构 `ToolCard`、推理块与共享命令卡统一接入 `DisclosureRow`（`ToolCard` 在 `4.2` 前暂保留审批挂载以确保测试连续通过）：实现工具行关键参数/错误首行单行摘要、HTTP 审批确认状态完整映射（`已允许 · 等待结果 / 已拒绝 / 审批已失效 / 审批不存在`）、展开态圆角限高独立滚动 `IN / OUT` 双栏卡片及次级「协议详情」折叠区（完整保留原始参数、已校验参数、版本与 `meta`）；实现流式推理单行跟随最新思考行与 `/compact` 紧凑命令披露行。同步更新并通过 `tools-live.test.jsx`、`view.test.js`、`app.test.jsx` 与 `mcp-turn-acceptance.test.jsx` 工具及披露行断言。
-- [ ] 4.2 将活跃待审批从 `ToolCard` 抽离为输入框正上方的 `ApprovalDock` 停靠面板（琥珀色警示条、原因、绑定工具名/版本与已校验参数预览、拒绝与单次允许主次按钮），实现多并发待审批 `1 / N` 瀑布流逐张切换，保持下方输入框与正方形取消按钮可达，并完整保留 `useApprovals` 请求锁、冲突/失效收敛与面板聚焦快捷键边界。同步更新并通过 `approval-live.test.jsx`、`approval-cancel-live.test.jsx`、`app.test.jsx` 与 `mcp-turn-acceptance.test.jsx`，新增多并发审批瀑布流单测。
+- [x] 4.1 重构 `ToolCard`、推理块与共享命令卡统一接入 `DisclosureRow`（`ToolCard` 在 `4.2` 前暂保留审批挂载以确保测试连续通过）：实现工具行关键参数/错误首行单行摘要、HTTP 审批确认状态完整映射（`已允许 · 等待结果 / 已拒绝 / 审批已失效 / 审批不存在`）、展开态圆角限高独立滚动 `IN / OUT` 双栏卡片及次级「协议详情」折叠区（完整保留原始参数、已校验参数、版本与 `meta`）；实现流式推理单行跟随最新思考行与 `/compact` 紧凑命令披露行。同步更新并通过 `tools-live.test.jsx`、`view.test.js`、`app.test.jsx` 与 `mcp-turn-acceptance.test.jsx` 工具及披露行断言。
+- [x] 4.2 将活跃待审批从 `ToolCard` 抽离为输入框正上方的 `ApprovalDock` 停靠面板（琥珀色警示条、原因、绑定工具名/版本与已校验参数预览、拒绝与单次允许主次按钮），实现多并发待审批 `1 / N` 瀑布流逐张切换，保持下方输入框与正方形取消按钮可达，并完整保留 `useApprovals` 请求锁、冲突/失效收敛与面板聚焦快捷键边界。同步更新并通过 `approval-live.test.jsx`、`approval-cancel-live.test.jsx`、`app.test.jsx` 与 `mcp-turn-acceptance.test.jsx`，新增多并发审批瀑布流单测。
 
 ## 5. 流式丝滑度管线、安全 GFM Markdown 与端到端回归
 

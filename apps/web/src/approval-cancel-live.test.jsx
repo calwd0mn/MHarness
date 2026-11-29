@@ -140,8 +140,7 @@ test("中间消息 end 丢失后恢复并取消审批，下一轮保留完整上
     });
     do { frame = await sources[1].next(); } while (frame.event?.type !== "turn/end");
     await waitFor(() => container.textContent.includes("已取消"));
-    expect(container.querySelector('[aria-label="审批详情"]')).not.toBeNull();
-    expect(container.querySelector('[aria-label="审批详情"] button')).toBeNull();
+    expect(container.querySelector('[aria-label="审批详情"]')).toBeNull();
     const message = history.records.find(record => record.event.type === "assistant/message").event.data.message;
     expect(message.content).toEqual([{ type: "text", text: "执行前的说明" }, { type: "tool-call", id: "call-1", name: "change", arguments: '{"amount":42}' }]);
     const result = history.records.find(record => record.event.type === "tool/result").event.data;

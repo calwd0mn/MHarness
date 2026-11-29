@@ -359,8 +359,10 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
         expect(requests).toHaveLength(0);
         expect(upstream.effects()).toEqual([]);
       }
-      const card = [...container.querySelectorAll("details")].find(item => item.textContent.includes("mock_write"));
+      const card = [...container.querySelectorAll(".tool-card")].find(item => item.textContent.includes("mock_write"));
       expect(card.textContent).toContain("等待审批");
+      const toggle = card.querySelector('button[aria-expanded="false"]');
+      if (toggle) await act(async () => toggle.click());
       expect(card.textContent).toContain("工具版本1");
       expect(card.textContent).toContain('"text": "写入"');
       const button = [...container.querySelectorAll("button")].find(item => item.textContent === scenario.action || item.getAttribute("aria-label") === scenario.action);
@@ -536,8 +538,11 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     const statuses = scenario.codes.map(code => code === null ? "成功" : code === "TOOL_NOT_STARTED" ? "未开始" : code === "TOOL_TIMEOUT" ? "超时" : code === "ABORTED_BEFORE_DISPATCH" ? "已取消" : "失败");
     for (const [index, status] of statuses.entries()) {
       const [id, name] = scenario.calls[index];
-      const card = [...container.querySelectorAll("details")].find(item => item.querySelector("summary")?.textContent.startsWith(name));
-      expect(card?.querySelector("summary")?.textContent).toContain(`${name} · ${status}`);
+      const card = [...container.querySelectorAll(".tool-card")].find(item => item.querySelector("button[aria-expanded]")?.textContent.includes(name));
+      const header = card?.querySelector("button[aria-expanded]");
+      expect(header?.textContent).toContain(name);
+      expect(header?.textContent).toContain(status);
+      if (header?.getAttribute("aria-expanded") === "false") await act(async () => header.click());
       expect(card?.textContent).toContain(id === "w" ? "写入" : scenario.calls[index][2]);
     }
     const reasonLabels = { completed: "已完成", aborted: "已取消", blocked: "已阻塞", "max-tokens": "已达上限", interrupted: "已中断" };
@@ -557,6 +562,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     expect(snapshot.records).toEqual(history.records);
     expect(container.textContent).toContain(expectedTurnStatus);
     if (scenario.reason === "completed") expect(container.textContent).toContain("验收回答");
+    for (const btn of container.querySelectorAll('.tool-card button[aria-expanded="false"]')) await act(async () => btn.click());
     for (const code of scenario.codes.filter(Boolean)) expect(container.textContent).toContain(code);
     expect(requests).toHaveLength(expectedRequests);
     expect(modelRequests).toHaveLength(scenario.models);

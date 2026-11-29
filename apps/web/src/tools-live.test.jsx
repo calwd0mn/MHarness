@@ -114,26 +114,34 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     await until(() => source); expect((await source.next()).type).toBe("snapshot");
     const submitted = await nativeFetch(`${base}/api/sessions/${sessionId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: "request", content: [{ type: "text", text: "查询" }] }) });
     expect(submitted.status).toBe(202);
+    const expandAllTools = async () => {
+      for (const btn of container.querySelectorAll('.tool-card button[aria-expanded="false"]')) {
+        await act(async () => btn.click());
+      }
+    };
     let frame;
     do { frame = await source.next(); } while (frame.event?.type !== "tool/call");
     expect(container.textContent).toContain("准备调用");
-    expect([...container.querySelectorAll("details summary")].find(item => item.textContent.includes("查找")).textContent).toContain('{ "n": 1 }');
+    expect([...container.querySelectorAll(".tool-card button[aria-expanded]")].find(item => item.textContent.includes("查找")).textContent).toContain("n=1");
     expect(container.querySelectorAll("article.assistant")).toHaveLength(1);
-    expect(container.querySelector("article.assistant details").open).toBe(false);
+    expect(container.querySelector("article.assistant .reasoning-row button[aria-expanded]").getAttribute("aria-expanded")).toBe("false");
     do { frame = await source.next(); } while (frame.event?.type !== "approval/asked");
     expect(container.textContent).toContain("等待审批");
     expect(container.textContent).toContain('"n": 1');
-    const toolDetail = [...container.querySelectorAll("details")].find(item => item.querySelector("summary")?.textContent.includes("查找"));
-    await act(async () => toolDetail.querySelector("summary").click());
-    expect(toolDetail.open).toBe(true);
-    expect(toolDetail.textContent).toContain("已校验参数");
+    const toolRow = [...container.querySelectorAll(".tool-card")].find(item => item.querySelector("button[aria-expanded]")?.textContent.includes("查找"));
+    const toolButton = toolRow.querySelector("button[aria-expanded]");
+    await act(async () => toolButton.click());
+    expect(toolButton.getAttribute("aria-expanded")).toBe("true");
+    expect(toolRow.textContent).toContain("已校验参数");
     expect(calls).toBe(0);
     const answer = async (id) => nativeFetch(`${base}/api/sessions/${sessionId}/approvals/${id}/decision`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ outcome: "allowed-once" }) });
     expect((await answer(frame.event.data.id)).status).toBe(200);
     do { frame = await source.next(); } while (!(frame.event?.type === "approval/asked" && frame.event.data.id));
+    await expandAllTools();
     expect(container.textContent).toContain("INVALID_INPUT");
     expect((await answer(frame.event.data.id)).status).toBe(200);
     do { frame = await source.next(); } while (frame.event?.type !== "turn/end");
+    await expandAllTools();
     expect(container.textContent).toContain("BUSINESS"); expect(container.textContent).toContain("公开失败");
     expect(container.textContent).toContain("展示"); expect(calls).toBe(2);
     const incremental = source.delivered.filter(item => item.type === "event");
@@ -151,6 +159,7 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     root = createRoot(container); await act(async () => root.render(<App />));
     await until(() => source.queue.length > 0); const snapshot = await source.next(); expect(snapshot.type).toBe("snapshot");
     expect(projectTools(snapshot.records)).toEqual(projectTools(history.records));
+    await expandAllTools();
     expect(container.textContent).toContain("BUSINESS"); expect(container.textContent).toContain("展示");
     const submit = async (requestId, text) => nativeFetch(`${base}/api/sessions/${sessionId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId, content: [{ type: "text", text }] }) });
     expect((await submit("truncate", "截断")).status).toBe(202);
@@ -163,6 +172,7 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     expect(container.textContent).toContain("取消片段"); expect(container.textContent).toContain("已取消");
     await act(async () => container.querySelector('nav button[data-session-id="recovered"]').click());
     await until(() => source.queue.length > 0); expect((await source.next()).type).toBe("snapshot");
+    await expandAllTools();
     expect(container.textContent).toContain("未开始"); expect(container.textContent).toContain("TOOL_NOT_STARTED");
     expect(container.textContent).toContain('{"n":99}');
     expect(container.querySelectorAll("article.assistant")).toHaveLength(0);

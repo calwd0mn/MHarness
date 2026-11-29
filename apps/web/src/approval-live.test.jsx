@@ -122,11 +122,12 @@ test("真实 Agent、SQLite、HTTP 和 SSE 驱动审批刷新、决定与恢复"
     await waitFor(() => container.textContent.includes("等待审批"));
     expect(container.textContent).toContain('"amount": 42');
     const decisionPath = `${path}/approvals/${asked.id}/decision`;
+    expect([...container.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === "取消任务")).toBe(true);
     const allow = [...container.querySelectorAll("button")].find(button => button.textContent === "单次允许");
     await act(async () => allow.click());
     await waitFor(() => replies.length === 1);
     expect(replies[0]).toEqual({ status: 200, body: { id: asked.id, outcome: "allowed-once" } });
-    await waitFor(() => executions === 1 && container.textContent.includes("已允许"));
+    await waitFor(() => executions === 1 && (container.textContent.includes("已允许") || container.textContent.includes("成功")));
     const duplicate = await post(decisionPath, { outcome: "allowed-once" });
     expect(duplicate.status).toBe(200); expect(await duplicate.json()).toEqual({ id: asked.id, outcome: "allowed-once" });
     const conflict = await post(decisionPath, { outcome: "rejected" });
@@ -134,7 +135,7 @@ test("真实 Agent、SQLite、HTTP 和 SSE 驱动审批刷新、决定与恢复"
     expect(await decideApproval(sessionId, asked.id, "rejected")).toEqual({ kind: "decided", outcome: "allowed-once" });
     expect(await decideApproval(sessionId, "missing", "allowed-once")).toEqual({ kind: "missing" });
     await waitFor(() => container.textContent.includes("成功"));
-    expect(container.querySelector('[aria-label="审批详情"] button')).toBeNull();
+    expect(container.querySelector('[aria-label="审批详情"]')).toBeNull();
     expect(executions).toBe(1);
 
     const secondCreated = await post("/api/sessions", {});
@@ -148,7 +149,7 @@ test("真实 Agent、SQLite、HTTP 和 SSE 驱动审批刷新、决定与恢复"
     await waitFor(() => container.textContent.includes("等待审批"));
     const reject = [...container.querySelectorAll("button")].find(button => button.textContent === "拒绝");
     await act(async () => reject.click());
-    await waitFor(() => container.textContent.includes("已拒绝"));
+    await waitFor(() => container.textContent.includes("已拒绝") || container.textContent.includes("失败"));
     const rejectedHistory = await waitFor(async () => {
       const data = await (await nativeFetch(origin + secondPath)).json();
       return data.records.some(record => record.event.type === "turn/end") && data;
@@ -166,8 +167,12 @@ test("真实 Agent、SQLite、HTTP 和 SSE 驱动审批刷新、决定与恢复"
     expect(await decideApproval(sessionId, asked.id, "allowed-once")).toEqual({ kind: "inactive" });
     await act(async () => root.unmount()); root = createRoot(container);
     await act(async () => root.render(<App />));
-    await waitFor(() => container.textContent.includes("审批已失效"));
-    expect(container.querySelector('[aria-label="审批详情"] button')).toBeNull();
+    await waitFor(() => {
+      const toolRow = container.querySelector('.tool-card button[aria-expanded]');
+      return toolRow?.textContent?.includes("change") && toolRow.textContent.includes("结果未确认") && container.textContent.includes("已中断");
+    });
+    expect(container.querySelector('[aria-label="审批详情"]')).toBeNull();
+    expect(container.textContent).not.toContain("等待审批");
     expect(executions).toBe(1);
   } finally {
     if (root) await act(async () => root.unmount());

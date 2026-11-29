@@ -109,6 +109,7 @@ test("结束意向保留到批次完成，后续明确错误仍展示并持久�
     expect(calls).toEqual([["finish", 1], ["fail", 2]]);
     expect(requests).toHaveLength(1);
     const incremental = sources[0].delivered.filter(item => item.type === "event");
+    for (const btn of container.querySelectorAll('.tool-card button[aria-expanded="false"]')) await act(async () => btn.click());
     expect(container.textContent).toContain("批次说明");
     expect(container.textContent).toContain("成功结果 1");
     expect(container.textContent).toContain("明确业务失败");
@@ -137,6 +138,7 @@ test("结束意向保留到批次完成，后续明确错误仍展示并持久�
     expect(snapshot.type).toBe("snapshot");
     expect(snapshot.records).toEqual(history.records);
     expect(projectTools(snapshot.records)).toEqual(projectTools(history.records));
+    for (const btn of container.querySelectorAll('.tool-card button[aria-expanded="false"]')) await act(async () => btn.click());
     expect(container.textContent).toContain("批次说明");
     expect(container.textContent).toContain("成功结果 1");
     expect(container.textContent).toContain("明确业务失败");

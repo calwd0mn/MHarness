@@ -597,8 +597,11 @@ test("流式推理独立折叠，未闭合代码块可读且复制失败可见",
   const stream = { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [{ type: "reasoning", delta: "思考内容" }, { type: "text", delta: "```js\n未完成" }], nextIndex: 2 } };
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });
   await sendFrame(connections[0], snapshot("a", records, stream));
-  expect(container.querySelector("details summary").textContent).toContain("推理");
-  expect(container.querySelector("details").textContent).toContain("思考内容");
+  const reasoningButton = container.querySelector(".reasoning-row button[aria-expanded]");
+  expect(reasoningButton.textContent).toContain("推理");
+  expect(reasoningButton.textContent).toContain("思考内容");
+  await click(reasoningButton);
+  expect(container.querySelector(".reasoning-row").textContent).toContain("思考内容");
   expect(container.querySelector("pre").textContent).toContain("未完成");
   await click(button("复制"));
   expect(container.textContent).toContain("复制失败");
@@ -805,8 +808,8 @@ test("审批 HTTP 先确认时工具摘要立即收敛而不声称执行完成",
   await sendFrame(connections[0], snapshot("a", events));
   fetch.mockResolvedValue({ status: 200, ok: true, json: async () => ({ id: "p", outcome: "allowed-once" }) });
   await click(button("单次允许"));
-  expect(container.querySelector("details summary").textContent).toContain("等待结果");
-  expect(container.querySelector("details summary").textContent).not.toContain("等待审批");
+  expect(container.querySelector(".tool-card button[aria-expanded]").textContent).toContain("等待结果");
+  expect(container.querySelector(".tool-card button[aria-expanded]").textContent).not.toContain("等待审批");
 });
 
 test("迟到忙碌响应不覆盖切走前主动清空的草稿", async () => {
@@ -926,6 +929,7 @@ test("完整事件增量展示正文和工具结果，终态关闭审批并保�
   let resolve; fetch.mockImplementation(() => new Promise(r => { resolve = r; }));
   await click(button("单次允许"));
   await sendFrame(connections[0], toolResult());
+  await click(container.querySelector(".tool-card button[aria-expanded]"));
   expect(container.textContent).toContain("查询"); expect(container.textContent).toContain("准备查询");
   expect(container.textContent).toContain("工具结果"); expect(button("单次允许")).toBeFalsy();
   await sendFrame(connections[0], record(8, "step/end", { turn: 1, step: 1 }));
@@ -1250,8 +1254,10 @@ test("两个独立页面按同一 Session 记录显示独立共享命令卡", as
     for (const page of [container, other]) {
       const cards = sharedCards(page);
       expect(cards).toHaveLength(2);
+      const toggle = cards[0].querySelector("button[aria-expanded]");
+      expect(toggle).toBeTruthy();
+      await click(toggle);
       expect(cards[0].textContent).toContain("摘要一");
-      expect(cards[0].querySelector("details summary").textContent).toBe("查看摘要");
       expect(cards[1].textContent).toContain("助手忙碌");
     }
     expect(fetch).not.toHaveBeenCalled();
@@ -1274,6 +1280,8 @@ for (const outcome of ["success", "no-range"]) test(`两页保留 C1 并在重�
     for (const page of [container, other]) {
       const cards = sharedCards(page);
       expect(cards).toHaveLength(2);
+      const toggle = cards[0].querySelector('button[aria-expanded="false"]');
+      if (toggle) await click(toggle);
       expect(cards[0].textContent).toContain("摘要一");
       expect(cards[1].textContent).toContain("执行中");
     }
@@ -1286,19 +1294,23 @@ for (const outcome of ["success", "no-range"]) test(`两页保留 C1 并在重�
     const replay = new Session({ sessionId: "a", createdAt: 0 }, { seed: { kind: "restore", inheritedEventCount: 0, events: session.snapshot().events } });
     expect(replay.snapshot().events).toEqual(session.snapshot().events);
     for (const frame of frames.slice(before)) for (const connection of connections.slice(0, 2)) await sendFrame(connection, frame);
-    const verify = page => {
+    const verify = async page => {
       const cards = sharedCards(page);
       expect(cards).toHaveLength(2);
+      for (const card of cards) {
+        const toggle = card.querySelector('button[aria-expanded="false"]');
+        if (toggle) await click(toggle);
+      }
       expect(cards[0].textContent).toContain("摘要一");
       expect(cards[1].textContent).toContain(outcome === "success" ? "摘要二" : "No compactable history yet.");
     };
-    for (const page of [container, other]) verify(page);
+    for (const page of [container, other]) await verify(page);
     await act(async () => { connections[0].onerror(); connections[1].onerror(); });
-    for (const page of [container, other]) verify(page);
+    for (const page of [container, other]) await verify(page);
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
     expect(connections).toHaveLength(4);
     for (const connection of connections.slice(2)) await sendFrame(connection, snapshot("a", frames));
-    for (const page of [container, other]) verify(page);
+    for (const page of [container, other]) await verify(page);
     expect(fetch).not.toHaveBeenCalled();
   } finally { await act(async () => otherRoot.unmount()); other.remove(); }
 });
@@ -1371,6 +1383,8 @@ test("两页即时结算共享卡且其他命令不结束本地等待", async ()
       const cards = sharedCards(page);
       expect(cards).toHaveLength(2);
       expect(cards[0].textContent).toContain("另一命令忙碌");
+      const toggle = cards[1].querySelector('button[aria-expanded="false"]');
+      if (toggle) await click(toggle);
       expect(cards[1].textContent).toContain("即时摘要");
       expect(cards[1].textContent).toContain("已完成");
     }
@@ -1398,7 +1412,11 @@ for (const status of ["succeeded", "failed", "cancelled", "run-only"]) test(`继
   await sendFrame(connections[0], { ...snapshot("a", frames), inheritedEventCount: child.inheritedEventCount });
   const card = [...container.querySelectorAll("article")].find(node => node.textContent.includes("/compact"));
   expect(card.textContent).toContain({ succeeded: "已压缩", failed: "压缩失败", cancelled: "压缩已取消", "run-only": "结果未记录" }[status]);
-  if (status === "succeeded") expect(card.textContent).toContain("继承摘要");
+  if (status === "succeeded") {
+    const toggle = card.querySelector('button[aria-expanded="false"]');
+    if (toggle) await click(toggle);
+    expect(card.textContent).toContain("继承摘要");
+  }
   expect(container.textContent).not.toContain("压缩进行中");
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -1466,4 +1484,44 @@ test("本地非运行态提交收到 409 时，忙碌占位内出现内联取消
   fetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
   await click(inlineCancel);
   expect(fetch).toHaveBeenLastCalledWith("/api/sessions/a/cancel", { method: "POST" });
+});
+
+test("多并发待审批在底部 ApprovalDock 瀑布流展示 1 / 2，HTTP 先于 SSE 确认时切到第 2 项且取消按钮始终可达", async () => {
+  const events = [
+    record(0, "turn/start", { turn: 1 }),
+    record(1, "step/start", { turn: 1, step: 1 }),
+    record(2, "tool/call", { turn: 1, step: 1, callId: "c1", name: "first_tool", arguments: '{"k":1}' }),
+    record(3, "tool/operation", { turn: 1, step: 1, callId: "c1", operationId: "op1", toolName: "first_tool", toolVersion: "v1", validatedArgs: { k: 1 } }),
+    record(4, "approval/asked", { id: "apr1", operationId: "op1", toolName: "first_tool", reason: "原因一" }),
+    record(5, "tool/call", { turn: 1, step: 1, callId: "c2", name: "second_tool", arguments: '{"k":2}' }),
+    record(6, "tool/operation", { turn: 1, step: 1, callId: "c2", operationId: "op2", toolName: "second_tool", toolVersion: "v2", validatedArgs: { k: 2 } }),
+    record(7, "approval/asked", { id: "apr2", operationId: "op2", toolName: "second_tool", reason: "原因二" }),
+  ];
+  await sendFrame(connections[0], snapshot("a", events));
+
+  const dock = () => container.querySelector('.approval-dock[aria-label="审批详情"]');
+  expect(dock()).not.toBeNull();
+  expect(dock().textContent).toContain("1 / 2");
+  expect(dock().textContent).toContain("first_tool");
+  expect(dock().textContent).toContain("原因一");
+  // 下方 Composer 取消任务按钮始终可达
+  expect(container.querySelector('form.composer button[aria-label="取消任务"]')).not.toBeNull();
+
+  // 第 1 项 HTTP 先于 SSE 确认：底部切到第 2 项且第 1 项工具行收敛为「已允许 · 等待结果」
+  fetch.mockResolvedValueOnce({ status: 200, ok: true, json: async () => ({ id: "apr1", outcome: "allowed-once" }) });
+  await click([...dock().querySelectorAll("button")].find(item => item.textContent === "单次允许"));
+  expect(dock()).not.toBeNull();
+  expect(dock().textContent).not.toContain("1 / 2");
+  expect(dock().textContent).toContain("second_tool");
+  expect(dock().textContent).toContain("原因二");
+  const firstToolHeader = [...container.querySelectorAll(".tool-card button[aria-expanded]")].find(item => item.textContent.includes("first_tool"));
+  expect(firstToolHeader.textContent).toContain("已允许 · 等待结果");
+  expect(container.querySelector('form.composer button[aria-label="取消任务"]')).not.toBeNull();
+
+  // 第 2 项 HTTP 拒绝确认后停靠面板收起，第 2 项工具行显示「已拒绝」
+  fetch.mockResolvedValueOnce({ status: 200, ok: true, json: async () => ({ id: "apr2", outcome: "rejected" }) });
+  await click([...dock().querySelectorAll("button")].find(item => item.textContent === "拒绝"));
+  expect(dock()).toBeNull();
+  const secondToolHeader = [...container.querySelectorAll(".tool-card button[aria-expanded]")].find(item => item.textContent.includes("second_tool"));
+  expect(secondToolHeader.textContent).toContain("已拒绝");
 });
