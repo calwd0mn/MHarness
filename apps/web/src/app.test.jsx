@@ -364,7 +364,9 @@ test("压缩事件和替换副本不改变原消息与工具卡", async () => {
   });
   expect(replay.deriveMessages().map(({ id }) => id)).toEqual(["summary", "m", "r"]);
   const expectOriginalHistory = () => {
-    expect(container.querySelector("article.user").textContent).toBe("你你好");
+    expect(container.querySelector("article.user").textContent).toBe("你好");
+    expect(container.querySelector("article.user").getAttribute("aria-label")).toBe("用户消息");
+    expect(container.querySelector("article.assistant").getAttribute("aria-label")).toBe("助手回复");
     expect(container.querySelectorAll("article.user")).toHaveLength(1);
     expect(container.querySelectorAll("article.assistant")).toHaveLength(1);
     expect(container.textContent).toContain("原始回答");
@@ -391,16 +393,16 @@ for (const eventFirst of [true, false]) test(`受理${eventFirst ? "事件" : "H
     await sendFrame(connections[0], userRecord(id));
     const users = [...container.querySelectorAll("article.user")];
     expect(users).toHaveLength(1);
-    expect(users[0].textContent).toBe("你你好");
+    expect(users[0].textContent).toBe("你好");
   }
   await act(async () => { resolve(ok()); }); await flush();
   const afterResponse = [...container.querySelectorAll("article.user")];
   expect(afterResponse).toHaveLength(1);
-  expect(afterResponse[0].textContent).toBe(eventFirst ? "你你好" : "你你好已受理，等待同步");
+  expect(afterResponse[0].textContent).toBe(eventFirst ? "你好" : "你好已受理，等待同步");
   if (!eventFirst) await sendFrame(connections[0], userRecord(id));
   const finalUsers = [...container.querySelectorAll("article.user")];
   expect(finalUsers).toHaveLength(1);
-  expect(finalUsers[0].textContent).toBe("你你好");
+  expect(finalUsers[0].textContent).toBe("你好");
 });
 
 test("忙碌保留正文，取消通过当前会话接口发出", async () => {
@@ -699,10 +701,22 @@ test("审批点击与键盘共用请求锁，冲突按服务端决定收敛", as
   expect(container.textContent).toContain("已拒绝");
 });
 
+const remountApp = async () => {
+  await act(async () => root.unmount());
+  connections.length = 0;
+  fetch.mockReset();
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ revision: 0, sessions: ["a", "b"].map((sessionId) => ({ sessionId, createdAt: 1, updatedAt: 1, running: false, blank: false })) }) });
+  root = createRoot(container);
+  await act(async () => { root.render(<App />); });
+  fetch.mockClear();
+};
+
 test("视口尺寸变化时仅跟随模式滚到底部", async () => {
   let resize;
   class Observer { constructor(callback) { resize = callback; } observe() {} disconnect() {} }
   vi.stubGlobal("ResizeObserver", Observer);
+  // 单一持久 ResizeObserver 在挂载时创建，需在替换全局后重新挂载页面。
+  await remountApp();
   await sendFrame(connections[0], snapshot("a", [userRecord("a")]));
   const area = container.querySelector(".messages");
   let height = 1000;
@@ -711,6 +725,106 @@ test("视口尺寸变化时仅跟随模式滚到底部", async () => {
   expect(area.scrollTop).toBe(1400);
   await act(async () => { area.scrollTop = 100; area.dispatchEvent(new Event("scroll")); height = 1600; resize(); });
   expect(area.scrollTop).toBe(100);
+});
+
+test("首片直通、同帧分片在 rAF 尾刷合并，结算立即取消挂起帧并原位交接", async () => {
+  const frames = new Map(); let nextFrame = 1;
+  const cancelFrame = vi.fn((id) => { frames.delete(id); });
+  vi.stubGlobal("requestAnimationFrame", (callback) => { const id = nextFrame++; frames.set(id, callback); return id; });
+  vi.stubGlobal("cancelAnimationFrame", cancelFrame);
+  const runFrames = async () => { await act(async () => { const pending = [...frames.values()]; frames.clear(); for (const callback of pending) callback(performance.now()); }); };
+  const chunk = (revision, index, delta) => ({ type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision, index, chunk: { type: "text", delta } } });
+  const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
+  await sendFrame(connections[0], snapshot("a", records, { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [], nextIndex: 0 } }));
+  await sendFrame(connections[0], chunk(2, 0, "首片"));
+  const node = container.querySelector("article.assistant");
+  expect(node.textContent).toContain("首片");
+  expect(frames.size).toBe(1);
+  await sendFrame(connections[0], chunk(3, 1, "第二"));
+  await sendFrame(connections[0], chunk(4, 2, "第三"));
+  expect(node.textContent).toContain("首片");
+  expect(node.textContent).not.toContain("第二");
+  await runFrames();
+  expect(node.textContent).toContain("首片第二第三");
+  expect(container.querySelector("article.assistant")).toBe(node);
+  await sendFrame(connections[0], chunk(5, 3, "第四"));
+  await sendFrame(connections[0], chunk(6, 4, "第五"));
+  expect(node.textContent).not.toContain("第五");
+  const pendingFrame = [...frames.keys()][0];
+  expect(pendingFrame).toBeDefined();
+  const final = record(2, "assistant/message", { turn: 1, step: 1, message: { id: "m", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "text", text: "首片第二第三第四第五" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true }, { surfaceOp: "append" });
+  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "end", attemptId: "draft", revision: 7, turn: 1, step: 1, index: 5, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } } });
+  expect(cancelFrame).toHaveBeenCalledWith(pendingFrame);
+  expect(node.textContent).toContain("首片第二第三第四第五");
+  await sendFrame(connections[0], final);
+  expect(frames.size).toBe(0);
+  expect(container.querySelectorAll("article.assistant")).toHaveLength(1);
+  expect(container.querySelector("article.assistant")).toBe(node);
+  expect(node.textContent).toContain("首片第二第三第四第五");
+  expect(node.textContent).not.toContain("正在生成");
+});
+
+test("单一持久 ResizeObserver 观察滚动容器与内容列，滚动账本抵御程序滚动竞态，本窗口发送后恢复置底跟随", async () => {
+  let constructed = 0; let resize; const observed = new Set();
+  class Observer { constructor(callback) { constructed++; resize = callback; } observe(target) { observed.add(target); } unobserve() {} disconnect() {} }
+  vi.stubGlobal("ResizeObserver", Observer);
+  await remountApp();
+  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })], { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [], nextIndex: 0 } }));
+  for (let index = 0; index < 3; index++)
+    await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision: index + 2, index, chunk: { type: "text", delta: `片段${index}` } } });
+  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "end", attemptId: "draft", revision: 5, turn: 1, step: 1, index: 3, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } } });
+  await sendFrame(connections[0], record(2, "assistant/message", { turn: 1, step: 1, message: { id: "m1", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "text", text: "片段0片段1片段2" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true }, { surfaceOp: "append" }));
+  await sendFrame(connections[0], record(3, "turn/end", { turn: 1, reason: { kind: "completed" } }));
+  const area = container.querySelector(".messages");
+  const column = container.querySelector(".messages-column");
+  expect(column).not.toBeNull();
+  expect(constructed).toBe(1);
+  expect(observed.has(area)).toBe(true);
+  expect(observed.has(column)).toBe(true);
+
+  let height = 1000; let top = 0;
+  Object.defineProperties(area, {
+    scrollHeight: { configurable: true, get: () => height },
+    clientHeight: { configurable: true, value: 200 },
+    scrollTop: { configurable: true, get: () => top, set: (value) => { top = Math.max(0, Math.min(value, height - 200)); } },
+  });
+  await act(async () => { resize(); });
+  expect(area.scrollTop).toBe(800);
+  // 内容在程序滚动后立即增长，延迟到达的 scroll 事件不能被误判为用户上滚。
+  height = 1200;
+  await act(async () => { area.dispatchEvent(new Event("scroll")); });
+  expect(button("返回最新")).toBeFalsy();
+
+  await act(async () => { area.scrollTop = 100; area.dispatchEvent(new Event("scroll")); });
+  expect(button("返回最新")).toBeTruthy();
+  expect(area.scrollTop).toBe(100);
+
+  fetch.mockResolvedValue(ok());
+  await enter("新消息"); await submit();
+  expect(area.scrollTop).toBe(1000);
+  expect(button("返回最新")).toBeFalsy();
+  expect(constructed).toBe(1);
+});
+
+test("运行 Turn 尾部显示状态提示，满 15 秒附加耗时且合成时间戳不产生异常耗时", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_700_000_000_000);
+  try {
+    const deliver = async (frame) => {
+      await act(async () => { connections[0].onmessage({ data: JSON.stringify(frame) }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    };
+    await deliver(snapshot("a", [record(0, "turn/start", { turn: 1 })]));
+    const status = () => container.querySelector(".turn-status");
+    expect(status()).not.toBeNull();
+    expect(status().textContent).toBe("正在思考…");
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_000); });
+    expect(status().textContent).toBe("正在思考…");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(status().textContent).toContain("15 秒");
+    await deliver(record(1, "turn/end", { turn: 1, reason: { kind: "completed" } }));
+    expect(status()).toBeNull();
+  } finally { vi.useRealTimers(); }
 });
 
 for (const [status, body, expected] of [[200, { id: "p", outcome: "allowed-once" }, "已允许"], [409, { code: "approval_not_active" }, "审批已失效"], [404, {}, "审批不存在"]]) test(`审批 HTTP ${status} 按权威响应结束交互`, async () => {
@@ -970,7 +1084,7 @@ test("嵌套 fork 中只有子会话自有事件接管同编号发送占位", as
     id, turn, requestId, role: "user", source: { kind: "user" }, content: [{ type: "text", text }],
   }, { surfaceOp: "append" });
   const users = () => [...container.querySelectorAll("article.user")].map((item) => item.textContent);
-  expect(users()).toEqual(["你子消息正在发送"]);
+  expect(users()).toEqual(["子消息正在发送"]);
 
   await sendFrame(connection, { ...snapshot("a", [
     record(0, "turn/start", { turn: 1 }),
@@ -983,13 +1097,13 @@ test("嵌套 fork 中只有子会话自有事件接管同编号发送占位", as
     record(7, "turn/end", { turn: 2, reason: { kind: "completed" } }),
     record(8, "session/end-seed", { inherited: true }),
   ]), inheritedEventCount: 8 });
-  expect(users()).toEqual(["你父消息", "你子消息正在发送"]);
+  expect(users()).toEqual(["父消息", "子消息正在发送"]);
 
   await sendFrame(connection, record(9, "turn/start", { turn: 3 }));
   await sendFrame(connection, record(10, "step/start", { turn: 3, step: 1 }));
-  expect(users()).toEqual(["你父消息", "你子消息正在发送"]);
+  expect(users()).toEqual(["父消息", "子消息正在发送"]);
   await sendFrame(connection, user(11, 3, "child-user", "子消息"));
-  expect(users()).toEqual(["你父消息", "你子消息"]);
+  expect(users()).toEqual(["父消息", "子消息"]);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -1524,4 +1638,28 @@ test("多并发待审批在底部 ApprovalDock 瀑布流展示 1 / 2，HTTP 先�
   expect(dock()).toBeNull();
   const secondToolHeader = [...container.querySelectorAll(".tool-card button[aria-expanded]")].find(item => item.textContent.includes("second_tool"));
   expect(secondToolHeader.textContent).toContain("已拒绝");
+});
+
+test("从上滚历史会话切回欢迎态隐藏返回最新，切回历史会话快照前收缩 scroll 不覆写保存位置", async () => {
+  await sendFrame(connections[0], snapshot("a", [userRecord("a")]));
+  const area = container.querySelector(".messages");
+  let top = 0;
+  Object.defineProperties(area, {
+    scrollHeight: { configurable: true, get: () => container.querySelector("article.user") ? 1000 : 200 },
+    clientHeight: { configurable: true, value: 200 },
+    scrollTop: { configurable: true, get: () => top, set: value => { top = Math.max(0, Math.min(value, area.scrollHeight - area.clientHeight)); } },
+  });
+  await act(async () => { area.scrollTop = 100; area.dispatchEvent(new Event("scroll")); });
+  expect(button("返回最新")).toBeTruthy();
+
+  // 切到欢迎态后，悬浮「返回最新」立即隐藏
+  await click(button("新建会话"));
+  expect(button("返回最新")).toBeFalsy();
+
+  // 切回会话 A，在快照到达前模拟浏览器因空画面收缩派发的 scroll(0)，不应覆写 A 已保存的 top=100
+  await click(button("会话 1"));
+  await act(async () => { area.scrollTop = 0; area.dispatchEvent(new Event("scroll")); });
+  await sendFrame(connections[1], snapshot("a", [userRecord("a")]));
+  expect(area.scrollTop).toBe(100);
+  expect(button("返回最新")).toBeTruthy();
 });

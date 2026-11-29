@@ -10,6 +10,7 @@ import {
   FollowController,
   type FollowState,
 } from "./follow-controller.ts";
+import { createStreamFrameScheduler } from "./stream-scheduler.ts";
 import {
   confirmFromRecords,
   makeSubmission,
@@ -125,9 +126,13 @@ export function useConversation() {
   }
   const [notice, setNotice] = useState("");
   const [creating, setCreating] = useState(false);
+  /** 本窗口每次发起发送时递增，供消息流自动置底并恢复跟随。 */
+  const [sendScrollToken, setSendScrollToken] = useState(0);
   selectedRef.current = selected;
   const controller = useRef<FollowController | null>(null);
   useEffect(() => {
+    // 纯实时分片走首片直通 + 同帧 rAF 尾刷合并；其余提交立即取消挂起帧并同步生效。
+    const scheduler = createStreamFrameScheduler<FollowState>({ commit(next) { setState(next); } });
     const instance = new FollowController({
       connect(id, callbacks) {
         const source = new EventSource(`${sessionPath(id)}/follow`);
@@ -141,13 +146,18 @@ export function useConversation() {
         source.onerror = () => callbacks.error();
         return { close: () => source.close() };
       },
-      onState(next) {
+      onState(next, meta) {
+        // 纯分片只改变草稿，记录、审批、标题与提交确认均不变，可跳过这些副作用。
+        if (meta?.kind === "chunk" && next.status === "ready") {
+          scheduler.push(next, "chunk");
+          return;
+        }
         if (next.sessionId) approvals.observe(next.sessionId, next.records);
         if (next.sessionId && next.records.length > 0) {
           const derived = deriveTitleFromRecords(next.records, next.inheritedEventCount);
           if (derived) recordTitle(next.sessionId, derived.title, derived.source);
         }
-        setState(next);
+        scheduler.push(next, "sync");
         if (next.sessionId)
           setSubmissions((previous) => {
             const item = previous[next.sessionId!];
@@ -165,6 +175,7 @@ export function useConversation() {
     });
     controller.current = instance;
     return () => {
+      scheduler.dispose();
       instance.dispose();
       controller.current = null;
     };
@@ -259,6 +270,7 @@ export function useConversation() {
   }
 
   async function sendToSession(id: string, content: string) {
+    setSendScrollToken((value) => value + 1);
     const item = makeSubmission(submissionsRef.current[id], content, () =>
       crypto.randomUUID(),
     );
@@ -404,5 +416,5 @@ export function useConversation() {
     submissionStatus: submission?.status,
     confirmedRecord: Boolean(confirmedRecord),
   });
-  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning };
+  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken };
 }

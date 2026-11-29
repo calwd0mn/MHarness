@@ -1,5 +1,39 @@
 .markdown { min-width: 0; overflow-wrap: anywhere; }
-.markdown pre { overflow: auto; white-space: pre; margin: 0; padding: 16px; }
+.markdown pre { overflow: auto; white-space: pre; margin: 0; padding: 14px 16px 16px; }
 .markdown code { font-family: var(--mh-font-mono); }
-.code { border-radius: var(--mh-radius-group); background: var(--mh-surface-muted); overflow: hidden; }
-.code button { margin: 8px; }
+.markdown :not(pre) > code { padding: 1px 5px; border-radius: 4px; background: var(--mh-surface-muted); font-size: 0.92em; }
+.markdown del { color: var(--mh-text-muted); }
+.markdown blockquote { margin: 8px 0; padding: 2px 0 2px 14px; border-left: 2px solid var(--mh-line); color: var(--mh-text-secondary); }
+.markdown ul:has(> li > input[type="checkbox"]) { padding-left: 4px; list-style: none; }
+.markdown li > input[type="checkbox"] { margin: 0 8px 0 0; vertical-align: -1px; }
+
+.code { margin: 8px 0; border-radius: var(--mh-radius-group); background: var(--mh-code-surface, var(--mh-surface-muted)); overflow: hidden; }
+.codeHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 6px 4px 14px;
+  border-bottom: 0.5px solid var(--mh-line);
+}
+.codeLang { color: var(--mh-text-muted); font-family: var(--mh-font-mono); font-size: 12px; line-height: 18px; }
+.codeActions { display: flex; align-items: center; gap: 6px; }
+.code .codeHeader .codeFeedback { color: var(--mh-text-muted); font-size: 12px; line-height: 18px; }
+/* 三层复合选择器高于 .messages article button:not([aria-expanded]) 的 0,2,2 优先级。 */
+.code .codeHeader .copyButton {
+  min-height: 26px;
+  margin: 0;
+  padding: 2px 10px;
+  border-radius: var(--mh-radius-compact);
+  box-shadow: none;
+  color: var(--mh-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tableWrap { max-width: 100%; margin: 8px 0; overflow-x: auto; }
+.tableWrap table { border-collapse: collapse; min-width: 100%; font-size: 14px; line-height: 1.6; }
+.tableWrap th,
+.tableWrap td { padding: 6px 12px; border: 0.5px solid var(--mh-line); text-align: left; vertical-align: top; overflow-wrap: normal; }
+.tableWrap th { background: var(--mh-surface-muted); font-weight: 500; }

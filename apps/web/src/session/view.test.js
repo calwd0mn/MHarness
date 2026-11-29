@@ -136,3 +136,49 @@ test("commandCards 为每个命令卡派生准确的语义状态 state", async (
   const failedSyncCards = commandCards({ records: [event(0, "command/run", { commandId: "x", name: "compact", source: { kind: "user" } })], inheritedEventCount: 0, status: "failed" });
   assert.equal(failedSyncCards[0].state, "warning");
 });
+
+test("草稿优先读取预计算 text/reasoning，兼容仅含 chunks 的旧结构", () => {
+  const draft = { attemptId: "d", turn: 1, step: 1, nextIndex: 2, nodeId: "d", chunks: [{ type: "text", delta: "旧" }, { type: "reasoning", delta: "旧想" }] };
+  const precomputed = messages({ records: [], settledNodeIds: {}, draft: { ...draft, text: "新文本", reasoning: "新推理" } });
+  assert.equal(precomputed.at(-1).text, "新文本");
+  assert.equal(precomputed.at(-1).reasoning, "新推理");
+  const legacy = messages({ records: [], settledNodeIds: {}, draft });
+  assert.equal(legacy.at(-1).text, "旧");
+  assert.equal(legacy.at(-1).reasoning, "旧想");
+});
+
+test("activeTurnInfo 只返回自有未闭合 Turn 的编号与时间", async () => {
+  const { activeTurnInfo } = await import("./view.ts");
+  const event = (seq, type, data, time = seq + 1) => ({ type: "event", event: { seq, time, type, data } });
+  assert.equal(activeTurnInfo([], 0), undefined);
+  const open = [event(0, "turn/start", { turn: 1 }, 111), event(1, "step/start", { turn: 1, step: 1 })];
+  assert.deepEqual(activeTurnInfo(open, 0), { turn: 1, time: 111 });
+  assert.equal(activeTurnInfo(open, 2), undefined, "继承前缀中的 Turn 不视为自有");
+  const closed = [...open, event(2, "turn/end", { turn: 1, reason: { kind: "completed" } })];
+  assert.equal(activeTurnInfo(closed, 0), undefined);
+  const next = [...closed, event(3, "turn/start", { turn: 2 }, 444)];
+  assert.deepEqual(activeTurnInfo(next, 0), { turn: 2, time: 444 });
+});
+
+test("resolveTurnStartEpochMs 仅沿用真实近期毫秒时间戳，合成或超前过期时间回退到观察时间", async () => {
+  const { resolveTurnStartEpochMs } = await import("./view.ts");
+  const now = 1_700_000_100_000;
+  const observed = 1_700_000_090_000;
+  assert.equal(resolveTurnStartEpochMs(1_700_000_000_000, observed, now), 1_700_000_000_000);
+  assert.equal(resolveTurnStartEpochMs(1, observed, now), observed);
+  assert.equal(resolveTurnStartEpochMs(2, observed, now), observed);
+  assert.equal(resolveTurnStartEpochMs(undefined, observed, now), observed);
+  assert.equal(resolveTurnStartEpochMs(Number.NaN, observed, now), observed);
+  assert.equal(resolveTurnStartEpochMs(now + 60_001, observed, now), observed, "明显超前");
+  assert.equal(resolveTurnStartEpochMs(now + 60_000, observed, now), now + 60_000);
+  assert.equal(resolveTurnStartEpochMs(now - 86_400_001, observed, now), observed, "超过一天视为过期");
+  assert.equal(resolveTurnStartEpochMs(now - 86_400_000, observed, now), now - 86_400_000);
+});
+
+test("formatElapsedDuration 输出自然中文耗时", async () => {
+  const { formatElapsedDuration } = await import("./view.ts");
+  assert.equal(formatElapsedDuration(15_000), "15 秒");
+  assert.equal(formatElapsedDuration(15_999), "15 秒");
+  assert.equal(formatElapsedDuration(65_000), "1 分 5 秒");
+  assert.equal(formatElapsedDuration(120_000), "2 分 0 秒");
+});

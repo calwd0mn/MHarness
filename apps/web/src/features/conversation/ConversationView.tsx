@@ -8,7 +8,7 @@ import { DisclosureRow } from "../../components/ui/DisclosureRow.tsx";
 import { StateDot } from "../../components/ui/StateDot.tsx";
 import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
 import { formatRelativeTime, resolveSessionTitle } from "../../session/titles.ts";
-import { commandCards, lastTurn } from "../../session/view.ts";
+import { activeTurnInfo, commandCards, formatElapsedDuration, lastTurn, resolveTurnStartEpochMs } from "../../session/view.ts";
 import type { useConversation } from "../../session/use-conversation.ts";
 
 function ReasoningIcon() {
@@ -146,53 +146,119 @@ export function ConversationHeader({
   );
 }
 
-/** 显示当前会话消息与同步反馈。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel"> & { tools?: readonly ToolView[] }) {
+/** 运行 Turn 尾部的流光状态提示；满 15 秒附加耗时，合成小整数时间戳回退到本窗口首次观察时间。 */
+function TurnRunningFooter({ label, eventTime }: { label: string; eventTime?: number }) {
+  const [observedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(observedAt);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const elapsed = now - resolveTurnStartEpochMs(eventTime, observedAt, now);
+  return (
+    <div className={"turn-status " + styles["turn-status"]}>
+      <span className={styles["turn-status-label"]} role="status" aria-live="polite">{label}</span>
+      {elapsed >= 15_000 && (
+        <span className={styles["turn-status-elapsed"]} aria-hidden="true" aria-live="off">
+          {" · "}
+          {formatElapsedDuration(elapsed)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+type ScrollLedger = { top: number; maxTop: number; matchMaxTop: boolean };
+
+/** 显示当前会话消息与同步反馈；单一持久 ResizeObserver 驱动跟随置底，程序滚动账本避免误判用户上滚。 */
+export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[] }) {
   const area = useRef<HTMLDivElement>(null);
+  const column = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
   const [following, setFollowing] = useState(true);
   const restored = useRef<string | null>(null);
+  const ledger = useRef<ScrollLedger | null>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  /** 程序化设置滚动位置；位置实际变化时记录账本，供随后异步到达的 scroll 事件识别。 */
+  function programScroll(node: HTMLDivElement, top: number, matchMaxTop = false) {
+    const before = node.scrollTop;
+    node.scrollTop = top;
+    if (node.scrollTop !== before) {
+      ledger.current = { top: node.scrollTop, maxTop: Math.max(0, node.scrollHeight - node.clientHeight), matchMaxTop };
+    }
+  }
+  function scrollToBottom(node: HTMLDivElement, sessionId: string) {
+    programScroll(node, node.scrollHeight, true);
+    positions.current[sessionId] = { top: node.scrollTop, following: true };
+  }
   useLayoutEffect(() => {
     const node = area.current;
-    if (!node || !selected) return;
+    ledger.current = null;
     restored.current = null;
+    if (!selected) {
+      setFollowing(true);
+      return;
+    }
+    if (!node) return;
     const saved = positions.current[selected] ?? { top: 0, following: true };
     setFollowing(saved.following);
-    node.scrollTop = saved.following ? node.scrollHeight : saved.top;
+    if (saved.following) scrollToBottom(node, selected);
+    else programScroll(node, saved.top);
   }, [selected]);
   useLayoutEffect(() => {
     const node = area.current;
     if (!node || !selected) return;
     if (state.sessionId === selected && state.status === "ready" && restored.current !== selected) {
       const saved = positions.current[selected];
-      if (saved && !saved.following) node.scrollTop = saved.top;
+      if (saved && !saved.following) programScroll(node, saved.top);
       restored.current = selected;
     }
-    const follow = () => { if (positions.current[selected]?.following !== false) node.scrollTop = node.scrollHeight; };
-    follow();
-    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(follow);
-    const observeSize = () => { resize?.observe(node); for (const child of node.children) resize?.observe(child); };
-    observeSize();
-    const observer = new MutationObserver(() => { observeSize(); follow(); });
-    observer.observe(node, { childList: true, subtree: true, characterData: true, attributes: true });
-    return () => { observer.disconnect(); resize?.disconnect(); };
+    // jsdom 等环境不会自动触发 ResizeObserver，内容更新时在跟随模式下同步置底。
+    if (positions.current[selected]?.following !== false) scrollToBottom(node, selected);
   }, [selected, state, visibleMessages]);
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const node = area.current;
+      const id = selectedRef.current;
+      if (!node || !id) return;
+      if (positions.current[id]?.following !== false) scrollToBottom(node, id);
+    });
+    if (area.current) observer.observe(area.current);
+    if (column.current) observer.observe(column.current);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const node = area.current;
+    const id = selectedRef.current;
+    if (!sendScrollToken || !node || !id) return;
+    scrollToBottom(node, id);
+    setFollowing(true);
+  }, [sendScrollToken]);
   function onScroll() {
     const node = area.current;
     if (!node || !selected) return;
-    const next = node.scrollHeight - node.clientHeight - node.scrollTop <= 24;
-    positions.current[selected] = { top: node.scrollTop, following: next };
+    const recorded = ledger.current;
+    ledger.current = null;
+    // 快照尚未安装恢复前忽略浏览器因空画面收缩触发的夹紧 scroll，防止覆写目标会话已保存的阅读位置。
+    if (state.sessionId !== selected || restored.current !== selected) return;
+    const top = node.scrollTop;
+    if (recorded && (Math.abs(top - recorded.top) <= 1 || (recorded.matchMaxTop && Math.abs(top - recorded.maxTop) <= 1))) return;
+    const next = node.scrollHeight - node.clientHeight - top <= 24;
+    positions.current[selected] = { top, following: next };
     setFollowing(next);
   }
   function latest() {
     const node = area.current;
     if (!node || !selected) return;
-    node.scrollTop = node.scrollHeight;
-    positions.current[selected] = { top: node.scrollTop, following: true };
+    scrollToBottom(node, selected);
     setFollowing(true);
   }
+  const turnInfo = state.sessionId === selected ? activeTurnInfo(state.records, state.inheritedEventCount) : undefined;
   return (
     <div className={"messages " + styles["messages"]} aria-live="polite" ref={area} onScroll={onScroll}>
+      <div className={"messages-column " + styles["messages-column"]} ref={column}>
           {visibleMessages.length === 0 &&
             !submission &&
             !state.agentError &&
@@ -254,8 +320,8 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                 <article
                   key={message.key}
                   className={message.role === "你" ? "user " + styles.user : "assistant " + styles.assistant}
+                  aria-label={message.role === "你" ? "用户消息" : "助手回复"}
                 >
-                  <strong>{message.role}</strong>
                   {message.reasoning && (
                     <DisclosureRow
                       icon={<ReasoningIcon />}
@@ -267,14 +333,13 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                       <p className={styles["reasoning-body"]}>{message.reasoning}</p>
                     </DisclosureRow>
                   )}
-                  {message.role === "助手" ? <AssistantMarkdown text={message.text} /> : <p>{message.text}</p>}
+                  {message.role === "助手" ? <AssistantMarkdown text={message.text} streaming={message.note === "正在生成"} /> : <p>{message.text}</p>}
                   {message.note && <small>{message.note}</small>}
                 </article>
               );
             })}
           {submission && !confirmedRecord && (
-            <article className={"user " + styles["user"]}>
-              <strong>你</strong>
+            <article className={"user " + styles["user"]} aria-label="用户消息">
               <p>{submission.text}</p>
               <small>
                 {submission.status === "busy"
@@ -299,7 +364,15 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
             </article>
           )}
           {notice && <p role="status">{notice}</p>}
-          {!following && <Button className={"return-latest " + styles["return-latest"]} onClick={latest}>返回最新</Button>}
+          {selected && isTurnRunning && (
+            <TurnRunningFooter
+              key={`${selected}:${turnInfo?.turn ?? "pending"}:${compaction.isCompacting ? "compact" : "turn"}`}
+              label={compaction.isCompacting ? "正在压缩上下文…" : "正在思考…"}
+              eventTime={turnInfo?.time}
+            />
+          )}
+      </div>
+      {selected && !following && <Button className={"return-latest " + styles["return-latest"]} aria-label="返回最新" onClick={latest}>返回最新</Button>}
         </div>
   );
 }

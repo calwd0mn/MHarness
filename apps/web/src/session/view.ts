@@ -115,11 +115,14 @@ export function messages(state: FollowState): Message[] {
       });
   }
   if (state.draft) {
-    const text = state.draft.chunks
-      .filter((chunk) => chunk.type === "text")
-      .map((chunk) => chunk.delta)
-      .join("");
-    const reasoning = state.draft.chunks.filter((chunk) => chunk.type === "reasoning").map((chunk) => chunk.delta).join("");
+    const draft = state.draft;
+    // 优先读取 FollowController 增量维护的正文与推理；旧结构（仅 chunks）回退为扫描。
+    const text = typeof draft.text === "string"
+      ? draft.text
+      : draft.chunks.filter((chunk) => chunk.type === "text").map((chunk) => chunk.delta).join("");
+    const reasoning = typeof draft.reasoning === "string"
+      ? draft.reasoning
+      : draft.chunks.filter((chunk) => chunk.type === "reasoning").map((chunk) => chunk.delta).join("");
     if (text || reasoning)
       result.push({
         key: state.draft.nodeId,
@@ -164,6 +167,54 @@ export function hasActiveTurn(records: readonly RawSessionEventFrame[], inherite
     if (event.type === "turn/start") return true;
   }
   return false;
+}
+
+/**
+ * 返回自有事件末尾尚未闭合的 Turn 编号与开始时间；继承前缀或已闭合时返回 undefined。
+ * @param records - 当前窗口原始事件。
+ * @param inheritedEventCount - fork 继承前缀长度。
+ */
+export function activeTurnInfo(
+  records: readonly RawSessionEventFrame[],
+  inheritedEventCount = 0,
+): { turn: number; time: number } | undefined {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const event = records[i].event;
+    if (event.seq < inheritedEventCount) return undefined;
+    if (event.type === "turn/end") return undefined;
+    if (event.type === "turn/start") return { turn: event.data.turn, time: event.time };
+  }
+  return undefined;
+}
+
+const MIN_EPOCH_MS = 1_000_000_000_000;
+const MAX_FUTURE_SKEW_MS = 60_000;
+const MAX_AGE_MS = 86_400_000;
+
+/**
+ * 解析 Turn 起点：真实近期毫秒时间戳直接沿用；合成小整数、明显超前或过期的时间回退到本窗口首次观察时间。
+ * @param eventTime - turn/start 事件时间。
+ * @param observedAtMs - 本窗口首次观察到该 Turn 的本地时间。
+ * @param nowMs - 当前本地时间。
+ */
+export function resolveTurnStartEpochMs(eventTime: number | undefined, observedAtMs: number, nowMs: number): number {
+  if (
+    typeof eventTime === "number" &&
+    Number.isFinite(eventTime) &&
+    eventTime >= MIN_EPOCH_MS &&
+    eventTime <= nowMs + MAX_FUTURE_SKEW_MS &&
+    nowMs - eventTime <= MAX_AGE_MS
+  )
+    return eventTime;
+  return observedAtMs;
+}
+
+/** 将毫秒耗时格式化为自然中文（不足一分钟仅显示秒）。 */
+export function formatElapsedDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
 }
 
 /**

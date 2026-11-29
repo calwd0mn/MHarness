@@ -329,3 +329,91 @@ test("执行错误保持连接并且不消耗后续同步重连预算", async ()
   }
   assert.deepEqual(outcomes, [{ count: 3, status: "failed" }, { count: 3, status: "failed" }]);
 });
+
+const chunkFrame = (revision, index, chunk) => ({ type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision, index, chunk } });
+function metaHarness(options = {}) {
+  const connections = []; const calls = [];
+  const controller = new FollowController({
+    connect: (_id, callbacks) => { connections.push(callbacks); return { close() { callbacks.close(); } }; },
+    onState: (state, meta) => calls.push({ state, meta }),
+    retryDelays: [],
+    ...options,
+  });
+  controller.select("a");
+  return { controller, connections, calls };
+}
+
+test("快照活动草稿初始化 text/reasoning，后续分片增量维护并标记 chunk，结构化提交标记 sync", async () => {
+  const { controller, connections, calls } = metaHarness();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  const snapshot = activeSnapshot();
+  snapshot.assistantStream.activeAttempt.chunks = [
+    { type: "text", delta: "你" },
+    { type: "reasoning", delta: "想" },
+    { type: "tool-call-delta", toolIndex: 0, callId: "c1", name: "read", argumentsDelta: "{" },
+  ];
+  snapshot.assistantStream.activeAttempt.nextIndex = 3;
+  connections[0].frame(snapshot); await waitFollow();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  assert.equal(calls.at(-1).state.draft.text, "你");
+  assert.equal(calls.at(-1).state.draft.reasoning, "想");
+
+  connections[0].frame(chunkFrame(2, 3, { type: "text", delta: "好" }));
+  connections[0].frame(chunkFrame(3, 4, { type: "reasoning", delta: "过" }));
+  connections[0].frame(chunkFrame(4, 5, { type: "tool-call-delta", toolIndex: 0, argumentsDelta: "}" }));
+  await waitFollow();
+  const chunkCalls = calls.slice(-3);
+  assert.deepEqual(chunkCalls.map((call) => call.meta?.kind), ["chunk", "chunk", "chunk"]);
+  assert.equal(calls.at(-1).state.status, "ready");
+  assert.equal(calls.at(-1).state.draft.text, "你好");
+  assert.equal(calls.at(-1).state.draft.reasoning, "想过");
+  assert.equal(calls.at(-1).state.draft.chunks.length, 6);
+
+  connections[0].frame({ type: "agent/error", turn: 1, message: "x" }); await waitFollow();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  connections[0].frame(settlementEnd({ revision: 5, index: 6 })); await waitFollow();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  connections[0].frame(settlementEvent()); await waitFollow();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  assert.equal(calls.at(-1).state.draft, undefined);
+  connections[0].frame({ type: "assistant-stream", frame: { type: "start", attemptId: "next", revision: 6, turn: 1, step: 1 } }); await waitFollow();
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  assert.equal(calls.at(-1).state.draft.text, "");
+  assert.equal(calls.at(-1).state.draft.reasoning, "");
+  controller.select("b");
+  assert.equal(calls.at(-1).meta?.kind, "sync");
+  controller.dispose();
+});
+
+for (const [label, bad] of [
+  ["首片缺少标识", { type: "tool-call-delta", toolIndex: 1, argumentsDelta: "x" }],
+  ["中途变更 callId", { type: "tool-call-delta", toolIndex: 0, callId: "other", argumentsDelta: "x" }],
+  ["中途变更 name", { type: "tool-call-delta", toolIndex: 0, name: "write", argumentsDelta: "x" }],
+]) test(`工具分片${label}时报错回滚草稿且内部映射不被污染`, async () => {
+  const { controller, connections, calls } = metaHarness({ retryDelays: [0] });
+  connections[0].frame(activeSnapshot());
+  connections[0].frame(chunkFrame(2, 0, { type: "text", delta: "前" }));
+  connections[0].frame(chunkFrame(3, 1, { type: "tool-call-delta", toolIndex: 0, callId: "c1", name: "read", argumentsDelta: "{" }));
+  await waitFollow();
+  assert.equal(calls.at(-1).state.draft.text, "前");
+  connections[0].frame(chunkFrame(4, 2, bad));
+  await waitFollow();
+  const failed = calls.find((call, index) => index > 0 && call.state.status === "syncing" && call.state.draft?.chunks.length === 2);
+  assert.ok(failed, "应回滚至坏分片之前并进入恢复");
+  assert.equal(failed.state.draft.text, "前");
+  assert.equal(failed.state.draft.reasoning, "");
+  assert.equal(connections.length, 2);
+  // 重连快照从已提交分片重建工具映射，合法续片与新工具首片继续通过增量校验。
+  const replacement = activeSnapshot();
+  replacement.assistantStream = { revision: 3, activeAttempt: { attemptId: "draft", turn: 1, step: 1, nextIndex: 2, chunks: [
+    { type: "text", delta: "前" },
+    { type: "tool-call-delta", toolIndex: 0, callId: "c1", name: "read", argumentsDelta: "{" },
+  ] } };
+  connections[1].frame(replacement);
+  connections[1].frame(chunkFrame(4, 2, { type: "tool-call-delta", toolIndex: 0, callId: "c1", name: "read", argumentsDelta: "}" }));
+  connections[1].frame(chunkFrame(5, 3, { type: "tool-call-delta", toolIndex: 1, callId: "c2", name: "write", argumentsDelta: "{}" }));
+  await waitFollow();
+  assert.equal(calls.at(-1).state.status, "ready");
+  assert.equal(calls.at(-1).state.draft.chunks.length, 4);
+  controller.dispose();
+});

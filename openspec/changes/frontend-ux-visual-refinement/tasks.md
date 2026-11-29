@@ -21,9 +21,9 @@
 
 ## 5. 流式丝滑度管线、安全 GFM Markdown 与端到端回归
 
-- [ ] 5.1 安装 `remark-gfm@^4.0.1`（更新 `apps/web/package.json` 与 `pnpm-lock.yaml`），重构 `AssistantMarkdown` 与消息视图：移除消息顶部冗余可见角色标题（保留 `<article>` 可访问语义，同步更新 `app.test.jsx` 中 `article.user` 文本断言），支持表格、任务列表与删除线，为代码块增加语言标签与紧凑复制状态顶栏，并在流式阶段实现前序已闭合顶层块缓存冻结（仅重解析尾部活跃块，保持禁原始 HTML 与安全链接白名单）。编写单测验证 GFM 渲染、安全过滤、未闭合围栏可读性及流式追加期间已闭合代码块节点不重挂载。
-- [ ] 5.2 在 `FollowController` 草稿中增量维护 `text` 与 `reasoning` 字符串（含 `snapshot` 活动草稿初始化与 `tool-call-delta` 增量校验），在 `useConversation` 桥接层实现首片同步直通 + 同帧后续分片 `requestAnimationFrame` 尾刷合并（`snapshot`、`end`、原始 `event`、切态、错误与卸载立即取消挂起帧并同步提交）；重写 `MessageStream` 滚动跟随为同时观察滚动容器与内容列的单一持久 `ResizeObserver` + `{ top, maxTop }` 滚动账本（含本窗口发新消息自动恢复置底跟随），并增加运行 Turn 尾部流光状态提示（满 15 秒附加耗时并对合成历史时间戳做下界保护）。更新并通过 `follow-controller.test.js` 与 `app.test.jsx` 流式交接/滚动测试。
-- [ ] 5.3 更新 `fixture.tsx` 覆盖全套视觉与交互演示场景，同步更新 `apps/web/scripts/session-directory-browser-acceptance.mjs` 浏览器目录验收脚本适配纯惰性创建、空会话隐藏与自然中文状态，执行 `pnpm typecheck`、`pnpm --filter @mharness/web test`、`pnpm --filter @mharness/web build` 及全套验收测试确认通过。
+- [x] 5.1 安装 `remark-gfm@^4.0.1`（更新 `apps/web/package.json` 与 `pnpm-lock.yaml`），重构 `AssistantMarkdown` 与消息视图：移除消息顶部冗余可见角色标题（保留 `<article>` 可访问语义，同步更新 `app.test.jsx` 中 `article.user` 文本断言），支持表格、任务列表与删除线，为代码块增加语言标签与紧凑复制状态顶栏，并在流式阶段实现前序已闭合顶层块缓存冻结（仅重解析尾部活跃块，保持禁原始 HTML 与安全链接白名单）。编写单测验证 GFM 渲染、安全过滤、未闭合围栏可读性及流式追加期间已闭合代码块节点不重挂载。
+- [x] 5.2 在 `FollowController` 草稿中增量维护 `text` 与 `reasoning` 字符串（含 `snapshot` 活动草稿初始化与 `tool-call-delta` 增量校验），在 `useConversation` 桥接层实现首片同步直通 + 同帧后续分片 `requestAnimationFrame` 尾刷合并（`snapshot`、`end`、原始 `event`、切态、错误与卸载立即取消挂起帧并同步提交）；重写 `MessageStream` 滚动跟随为同时观察滚动容器与内容列的单一持久 `ResizeObserver` + `{ top, maxTop }` 滚动账本（含本窗口发新消息自动恢复置底跟随），并增加运行 Turn 尾部流光状态提示（满 15 秒附加耗时并对合成历史时间戳做下界保护）。更新并通过 `follow-controller.test.js` 与 `app.test.jsx` 流式交接/滚动测试。
+- [x] 5.3 更新 `fixture.tsx` 覆盖全套视觉与交互演示场景，同步更新 `apps/web/scripts/session-directory-browser-acceptance.mjs` 浏览器目录验收脚本适配纯惰性创建、空会话隐藏与自然中文状态，执行 `pnpm typecheck`、`pnpm --filter @mharness/web test`、`pnpm --filter @mharness/web build` 及全套验收测试确认通过。
 
 ## Workflow follow-up
 

@@ -74,11 +74,18 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 28px;
   min-height: 0;
   padding: 24px max(32px, calc((100% - 720px) / 2)) 40px;
   overflow: auto;
   overscroll-behavior: contain;
+}
+.messages-column {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 28px;
+  min-width: 0;
+  width: 100%;
 }
 .empty-state {
   display: flex;
@@ -93,7 +100,6 @@
 .empty-state h3 { margin: 0; font-size: clamp(22px, 3vw, 28px); line-height: 1.4; font-weight: 500; letter-spacing: -0.5px; }
 .empty-state p { max-width: 32ch; margin: 12px 0 0; color: var(--mh-text-secondary); }
 .messages article { flex: none; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-.messages article strong { font-size: 12px; line-height: 20px; font-weight: 500; color: var(--mh-text-secondary); }
 .messages article.user { align-self: flex-end; max-width: 85%; padding: 12px 18px; border-radius: var(--mh-radius-message); background: var(--mh-surface-muted); }
 .messages article p { margin: 6px 0; line-height: 1.8; white-space: pre-wrap; }
 .messages article p:last-child { margin-bottom: 0; }
@@ -177,7 +183,8 @@
   .session-list button { width: 148px; }
   .directory-empty { margin-left: 4px; }
   .conversation-header { min-height: 72px; padding: 12px 20px; }
-  .messages { gap: 24px; padding: 12px 20px 28px; }
+  .messages { padding: 12px 20px 28px; }
+  .messages-column { gap: 24px; }
   .empty-state { padding-bottom: 16px; }
   .composer { width: calc(100% - 32px); margin-bottom: max(16px, env(safe-area-inset-bottom)); padding: 12px; gap: 8px; border-radius: var(--mh-radius-message); }
   .composer textarea { min-height: 36px; max-height: 120px; resize: none; font-size: 16px; }
@@ -188,4 +195,34 @@
 }
 
 
-.messages .return-latest { position: sticky; bottom: 0; align-self: center; background: var(--mh-surface); box-shadow: 0 0 0 1px var(--mh-stroke); }
+.messages .return-latest {
+  position: sticky;
+  bottom: 0;
+  flex: none;
+  align-self: center;
+  min-height: 32px;
+  margin-top: 12px;
+  padding: 4px 16px;
+  border-radius: 999px;
+  background: var(--mh-surface);
+  box-shadow: 0 0 0 0.5px var(--mh-stroke), var(--mh-shadow-soft);
+  font-size: 13px;
+}
+
+.turn-status { flex: none; align-self: flex-start; margin: 0; font-size: 13px; line-height: 20px; }
+.turn-status-label {
+  background: linear-gradient(90deg, var(--mh-text-muted) 0%, var(--mh-text) 50%, var(--mh-text-muted) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: turn-shimmer 2.2s linear infinite;
+}
+.turn-status-elapsed { color: var(--mh-text-muted); }
+@keyframes turn-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-status-label { background: none; color: var(--mh-text-muted); }
+}

@@ -15,6 +15,10 @@ type Draft = {
   chunks: AssistantChunk[];
   nextIndex: number;
   nodeId: string;
+  /** 由 text 分片增量拼接的正文，避免视图逐次全量扫描分片。 */
+  text: string;
+  /** 由 reasoning 分片增量拼接的推理文本。 */
+  reasoning: string;
   /** 当前草稿已收到但尚未完成交接的结算事件序号。 */
   pendingSeq?: number;
 };
@@ -59,12 +63,42 @@ const defaultRetry: FollowRetryPolicy = {
   maxDelayMs: 2000,
   maxAttempts: 4,
 };
+/** 状态提交的类别：chunk 为纯实时分片增量，sync 为其余结构化提交。 */
+export interface FollowStateMeta {
+  kind: "chunk" | "sync";
+}
+type ToolIdentity = { callId: string; name: string };
+type ToolDelta = Extract<AssistantChunk, { type: "tool-call-delta" }>;
+/** 增量校验单个工具分片；首片须带标识，后续重带时须保持一致。合法首片登记到 tools。 */
+function validateToolDelta(tools: Map<number, ToolIdentity>, chunk: ToolDelta): void {
+  const previous = tools.get(chunk.toolIndex);
+  if (!previous) {
+    if (!chunk.callId || !chunk.name) throw new Error("工具首片缺少标识");
+    tools.set(chunk.toolIndex, { callId: chunk.callId, name: chunk.name });
+  } else if (
+    (chunk.callId && chunk.callId !== previous.callId) ||
+    (chunk.name && chunk.name !== previous.name)
+  )
+    throw new Error("工具标识变化");
+}
+/** 单次扫描分片，计算草稿初始正文、推理与工具映射并完成校验。 */
+function buildDraftState(chunks: readonly AssistantChunk[]): { text: string; reasoning: string; tools: Map<number, ToolIdentity> } {
+  const tools = new Map<number, ToolIdentity>();
+  let text = "";
+  let reasoning = "";
+  for (const chunk of chunks) {
+    if (chunk.type === "text") text += chunk.delta;
+    else if (chunk.type === "reasoning") reasoning += chunk.delta;
+    else validateToolDelta(tools, chunk);
+  }
+  return { text, reasoning, tools };
+}
 /** 调用方负责连接 SSE 并在 close 时仅释放该连接。 */
 export interface FollowOptions {
   /** 创建一个连接；返回的 close 只释放该连接，不取消远端执行。 */
   connect(sessionId: string, callbacks: FollowCallbacks): { close(): void };
-  /** 状态每次提交后同步调用；快照构建期间不会交付部分窗口。 */
-  onState(state: FollowState): void;
+  /** 状态每次提交后同步调用；快照构建期间不会交付部分窗口。meta.kind 区分纯分片与结构化提交。 */
+  onState(state: FollowState, meta?: FollowStateMeta): void;
   /** 可异步构建视图；抛错将保留旧窗口并进入恢复。 */
   buildSnapshot?(snapshot: Snapshot): Promise<void>;
   /** 恢复等待毫秒序列，每项为 0 至 2147483647 的整数；空数组禁止自动重连，且优先于 retry。 */
@@ -84,6 +118,8 @@ export class FollowController {
   private pending?: Settlement;
   private turn?: number;
   private step?: number;
+  /** 当前草稿已登记的工具标识，随帧事务回滚。 */
+  private draftTools = new Map<number, ToolIdentity>();
   private state: FollowState = {
     sessionId: null,
     status: "idle",
@@ -125,6 +161,7 @@ export class FollowController {
     this.invalidate();
     this.attempts = 0;
     this.pending = undefined;
+    this.draftTools = new Map();
     this.state = {
       sessionId,
       status: sessionId ? "syncing" : "idle",
@@ -152,8 +189,8 @@ export class FollowController {
     this.invalidate();
     this.state = { ...this.state, sessionId: null, status: "idle" };
   }
-  private emit(): void {
-    this.options.onState(this.state);
+  private emit(kind: FollowStateMeta["kind"] = "sync"): void {
+    this.options.onState(this.state, { kind });
   }
   private valid(generation: number, id: string): boolean {
     return this.generation === generation && this.state.sessionId === id;
@@ -179,6 +216,7 @@ export class FollowController {
           const pending = this.pending ? { ...this.pending } : undefined;
           const turn = this.turn;
           const step = this.step;
+          const draftTools = new Map(this.draftTools);
           try {
             await this.consume(value, generation, id);
           } catch {
@@ -187,6 +225,7 @@ export class FollowController {
               this.pending = pending;
               this.turn = turn;
               this.step = step;
+              this.draftTools = draftTools;
               this.recover();
             }
           }
@@ -290,12 +329,13 @@ export class FollowController {
           assistantStream.revision === 0)
       )
         throw new Error("快照草稿无效");
-      this.validateChunks(active?.chunks ?? []);
+      const initial = buildDraftState(active?.chunks ?? []);
       await this.options.buildSnapshot?.(frame);
       if (!this.valid(generation, id)) return;
       this.turn = turn;
       this.step = step;
       this.pending = undefined;
+      this.draftTools = initial.tools;
       this.first = false;
       this.attempts = 0;
       this.state = {
@@ -305,7 +345,9 @@ export class FollowController {
         cursor,
         inheritedEventCount,
         revision: assistantStream.revision,
-        draft: active ? { ...active, nodeId: active.attemptId } : undefined,
+        draft: active
+          ? { ...active, nodeId: active.attemptId, text: initial.text, reasoning: initial.reasoning }
+          : undefined,
         settledNodeIds: {},
       };
       this.emit();
@@ -385,7 +427,10 @@ export class FollowController {
         chunks: [],
         nextIndex: 0,
         nodeId: stream.attemptId,
+        text: "",
+        reasoning: "",
       };
+      this.draftTools = new Map();
     } else {
       if (
         this.pending?.outcome ||
@@ -395,12 +440,15 @@ export class FollowController {
       )
         throw new Error("实时分片无效");
       if (stream.type === "chunk") {
+        const chunk = stream.chunk;
+        if (chunk.type === "tool-call-delta") validateToolDelta(this.draftTools, chunk);
         draft = {
           ...draft,
-          chunks: [...draft.chunks, stream.chunk],
+          chunks: [...draft.chunks, chunk],
           nextIndex: draft.nextIndex + 1,
+          text: chunk.type === "text" ? draft.text + chunk.delta : draft.text,
+          reasoning: chunk.type === "reasoning" ? draft.reasoning + chunk.delta : draft.reasoning,
         };
-        this.validateChunks(draft.chunks);
       } else {
         if (stream.turn !== draft.turn || stream.step !== draft.step)
           throw new Error("结算范围无效");
@@ -408,6 +456,7 @@ export class FollowController {
           if (this.pending?.event) throw new Error("结算冲突");
           this.pending = undefined;
           draft = undefined;
+          this.draftTools = new Map();
         } else {
           this.pending ??= { draft };
           this.pending.outcome = stream.outcome;
@@ -416,7 +465,7 @@ export class FollowController {
     }
     this.state = { ...this.state, revision: stream.revision, draft };
     this.settle();
-    this.emit();
+    this.emit(stream.type === "chunk" ? "chunk" : "sync");
   }
   private settle(): void {
     const pending = this.pending;
@@ -442,20 +491,6 @@ export class FollowController {
       },
     };
     this.pending = undefined;
-  }
-  private validateChunks(chunks: readonly AssistantChunk[]): void {
-    const tools = new Map<number, { callId: string; name: string }>();
-    for (const chunk of chunks) {
-      if (chunk.type !== "tool-call-delta") continue;
-      const previous = tools.get(chunk.toolIndex);
-      if (!previous) {
-        if (!chunk.callId || !chunk.name) throw new Error("工具首片缺少标识");
-        tools.set(chunk.toolIndex, { callId: chunk.callId, name: chunk.name });
-      } else if (
-        (chunk.callId && chunk.callId !== previous.callId) ||
-        (chunk.name && chunk.name !== previous.name)
-      )
-        throw new Error("工具标识变化");
-    }
+    this.draftTools = new Map();
   }
 }
