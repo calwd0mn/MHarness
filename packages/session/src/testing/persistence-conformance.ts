@@ -6,8 +6,6 @@ import { Session, type SessionHeader } from "../session.ts";
 
 export type SessionPersistenceFactory = () => SessionPersistence | Promise<SessionPersistence>;
 
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 const turnStart = (turn: number, time = 10): SessionAppendInput => ({
   type: "turn/start",
   time,
@@ -157,7 +155,7 @@ export function runSessionPersistenceConformanceSuite(
       });
     });
 
-    test("read(offset, length) 执行范围校验并与未刷盘写缓冲隔离", async () => {
+    test("read(offset, length) 执行范围校验，且 commit() 完成后 handle.read() 与只读句柄立即可见", async () => {
       await withPersistence(createPersistence, async (persistence) => {
         const header: SessionHeader = { sessionId: "conf-read", createdAt: 300 };
         const session = new Session(header);
@@ -178,16 +176,14 @@ export function runSessionPersistenceConformanceSuite(
         await assert.rejects(writeHandle.read(0, -1), RangeError);
         await assert.rejects(writeHandle.read(0.5, 1), RangeError);
 
-        // 绑定大窗口缓冲后，未刷盘事件对 read() 不可见
-        writeHandle.bind(session, { writeWindowMs: 5_000 });
-        session.append(turnStart(2, 304));
-
-        assert.equal((await writeHandle.read()).length, 3);
+        // 绑定后通过 commit() 提交即持久，写句柄与独立只读句柄立即可见
+        writeHandle.bind(session);
         const readHandle = await persistence.open(header.sessionId, "read");
         assert.ok(readHandle);
-        assert.equal((await readHandle.read()).length, 3);
 
-        await session.flush();
+        await session.commit(turnStart(2, 304));
+        assert.equal(session.seq, 4);
+        assert.equal((await writeHandle.read()).length, 4);
         assert.equal((await readHandle.read()).length, 4);
 
         await readHandle.close();
@@ -254,37 +250,30 @@ export function runSessionPersistenceConformanceSuite(
       });
     });
 
-    test("handle.bind(session) 支持窗口合并、appendBatch 原子边界与 session.flush() 检查点", async () => {
+    test("handle.bind(session) 支持 commit() 与 commitBatch() 原子落盘且内存与存储保持一致", async () => {
       await withPersistence(createPersistence, async (persistence) => {
         const header: SessionHeader = { sessionId: "conf-bind", createdAt: 500 };
         const session = new Session(header);
         const handle = await persistence.create(header);
-        handle.bind(session, { writeWindowMs: 30 });
+        handle.bind(session);
 
-        session.append(turnStart(1, 501));
-        session.append(userMsg("u-1", 1, 502));
-        const deadline = Date.now() + 1_500;
-        let stat = await persistence.stat(header.sessionId);
-        while ((stat?.eventCount ?? 0) < 2 && Date.now() < deadline) {
-          await delay(10);
-          stat = await persistence.stat(header.sessionId);
-        }
+        await session.commit(turnStart(1, 501));
+        await session.commit(userMsg("u-1", 1, 502));
+        assert.equal((await persistence.stat(header.sessionId))?.eventCount, 2);
 
-        assert.equal(stat?.eventCount, 2);
-
-        session.appendBatch(() => [
+        await session.commitBatch(() => [
           turnEnd(1, 503),
           turnStart(2, 504),
         ]);
-        await session.flush();
 
         const committed = await handle.read();
         assert.deepEqual(committed.map((e) => e.seq), [0, 1, 2, 3]);
+        assert.deepEqual(session.snapshot().events.map((e) => e.seq), [0, 1, 2, 3]);
         await handle.close();
       });
     });
 
-    test("persistence.flush() 排空活跃绑定写句柄而不提交准备中句柄，handle.close() 幂等且关闭后拒绝操作", async () => {
+    test("persistence.flush() 等待活跃绑定写句柄而不提交准备中句柄，handle.close() 幂等且关闭后拒绝操作", async () => {
       await withPersistence(createPersistence, async (persistence) => {
         const preparedHeader: SessionHeader = { sessionId: "conf-prepared", createdAt: 600 };
         const boundHeader: SessionHeader = { sessionId: "conf-bound", createdAt: 601 };
@@ -292,11 +281,9 @@ export function runSessionPersistenceConformanceSuite(
         const preparedHandle = await persistence.create(preparedHeader);
         const boundHandle = await persistence.create(boundHeader);
         const session = new Session(boundHeader);
-        boundHandle.bind(session, { writeWindowMs: 5_000 });
+        boundHandle.bind(session);
 
-        session.append(turnStart(1, 610));
-        assert.equal(await persistence.stat(boundHeader.sessionId), undefined);
-
+        await session.commit(turnStart(1, 610));
         await persistence.flush();
 
         // 活跃绑定句柄已落盘，准备中未绑定句柄仍未物化

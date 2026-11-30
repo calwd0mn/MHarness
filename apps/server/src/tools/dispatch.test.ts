@@ -69,7 +69,7 @@ test("取消结果按 turn、step、callId 进入下一轮上下文", async () =
     session.append({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
       message: { id: `a-${turn}-${step}`, role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "same", name: "read", arguments: "{}" }] } } });
     const call = session.append({ type: "tool/call", data: { turn, step, callId: "same", name: "read", arguments: "{}" } });
-    const result = appendToolResult(session, { turn, step, callId: "same", messageId: `r-${turn}-${step}` }, {
+    const result = await appendToolResult(session, { turn, step, callId: "same", messageId: `r-${turn}-${step}` }, {
       isError: true, error: { message: code, info: { name: "ToolError", code } }, content: [{ type: "text", text: code }],
     });
     assert.deepEqual(result.sourceEventSeqs, [call.seq]);

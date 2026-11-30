@@ -20,7 +20,7 @@ export type CommitCompactionSummaryOptions = Readonly<{
 
 /**
  * 单次摘要的持久化、生成和内容结论；失败身份供调用方结算或核对。
- * commit-checkpoint-failed 的 side 指明已在会话接受但尚未确认持久化的 start 或成功批次。
+ * commit-checkpoint-failed 的 side 指明底层提交失败且回滚未入内存的 start 或成功批次。
  * model-not-completed 的 adapterError 存在时保留捕获的 Adapter 原值，包含 undefined。
  */
 export type CommitCompactionSummaryResult =
@@ -33,7 +33,7 @@ export type CommitCompactionSummaryResult =
   | { readonly status: "succeeded"; readonly attempt: CompactionAttemptIdentity; readonly summarySeq: number };
 
 /**
- * 在调用方持有的占用内生成一次摘要，并在前缀有效时同步接受整个成功批次，随后等待持久化检查点。
+ * 在调用方持有的占用内生成一次摘要，并在前缀有效时通过 `commitBatch` 原子落盘摘要、替换消息与成功终态。
  * @param context - 会话及占用所有者的取消信号。
  * @param options - 同一业务快照的固定模型、工具、路由解析器和保留预算。
  * @returns 无选区、带身份的失败交接或已确认提交的摘要序号；不负责失败终态或恢复。
@@ -78,9 +78,10 @@ export async function commitCompactionSummary(context: CompactionAttemptContext,
   const conflict = Symbol("selection-changed");
   let summarySeq: number;
   let cancelled = false;
+  let preparedBatch = false;
   const checkCancellation = () => { if (context.signal.aborted) { cancelled = true; context.signal.throwIfAborted(); } };
   try {
-    const events = context.session.appendBatch((firstSeq) => {
+    const events = await context.session.commitBatch((firstSeq) => {
       checkCancellation();
       if (!revalidateCompactionSelection(context.session, chosen)) throw conflict;
       const sourceCommand = attempt.sourceCommandId === undefined ? {} : { sourceCommandId: attempt.sourceCommandId };
@@ -89,16 +90,14 @@ export async function commitCompactionSummary(context: CompactionAttemptContext,
         { type: "user/message", data: { ...result.message, ...sourceCommand }, surfaceOp: { op: "replace", ...chosen.shadowedRange }, sourceEventSeqs: [firstSeq, ...chosen.shadowedSeqs] },
         { type: "compaction/end", data: { ...attempt, status: "succeeded" } },
       ];
+    }, {
+      onPrepared: () => { preparedBatch = true; },
     });
     summarySeq = events[0]!.seq;
   } catch (error) {
     if (error === conflict) return { status: "selection-changed", attempt };
+    if (preparedBatch) return { status: "commit-checkpoint-failed", side: "success", attempt, error };
     return { status: "success-commit-failed", attempt, error, ...(cancelled ? { cancelled: true } : {}) };
-  }
-  try {
-    await context.session.flush();
-  } catch (error) {
-    return { status: "commit-checkpoint-failed", side: "success", attempt, error };
   }
   return { status: "succeeded", attempt, summarySeq };
 }

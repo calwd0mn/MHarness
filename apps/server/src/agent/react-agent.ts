@@ -34,6 +34,7 @@ export class ReActAgent {
   #turn: number | null = null;
   #settling = false;
   #running: Promise<void> = Promise.resolve();
+  #pendingPrompt?: { readonly requestId: string; readonly promise: Promise<{ accepted: true }> };
   #busyWrites: Promise<void> = Promise.resolve();
   #pendingBusyWrites = 0;
   #revision = 0;
@@ -95,8 +96,10 @@ export class ReActAgent {
       for (const listener of [...this.#stateListeners]) { try { listener(state); } catch (error) { console.error("Agent 状态监听失败", error); } }
     } finally { this.#publishingIdle = false; }
   }
-  /** 活动任务、其忙碌拒绝日志或空闲状态通知尚未交接完成时，保持新任务忙碌。 */
-  get busy(): boolean { return this.#state !== "idle" || this.#publishingIdle || this.#pendingBusyWrites > 0; }
+  /** 活动任务、在途 prompt 提交、忙碌拒绝日志或空闲状态通知尚未交接完成时，保持新任务忙碌。 */
+  get busy(): boolean {
+    return this.#state !== "idle" || this.#publishingIdle || this.#pendingPrompt !== undefined || this.#pendingBusyWrites > 0;
+  }
   /**
    * 在当前维护或 Turn 占用内执行摘要结算。调用方须在原占用内等待返回。
    * @param context - 当前占用的真实信号和轮次。
@@ -170,40 +173,74 @@ export class ReActAgent {
     }
   }
   /**
-   * 查重并同步受理一次 prompt，重发优先于占用检查。
+   * 查重并异步原子受理一次 prompt：先通过单次 `commitBatch` 落盘 `[turn/start, user/message]`，
+   * 落盘确认后再启动后台 Turn 并返回确认；并发到达的同 `requestId` 合并到同一次在途提交。
    * @param request - 客户端编号和待受理文本。
-   * @returns 首次受理或此前已受理均返回确认；无需等待模型或落盘。
-   * @throws 新编号遇占用或关闭时抛出 AgentError。
+   * @returns 首次落盘受理或此前已受理均返回确认；不等待模型执行完成。
+   * @throws 新编号遇占用或关闭时拒绝 AgentError；底层提交失败时原样拒绝且不占用该编号。
    */
-  prompt(request: PromptRequest): { accepted: true } {
+  prompt(request: PromptRequest): Promise<{ accepted: true }> {
     const events = this.session.snapshot().events;
     if (events.some((event) => event.seq >= this.session.inheritedEventCount && event.type === "user/message"
-      && event.data.source.kind === "user" && "requestId" in event.data && event.data.requestId === request.requestId)) return { accepted: true };
-    this.#assertAdmission();
-    const turn = events.reduce((max, event) => event.type === "turn/start" ? Math.max(max, event.data.turn) : max, 0) + 1;
-    this.#turn = turn;
-    this.#controller = new AbortController();
-    let finishRunning!: () => void;
-    this.#running = new Promise<void>(resolve => { finishRunning = resolve; });
-    this.#setState("running");
+      && event.data.source.kind === "user" && "requestId" in event.data && event.data.requestId === request.requestId)) {
+      return Promise.resolve({ accepted: true });
+    }
+    if (this.#pendingPrompt?.requestId === request.requestId) {
+      return this.#pendingPrompt.promise;
+    }
     try {
-      this.session.append({ type: "turn/start", data: { turn } });
-      this.session.append({ type: "user/message", surfaceOp: "append", data: { turn, requestId: request.requestId,
-        id: randomUUID(), role: "user", source: { kind: "user" }, content: request.content } });
-    } catch (error) { this.#controller = undefined; this.#turn = null; this.#setState("idle"); finishRunning(); throw error; }
-    const signal = this.#controller.signal;
-    void Promise.resolve().then(() => this.runTurn({
-      session: this.session, turn, step: 1, signal,
-      publish: notice => this.#publish(notice),
-      settleCompaction: (context, options) => this.settleCompaction(context, options),
-    }))
-      .catch((error: unknown) => {
-        console.error("Turn 驱动失败", error);
-        if (!signal.aborted && !(error instanceof Error && error.name === "AbortError")) this.#reportDirectoryError(turn);
-      })
-      .finally(() => { this.#controller = undefined; this.#turn = null; this.#setState("idle"); })
-      .then(finishRunning, finishRunning);
-    return { accepted: true };
+      this.#assertAdmission();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const turn = events.reduce((max, event) => event.type === "turn/start" ? Math.max(max, event.data.turn) : max, 0) + 1;
+    let entry!: { readonly requestId: string; readonly promise: Promise<{ accepted: true }> };
+    const promise = Promise.resolve().then(async (): Promise<{ accepted: true }> => {
+      try {
+        await this.session.commitBatch(() => [
+          { type: "turn/start", data: { turn } },
+          {
+            type: "user/message",
+            surfaceOp: "append",
+            data: {
+              turn,
+              requestId: request.requestId,
+              id: randomUUID(),
+              role: "user",
+              source: { kind: "user" },
+              content: request.content,
+            },
+          },
+        ]);
+      } catch (error) {
+        if (this.#pendingPrompt === entry) this.#pendingPrompt = undefined;
+        throw error;
+      }
+      this.#turn = turn;
+      this.#controller = new AbortController();
+      let finishRunning!: () => void;
+      this.#running = new Promise<void>((resolve) => { finishRunning = resolve; });
+      this.#setState("running");
+      // 先切入 running 再清除 pendingPrompt，避免 busy 出现短暂空窗。
+      if (this.#pendingPrompt === entry) this.#pendingPrompt = undefined;
+      if (this.#closing) this.#controller.abort();
+      const signal = this.#controller.signal;
+      void Promise.resolve().then(() => this.runTurn({
+        session: this.session, turn, step: 1, signal,
+        publish: (notice) => this.#publish(notice),
+        settleCompaction: (context, options) => this.settleCompaction(context, options),
+      }))
+        .catch((error: unknown) => {
+          console.error("Turn 驱动失败", error);
+          if (!signal.aborted && !(error instanceof Error && error.name === "AbortError")) this.#reportDirectoryError(turn);
+        })
+        .finally(() => { this.#controller = undefined; this.#turn = null; this.#setState("idle"); })
+        .then(finishRunning, finishRunning);
+      return { accepted: true };
+    });
+    entry = { requestId: request.requestId, promise };
+    this.#pendingPrompt = entry;
+    return promise;
   }
   /**
    * 在会话空闲时独占执行维护任务，取消信号作用于该任务。
@@ -226,22 +263,28 @@ export class ReActAgent {
     return task;
   }
   /**
-   * 等待当前活动交出写入权，再原子接受并确认同一条命令的 busy 记录。
+   * 等待当前活动（含在途 prompt 落盘及其启动的 Turn）交出写入权，再原子提交同一条命令的 busy 记录。
    * @param run - 已识别且在到达时判为忙碌的命令事件数据。
    * @param text - 可保存和返回的忙碌原因。
-   * @throws 会话关闭或检查点失败时拒绝；调用方不能据此承诺记录已持久化。
+   * @throws 会话关闭或提交失败时拒绝；调用方不能据此承诺记录已持久化。
    */
   async recordBusyCommand(run: Extract<Event, { type: "command/run" }>["data"], text: string): Promise<void> {
     if (this.#closing) throw new AgentError("agent_closed");
     this.#pendingBusyWrites++;
-    // 原活动仍可同步追加，须在退出后交接；交接期间的新任务同样看见 busy。
-    const work = Promise.all([this.#running, this.#busyWrites]).then(async () => {
-      this.session.appendBatch(() => [
-        { type: "command/run", data: run },
-        { type: "command/done", data: { commandId: run.commandId, kind: "error", text } },
-      ]);
-      await this.session.flush();
-    }).finally(() => { this.#pendingBusyWrites--; });
+    const previousBusyWrites = this.#busyWrites;
+    // 分步等待：先等在途 prompt 落盘并切入 #running，再等该活动与先前忙碌日志退出后原子提交。
+    const work = (async () => {
+      try {
+        await this.#pendingPrompt?.promise.catch(() => {});
+        await Promise.all([this.#running, previousBusyWrites]);
+        await this.session.commitBatch(() => [
+          { type: "command/run", data: run },
+          { type: "command/done", data: { commandId: run.commandId, kind: "error", text } },
+        ]);
+      } finally {
+        this.#pendingBusyWrites--;
+      }
+    })();
     this.#busyWrites = work.then(() => {}, () => {});
     await work;
   }
@@ -251,8 +294,12 @@ export class ReActAgent {
   }
   /** 请求取消当前活动；完成仍需等待运行退出。空闲时不产生影响。 */
   cancel(): void { this.#controller?.abort(); }
-  /** 等待当前活动退出，不取消活动。 */
-  async waitForIdle(): Promise<void> { await this.#running; await this.#busyWrites; }
+  /** 等待当前活动（含在途 prompt 提交、运行中任务与忙碌命令日志）退出，不取消活动。 */
+  async waitForIdle(): Promise<void> {
+    await this.#pendingPrompt?.promise.catch(() => {});
+    await this.#running;
+    await this.#busyWrites;
+  }
   /** 同步停止接收新输入并请求取消当前活动；活动退出和观察解绑仍须等待 stop。 */
   beginStop(): void {
     this.#closing = true;

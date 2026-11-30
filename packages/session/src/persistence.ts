@@ -32,18 +32,14 @@ export interface SessionPersistenceSnapshot {
   readonly revision: string;
 }
 
-/** 将写句柄绑定到活动 Session 时的缓冲与目录投影配置。 */
+/** 将写句柄绑定到活动 Session 时的目录投影配置。 */
 export interface SessionHandleBindOptions {
-  /** 后台排空失败时的诊断告警回调。 */
-  readonly onError?: (error: unknown) => void;
   /** 可选的目录投影存储；提供时按节流策略非阻塞推进检查点。 */
   readonly projectionStore?: SessionProjectionStore;
   /** 目录投影写入失败时的诊断告警回调，不阻断权威写入。 */
   readonly onProjectionError?: (error: unknown) => void;
   /** 是否在绑定时立即为当前已提交前缀（如分支首次提交）触发一次初始目录投影保存。 */
   readonly initialCommit?: boolean;
-  /** 写批处理固定窗口毫秒数，默认 200。 */
-  readonly writeWindowMs?: number;
   /** 目录投影累计已提交事件阈值，默认 200。 */
   readonly projectionEventThreshold?: number;
   /** 目录投影最大未保存等待毫秒数，默认 5000。 */
@@ -58,13 +54,13 @@ export interface SessionHandle {
   readonly inheritedEventCount: number;
 
   /**
-   * 将当前写句柄绑定到活动 Session，接管其事件缓冲写入、显式检查点排空与非阻塞目录投影节流。
+   * 将当前写句柄绑定到活动 Session，接管其 Commit-Before-Publish 提交与非阻塞目录投影节流。
    * 仅允许对未关闭、未绑定的写句柄调用一次。
    */
   bind(session: Session, options?: SessionHandleBindOptions): void;
 
   /**
-   * 读取同一截点的已提交前缀，不排空待写缓冲。
+   * 读取同一截点的已提交前缀。
    * @param offset - 起始位置，默认为 0；必须是非负安全整数且不超过该截点的事件数。
    * @param length - 读取数量，省略时读到截点末尾；必须是非负安全整数且完整区间已提交。
    * @returns 指定范围内的已提交事件；末尾位置配合零长度返回空数组。
@@ -76,22 +72,22 @@ export interface SessionHandle {
    * 原子提交连续事件批次；首次非空批次同时提交准备中的 header 和继承数。
    * @param events - 从当前已提交前缀末尾连续排列的完整批次。初始空会话应通过 flush 提交。
    * @returns 整批提交得到确认后兑现。
-   * @throws 只读、已关闭、批次无效或持久化失败时拒绝。
+   * @throws 只读、已关闭、已绑定 Session、批次无效或持久化失败时拒绝。
    */
   append(events: readonly SessionEvent[]): Promise<void>;
 
   /**
    * 执行持久性屏障；对准备中的普通空会话显式调用时提交空 header。分支通过首次非空批次提交。
-   * 绑定 Session 后会先排空缓冲队列并验证已提交前缀覆盖目标事件数。
+   * 绑定 Session 后会先等待当前在途提交完成再执行底层存储屏障。
    * @returns 屏障成功后兑现，不保证操作系统已将数据刷至物理介质。
    * @throws 只读、已关闭、分支尚未提交首批或持久化失败时拒绝。
    */
   flush(): Promise<void>;
 
   /**
-   * 关闭句柄并释放其资源；已发布的写句柄先处理待写事件，准备中的句柄只释放资源和写入权。
-   * 关闭不可取消且幂等；处理失败时仍尝试释放写入权并报告错误，关闭后其他操作均拒绝。
-   * @returns 资源和写入权释放后兑现；释放失败时拒绝。
+   * 关闭句柄并释放其资源；已绑定的写句柄会立即拒绝新提交、等待当前在途提交完成并冲刷关闭目录投影，准备中的句柄只释放资源和写入权。
+   * 关闭不可取消且幂等；在途提交失败时仍尝试释放写入权并报告错误，关闭后其他操作均拒绝。
+   * @returns 资源和写入权释放后兑现；在途提交或释放失败时拒绝。
    */
   close(): Promise<void>;
 }
@@ -128,9 +124,9 @@ export abstract class SessionPersistence {
   abstract list(): Promise<readonly SessionPersistenceSnapshot[]>;
 
   /**
-   * 捕获调用时的活跃写入器，逐个排空并执行持久性屏障，不提交准备中的句柄。
-   * 单个写入器失败后继续处理其余写入器，最终以 AggregateError 汇总失败；每项保留会话标识和原错误。
-   * @returns 所有选定写入器成功完成后兑现。
+   * 捕获调用时的活跃已绑定写句柄，逐个等待在途提交完成并执行持久性屏障，不提交准备中的句柄。
+   * 单个句柄失败后继续处理其余句柄，最终以 AggregateError 汇总失败；每项保留会话标识和原错误。
+   * @returns 所有选定句柄成功完成后兑现。
    */
   abstract flush(): Promise<void>;
 }

@@ -18,7 +18,6 @@ import { runToolBatch } from "./batch.ts";
 
 test("真实批次按声明顺序执行并让下一步读取已结算结果", async () => {
   const session = new Session({ sessionId: "batch", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const executed: number[] = [];
   const registry = new ToolRegistry();
   registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({ n: z.number() }), timeoutMs: 100, sideEffect: "read-only", output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }), handler: ({ n }) => { executed.push(n); return n; } }));
@@ -34,11 +33,8 @@ test("真实批次按声明顺序执行并让下一步读取已结算结果", as
   assert.deepEqual(session.snapshot().events.filter((event) => event.type === "tool/call").map((event) => event.data.callId), ["a", "b"]);
 });
 
-
-
 function preparedSession(calls: { id: string; name: string; arguments: string }[]) {
   const session = new Session({ sessionId: `batch-${Math.random()}`, createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "assistant", role: "assistant", source: { provider: "mock", model: "m" }, content: calls.map((call) => ({ type: "tool-call" as const, ...call })) }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
   return session;
 }
@@ -53,7 +49,7 @@ test("参数错误与明确业务失败只结算对应项并继续", async () =>
   const declared = [{ ...calls[0]!, arguments: "{" }, calls[1]!, calls[2]!];
   const session = preparedSession(declared);
   const ran: number[] = [];
-  const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); if (n === 2) throw new HarnessError("业务失败", "BusinessError", "BUSINESS"); return n; }), new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, () => session.flush());
+  const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); if (n === 2) throw new HarnessError("业务失败", "BusinessError", "BUSINESS"); return n; }), new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal);
   assert.deepEqual(result, { kind: "completed", concludeTurn: false });
   assert.deepEqual(ran, [2, 3]);
   const events = session.snapshot().events;
@@ -66,14 +62,14 @@ test("明确拒绝优先于已有结束意向，后续调用不派发", async ()
   let approvalCount = 0;
   const service = new ApprovalService(async () => ++approvalCount === 1 ? "allowed-once" : "rejected");
   const ran: number[] = [];
-  const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); return n; }, "ask", true), service, { turn: 1, step: 1 }, calls, new AbortController().signal, () => session.flush());
+  const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); return n; }, "ask", true), service, { turn: 1, step: 1 }, calls, new AbortController().signal);
   assert.deepEqual(result, { kind: "rejected" });
   assert.deepEqual(ran, [1]);
   assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.error?.code), [undefined, "APPROVAL_REJECTED", "TOOL_NOT_STARTED"]);
 });
 
-test("等待检查点取消不执行，派发后的取消传给正文并保留已成功项", async () => {
-  for (const phase of ["checkpoint", "running"] as const) {
+test("等待 tool/operation 提交期间取消不执行，派发后的取消传给正文并保留已成功项", async () => {
+  for (const phase of ["commit", "running"] as const) {
     const session = preparedSession(calls);
     const controller = new AbortController();
     let release!: () => void;
@@ -82,9 +78,19 @@ test("等待检查点取消不执行，派发后的取消传给正文并保留�
     const started = new Promise<void>((resolve) => { entered = resolve; });
     const ran: number[] = [];
     let toolSignal: AbortSignal | undefined;
+    let ops = 0;
+    if (phase === "commit") {
+      session.bindCommitter({
+        async commit(events) {
+          if (events.some((e) => e.type === "tool/operation") && ++ops === 2) {
+            entered();
+            await wait;
+          }
+        },
+      });
+    }
     const registry = makeRegistry(async (n, signal) => { ran.push(n); if (n === 2 && phase === "running") { toolSignal = signal; entered(); await wait; } return n; });
-    let checkpoints = 0;
-    const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, calls, controller.signal, async () => { if (++checkpoints === 2 && phase === "checkpoint") { entered(); await wait; } });
+    const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, calls, controller.signal);
     await started; controller.abort(); release();
     assert.deepEqual(await task, { kind: "aborted" });
     assert.deepEqual(ran, phase === "running" ? [1, 2] : [1]);
@@ -97,7 +103,7 @@ test("同步和异步普通异常都安全结算并阻止后续调用", async ()
   for (const asyncFailure of [false, true]) {
     const session = preparedSession(calls);
     const ran: number[] = [];
-    const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); if (n === 2) { if (asyncFailure) return Promise.reject(new Error("secret")); throw new Error("secret"); } return n; }), new ApprovalService(null), { turn: 1, step: 1 }, calls, new AbortController().signal, () => session.flush());
+    const result = await runToolBatch(session, makeRegistry((n) => { ran.push(n); if (n === 2) { if (asyncFailure) return Promise.reject(new Error("secret")); throw new Error("secret"); } return n; }), new ApprovalService(null), { turn: 1, step: 1 }, calls, new AbortController().signal);
     assert.deepEqual(result, { kind: "failed" });
     assert.deepEqual(ran, [1, 2]);
     assert.equal(JSON.stringify(session.snapshot().events).includes("secret"), false);
@@ -105,7 +111,7 @@ test("同步和异步普通异常都安全结算并阻止后续调用", async ()
   }
 });
 
-test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止续答", async (t) => {
+test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止续答", async () => {
   for (const phase of ["approval", "running"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "mharness-batch-"));
     const db = await openTestSqlite(join(dir, "events.sqlite"));
@@ -137,7 +143,6 @@ test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止�
       assert.equal(results.length, 2);
       assert.equal(results[0]?.data.error?.code, phase === "approval" ? "ABORTED_BEFORE_DISPATCH" : undefined);
       assert.equal(results[1]?.data.error?.code, phase === "approval" ? "ABORTED_BEFORE_DISPATCH" : "ABORTED");
-      await agent.session.flush();
       const reader = await store.open("s", "read"); assert.ok(reader);
       assert.equal((await reader.read()).filter((e) => e.type === "tool/result").length, 2);
       await reader.close();
@@ -147,7 +152,8 @@ test("真实 Agent 与 SQLite 中审批等待取消或派发后取消均停止�
 
 test("不同 Step 重用调用编号时操作与结果独立并在下一请求前落盘", async () => {
   const session = new Session({ sessionId: "same-id", createdAt: 0 });
-  let persisted = 0; session.bindCheckpoint(async (count) => { persisted = count; });
+  let persisted = 0;
+  session.bindCommitter({ async commit(events) { persisted = events.at(-1)!.seq + 1; } });
   let requests = 0;
   const registry = makeRegistry((n) => n, "ask");
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => {
@@ -173,7 +179,7 @@ test("不同 Step 重用调用编号时操作与结果独立并在下一请求�
 });
 
 test("生成未完成的参数只保存失败 Attempt，不调度", async () => {
-  const session = new Session({ sessionId: "incomplete", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "incomplete", createdAt: 0 });
   let executions = 0;
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [
     { chunk: { type: "tool_call", index: 0, callId: "c", name: "read", argumentsDelta: '{"n":' } },
@@ -185,10 +191,8 @@ test("生成未完成的参数只保存失败 Attempt，不调度", async () => 
   assert.equal(session.snapshot().events.some((e) => e.type === "assistant/attempt"), true);
 });
 
-
-
 test("带结束意向的成功后用户拒绝仍由 Turn 中止且不续答", async () => {
-  const session = new Session({ sessionId: "reject-after-success", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "reject-after-success", createdAt: 0 });
   let approvals = 0; let requests = 0;
   const ran: number[] = [];
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { requests++; return [
@@ -207,19 +211,34 @@ test("输出契约失败保留失败结局并继续同批后续项", async () =>
   const ran: number[] = [];
   const registry = new ToolRegistry();
   registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({ n: z.number() }), timeoutMs: 100, sideEffect: "read-only", output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }), handler: ({ n }) => { ran.push(n); return n === 1 ? NaN : n; } }));
-  const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, calls.slice(0, 2), new AbortController().signal, () => session.flush());
+  const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, calls.slice(0, 2), new AbortController().signal);
   assert.deepEqual(outcome, { kind: "completed", concludeTurn: false }); assert.deepEqual(ran, [1, 2]);
   assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.error?.code), ["INVALID_TOOL_OUTPUT", undefined]);
 });
 
-test("正文前检查点失败阻止正文并按声明顺序补齐结果", async () => {
-  const session = preparedSession(calls); let executions = 0;
-  await assert.rejects(runToolBatch(session, makeRegistry((n) => { executions++; return n; }), new ApprovalService(null), { turn: 1, step: 1 }, calls, new AbortController().signal, async () => { throw new Error("checkpoint"); }), /checkpoint/);
-  assert.equal(executions, 0);
-  assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => [e.data.message.source.callId, e.data.error?.code]), [["1", "TOOL_NOT_STARTED"], ["2", "TOOL_NOT_STARTED"], ["3", "TOOL_NOT_STARTED"]]);
+test("tool/call 或 tool/operation 提交失败阻止工具派发且无内存脏状态", async () => {
+  for (const target of ["tool/call", "tool/operation"] as const) {
+    const session = preparedSession(calls);
+    const fault = new Error(`${target} commit failed`);
+    const reported: unknown[] = [];
+    session.bindCommitter({
+      async commit(events) {
+        if (events.some((e) => e.type === target)) throw fault;
+      },
+    });
+    let executions = 0;
+    await assert.rejects(
+      runToolBatch(session, makeRegistry((n) => { executions++; return n; }), new ApprovalService(null), { turn: 1, step: 1 }, calls, new AbortController().signal, (err) => reported.push(err)),
+      (err) => err === fault,
+    );
+    assert.equal(executions, 0);
+    assert.deepEqual(reported, [fault]);
+    assert.equal(session.snapshot().events.some((e) => e.type === target), false);
+    assert.equal(session.snapshot().events.some((e) => e.type === "tool/result"), false);
+  }
 });
 
-test("真实 Agent 在工具检查点等待期间取消不会执行正文", async () => {
+test("真实 Agent 在 tool/operation 提交等待期间取消不会执行正文", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-checkpoint-"));
   const db = await openTestSqlite(join(dir, "events.sqlite"));
   const store = db.persistence;
@@ -233,8 +252,11 @@ test("真实 Agent 在工具检查点等待期间取消不会执行正文", asyn
   ]; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { executions++; return n; }) });
   const manager = new AgentManager(store, drive);
   manager.onLoaded((agent) => {
-    const original = agent.session.flush.bind(agent.session); let count = 0;
-    agent.session.flush = async () => { if (++count === 3) { entered(); await waiting; } await original(); };
+    const original = agent.session.commit.bind(agent.session);
+    agent.session.commit = (async (candidate: Parameters<typeof original>[0]) => {
+      if (candidate.type === "tool/operation") { entered(); await waiting; }
+      return original(candidate);
+    }) as typeof agent.session.commit;
   });
   try {
     const commands = new SessionCommandController(manager);
@@ -246,7 +268,7 @@ test("真实 Agent 在工具检查点等待期间取消不会执行正文", asyn
 });
 
 test("stop 结束但携带调用时以协议错误结算且不派发", async () => {
-  const session = new Session({ sessionId: "stop-call", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "stop-call", createdAt: 0 });
   let executions = 0;
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [
     { chunk: { type: "tool_call", index: 0, callId: "c", name: "read", argumentsDelta: '{"n":1}' } },
@@ -261,13 +283,16 @@ test("stop 结束但携带调用时以协议错误结算且不派发", async () 
   assert.equal(events.some((event) => event.type === "assistant/message" || event.type === "tool/call" || event.type === "tool/result" || event.type === "approval/asked"), false);
 });
 
-test("审批 asked 与 decided 检查点失败记录存储错误码，渠道失败记录 UNKNOWN", async () => {
+test("审批 asked 与 decided 提交失败记录存储错误码，渠道失败记录 UNKNOWN", async () => {
   for (const phase of ["asked", "decided", "channel"] as const) {
     const session = new Session({ sessionId: `approval-${phase}`, createdAt: 0 });
-    let checkpoints = 0;
-    session.bindCheckpoint(async () => {
-      checkpoints++;
-      if ((phase === "asked" && checkpoints === 3) || (phase === "decided" && checkpoints === 4)) throw Object.assign(new Error("secret"), { code: "SQLITE_BUSY" });
+    session.bindCommitter({
+      async commit(events) {
+        if ((phase === "asked" && events.some((e) => e.type === "approval/asked")) ||
+          (phase === "decided" && events.some((e) => e.type === "approval/decided"))) {
+          throw Object.assign(new Error("secret"), { code: "SQLITE_BUSY" });
+        }
+      },
     });
     let executions = 0;
     const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [
@@ -308,10 +333,8 @@ test("审批等待的真实持久前缀在重启恢复时按结果未知结算",
   } finally { await new SessionCommandController(manager).cancel("s"); release(); await manager.close(); await db.close(); await recoveryDb.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-
-
 test("模型可在下一 Step 修正参数，成功结束意向在批次结算后结束本轮", async () => {
-  const session = new Session({ sessionId: "repair-arguments", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "repair-arguments", createdAt: 0 });
   let requests = 0; const ran: number[] = [];
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => {
     requests++;

@@ -18,7 +18,7 @@ async function cleanAll(cleanup: Array<() => Promise<unknown>>) {
   if (errors.length) throw new AggregateError(errors, "测试资源清理失败");
 }
 
-test("start 已接受且事务回滚，故障解除后统一排空按原 seq 重试落盘", async (t) => {
+test("start 事务回滚时内存零污染、不调用模型，故障解除后可从原 seq 重试成功", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "compaction-drain-"));
   const cleanup: Array<() => Promise<unknown>> = [() => rm(dir, { recursive: true, force: true })];
   t.after(() => cleanAll(cleanup));
@@ -30,19 +30,23 @@ test("start 已接受且事务回滚，故障解除后统一排空按原 seq 重
   const handle = await store.create(session.header);
   cleanup.push(() => handle.close());
   await handle.flush();
-  handle.bind(session, { onError: () => {} });
+  handle.bind(session);
   const observerSqlite = await openTestSqlite(path, { readOnly: true });
   cleanup.push(() => observerSqlite.close());
   const reader = await observerSqlite.persistence.open("s", "read");
   assert.ok(reader);
   cleanup.push(() => reader.close());
   for (const [id, text] of [["old", "旧内容".repeat(2000)], ["tail", "尾部"]] as const) {
-    session.append({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
+    await session.commit({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
   }
-  await session.flush();
   const before = await reader.read();
   let calls = 0;
-  const runtime = new LlmRuntime({ mock: { async *generate() { calls++; yield { type: "finish", reason: { kind: "stop" } }; } } });
+  const runtime = new LlmRuntime({ mock: { async *generate() {
+    calls++;
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "block-end", index: 0, block: { type: "text", text: "摘要" } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  } } });
   const fault = injectCompactionSqliteFault(t, { path, sessionId: "s", compactionId: "c", kind: "start", firstSeq: 2, mode: "rolled-back" });
   try {
     const result = await commitCompactionSummary(
@@ -51,19 +55,23 @@ test("start 已接受且事务回滚，故障解除后统一排空按原 seq 重
     );
     assert.equal(result.status, "commit-checkpoint-failed");
     assert.equal(result.side, "start");
-    assert.equal(session.seq, 3);
+    assert.equal(session.seq, 2);
     assert.deepEqual(await reader.read(), before);
     assert.equal(calls, 0);
     fault.release();
-    await store.flush();
-    assert.equal(fault.targetCommits, 2);
+    const retry = await commitCompactionSummary(
+      { session, signal: new AbortController().signal, turn: null, identity: { compactionId: "c", sourceCommandId: "cmd" } },
+      { runtime, businessModel: runtime.prepare({ provider: "mock", model: "m" }), businessTools: [], retainTokens: 0 },
+    );
+    assert.equal(retry.status, "succeeded");
+    assert.equal(calls, 1);
     assert.deepEqual(await reader.read(), session.snapshot().events);
   } finally {
     fault.restore();
   }
 });
 
-for (const scenario of ["session", "manager"] as const) test(`单轨摘要成功批次事务回滚经 ${scenario} 排空或关闭按序自愈`, async (t) => {
+test("单轨摘要成功批次事务回滚时内存与 surface 零污染，后续写入可从原 seq 继续", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "compaction-drain-agent-"));
   const cleanup: Array<() => Promise<unknown>> = [() => rm(dir, { recursive: true, force: true })];
   t.after(() => cleanAll(cleanup));
@@ -85,9 +93,8 @@ for (const scenario of ["session", "manager"] as const) test(`单轨摘要成功
   const agent = await manager.load("s");
   const session = agent.session;
   for (const [id, text] of [["old", "旧内容".repeat(2000)], ["tail", "尾部"]] as const) {
-    session.append({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
+    await session.commit({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
   }
-  await session.flush();
   const published: string[] = [];
   session.on("session/event", (event) => published.push(event.type));
   let calls = 0;
@@ -107,26 +114,14 @@ for (const scenario of ["session", "manager"] as const) test(`单轨摘要成功
     assert.equal(result.status, "commit-checkpoint-failed");
     assert.equal(result.side, "success");
     assert.equal(calls, 1);
-    assert.equal(session.seq, 6);
-    assert.deepEqual(published, ["compaction/start", "compaction/summary", "user/message", "compaction/end"]);
+    assert.equal(session.seq, 3);
+    assert.equal(session.replaceGeneration, 0);
+    assert.deepEqual(published, ["compaction/start"]);
     assert.equal((await reader.read()).length, 3);
     fault.release();
-    if (scenario === "session") {
-      session.append({ type: "user/message", surfaceOp: "append", data: { id: "next", role: "user", source: { kind: "user" }, turn: 1, requestId: "next", content: [{ type: "text", text: "后续事件" }] } });
-      await session.flush();
-      assert.equal(session.seq, 7);
-      assert.equal(session.replaceGeneration, 1);
-      assert.deepEqual(await reader.read(), session.snapshot().events);
-    } else {
-      await manager.close();
-      assert.equal(session.seq, 6);
-      assert.equal(manager.get("s"), undefined);
-      const write = await store.open("s", "write");
-      assert.ok(write);
-      assert.equal((await write.read()).filter((event) => event.type === "compaction/end").length, 1);
-      await write.close();
-    }
-    assert.equal(fault.targetCommits, 2);
+    await session.commit({ type: "user/message", surfaceOp: "append", data: { id: "next", role: "user", source: { kind: "user" }, turn: 1, requestId: "next", content: [{ type: "text", text: "后续事件" }] } });
+    assert.equal(session.seq, 4);
+    assert.deepEqual(await reader.read(), session.snapshot().events);
   } finally {
     fault.restore();
   }

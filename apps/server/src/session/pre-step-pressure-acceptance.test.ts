@@ -7,7 +7,6 @@ import { Session } from "@mharness/session/server";
 import { z } from "zod";
 import { ToolRegistry, defineLocalTool } from "../tools/registry.ts";
 import { defineLocalToolOutput } from "../tools/result.ts";
-import { SessionWriter } from "../../../../packages/session/src/writer.ts";
 import { ReActAgent } from "../agent/react-agent.ts";
 import { createModelTurnDriver } from "../agent/model-turn.ts";
 import { runPreStepPressure } from "../agent/pre-step-pressure.ts";
@@ -96,15 +95,19 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
     } }),
   });
   const agent = new ReActAgent(session, driver, handle);
-  const writer = new SessionWriter(session, {
-    append: events => handle.append(events),
-    flush: async () => { if (armed && mode === "flush-fails") { armed = false; throw original; } await handle.flush(); },
-    read: (offset, length) => handle.read(offset, length),
-  }, { onError: () => {} });
+  session.bindCommitter({
+    commit: async (events) => {
+      if (armed && mode === "flush-fails") {
+        armed = false;
+        throw original;
+      }
+      await handle.append(events);
+    },
+  });
   const observations: string[] = [];
   agent.onObservation(notice => observations.push(notice.type === "event" ? notice.event.type : notice.type));
   try {
-    agent.prompt({ requestId: "new", content: [{ type: "text", text: "继续" }] });
+    await agent.prompt({ requestId: "new", content: [{ type: "text", text: "继续" }] });
     await agent.waitForIdle();
     assert.equal(factoryCalls, 1);
     const events = session.snapshot().events;
@@ -148,13 +151,12 @@ for (const [entry, mode] of pruningScenarios) test(`真实 Turn 修剪与持久�
       assert.equal(end?.type, "turn/end");
       assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_BUSY");
       assert.equal(events.some(event => event.type === "compaction/start"), false);
+      assert.equal(events.some(event => event.type === "compaction/prune"), false);
       if (entry === "pressure") assert.deepEqual(warnings, ["storage-failed"]);
-      await session.flush();
       assert.deepEqual(await reader.read(), session.snapshot().events);
     }
   } finally {
     armed = false;
-    await writer.close();
     await agent.stop();
     await reader.close(); await handle.close(); await observerSqlite.close(); await sqlite.close();
     await rm(dir, { recursive: true, force: true });
@@ -199,11 +201,11 @@ test("两次真实摘要复用固定 Adapter，业务草稿晚于摘要持久化
   const warnings: string[] = [];
   const driver = createModelTurnDriver({ runtime, config: () => ({ provider: "mock", model: "m", params: { maxOutputTokens: 79000 } }), systemPrompt: () => "system", preStep: (context, operations) => runPreStepPressure(context, operations, reason => warnings.push(reason), 1) });
   const agent = new ReActAgent(session, driver, handle);
-  handle.bind(session, { onError: () => {} });
+  handle.bind(session);
   const observations: string[] = [];
   agent.onObservation(notice => observations.push(notice.type === "event" ? notice.event.type : notice.type));
   try {
-    agent.prompt({ requestId: "new", content: [{ type: "text", text: "继续" }] });
+    await agent.prompt({ requestId: "new", content: [{ type: "text", text: "继续" }] });
     await agent.waitForIdle();
     assert.equal(factoryCalls, 1);
     assert.equal(requests.length, 3);
@@ -278,9 +280,9 @@ for (const changed of [false, true]) test(`工具续答真实压力替换后的�
     },
   });
   const agent = new ReActAgent(session, driver, handle);
-  handle.bind(session, { onError: () => {} });
+  handle.bind(session);
   try {
-    agent.prompt({ requestId: "new", content: [{ type: "text", text: "读取" }] });
+    await agent.prompt({ requestId: "new", content: [{ type: "text", text: "读取" }] });
     await agent.waitForIdle();
     assert.deepEqual(measurements, [false, true]);
     assert.equal(requests.length, 2);

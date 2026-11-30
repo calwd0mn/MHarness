@@ -20,7 +20,7 @@ function isCancellation(error: unknown): boolean {
  * @param context - 持有占用的会话和取消信号。
  * @param options - 固定的业务模型快照和摘要选区参数。
  * @returns 已确认结局或确认无安全范围。
- * @throws start 前的本地拒绝以原值传播；持久化检查点失败抛出 CompactionCheckpointError（start 失败时先入队闭合 compaction/end，success 失败时不补写第二个终态）。
+ * @throws start 前的本地拒绝以原值传播；持久化提交失败抛出 CompactionCheckpointError（start 提交失败时因未入内存不补写 compaction/end；success 成功批次提交回滚时先尝试补写失败 compaction/end 再抛出原提交错误）。
  */
 export async function settleCompactionSummary(context: CompactionAttemptContext, options: CommitCompactionSummaryOptions): Promise<CompactionSettlementResult> {
   const source = await commitCompactionSummary(context, options);
@@ -28,15 +28,19 @@ export async function settleCompactionSummary(context: CompactionAttemptContext,
   if (source.status === "succeeded") return { status: "settled", outcome: "succeeded", attempt: source.attempt, summarySeq: source.summarySeq };
 
   if (source.status === "commit-checkpoint-failed") {
-    if (source.side === "start") {
-      context.session.append({
-        type: "compaction/end",
-        data: {
-          ...source.attempt,
-          status: "failed",
-          reason: JSON.stringify({ status: "failed", code: "start-checkpoint-failed", message: "压缩开始检查点失败" }),
-        },
-      });
+    if (source.side === "success") {
+      try {
+        await context.session.commit({
+          type: "compaction/end",
+          data: {
+            ...source.attempt,
+            status: "failed",
+            reason: JSON.stringify({ status: "failed", code: "success-checkpoint-failed", message: "摘要成功批次提交失败" }),
+          },
+        });
+      } catch {
+        // 补写失败终态再失败时不覆盖原始提交错误，保持原 CompactionCheckpointError 向上传播。
+      }
     }
     throw new CompactionCheckpointError(source.error);
   }
@@ -50,9 +54,8 @@ export async function settleCompactionSummary(context: CompactionAttemptContext,
     : (source.status === "generation-failed" || source.status === "success-commit-failed") && (source.cancelled === true || isCancellation(source.error));
   const outcome = cancelled ? "cancelled" : "failed";
   const reason = JSON.stringify({ status: outcome, code: cancelled ? "cancelled" : source.status, message: cancelled ? "摘要已取消" : "摘要未完成" });
-  context.session.append({ type: "compaction/end", data: { ...source.attempt, status: outcome, reason } });
   try {
-    await context.session.flush();
+    await context.session.commit({ type: "compaction/end", data: { ...source.attempt, status: outcome, reason } });
   } catch (error) {
     throw new CompactionCheckpointError(error);
   }

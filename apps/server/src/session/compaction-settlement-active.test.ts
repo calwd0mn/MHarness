@@ -10,7 +10,7 @@ import { createModelTurnDriver } from "../agent/model-turn.ts";
 import { CompactionCheckpointError } from "../agent/compaction-lifecycle.ts";
 import { openTestSqlite } from "../test-support/sqlite.ts";
 
-test("成功批次确认回滚后保留已接受终态不补写第二个 end，底层恢复后按原 seq 自愈落盘", async (t) => {
+test("成功批次提交回滚时内存与 surface 零污染，补写失败 compaction/end 并与数据库一致", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "active-settlement-"));
   const path = join(dir, "session.sqlite");
   const sqlite = await openTestSqlite(path);
@@ -18,9 +18,10 @@ test("成功批次确认回滚后保留已接受终态不补写第二个 end，�
   const initial = await store.create({ sessionId: "s", createdAt: 1 }); await initial.flush(); await initial.close();
   const manager = new AgentManager(store, async () => {});
   const agent = await manager.load("s"); const session = agent.session;
-  session.append({ type: "command/run", data: { commandId: "cmd", name: "compact", source: { kind: "user" } } });
-  for (const [id, text] of [["old", "旧内容".repeat(2000)], ["tail", "尾部"]] as const) session.append({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
-  await session.flush();
+  await session.commit({ type: "command/run", data: { commandId: "cmd", name: "compact", source: { kind: "user" } } });
+  for (const [id, text] of [["old", "旧内容".repeat(2000)], ["tail", "尾部"]] as const) {
+    await session.commit({ type: "user/message", surfaceOp: "append", data: { id, role: "user", source: { kind: "user" }, turn: 1, requestId: id, content: [{ type: "text", text }] } });
+  }
   const before = session.deriveSurfaceNodes();
   const runtime = new LlmRuntime({ mock: { async *generate() { yield { type: "block-start", index: 0, blockType: "text" }; yield { type: "block-end", index: 0, block: { type: "text", text: "摘要" } }; yield { type: "finish", reason: { kind: "stop" } }; } } });
   const failure = new Error("模拟提交失败");
@@ -44,28 +45,21 @@ test("成功批次确认回滚后保留已接受终态不补写第二个 end，�
       (error: unknown) => error instanceof CompactionCheckpointError && error.cause === failure,
     );
     assert.equal(hits, 1);
-    assert.notDeepEqual(session.deriveSurfaceNodes(), before);
-    const readStore = await openTestSqlite(path, { readOnly: true });
-    const reader = await readStore.persistence.open("s", "read"); assert.ok(reader);
-    try {
-      assert.equal((await reader.read()).filter(e => e.type === "compaction/end").length, 0);
-    } finally { await reader.close(); await readStore.close(); }
-    const accepted = session.snapshot().events.at(-1);
-    assert.ok(accepted?.type === "compaction/end" && accepted.data.status === "succeeded");
+    assert.deepEqual(session.deriveSurfaceNodes(), before);
+    assert.equal(session.snapshot().events.some(e => e.type === "compaction/summary"), false);
+    const end = session.snapshot().events.at(-1);
+    assert.ok(end?.type === "compaction/end" && end.data.status === "failed");
     assert.equal(session.snapshot().events.filter(e => e.type === "compaction/end").length, 1);
-    await session.flush();
     const persisted = await store.open("s", "read");
     assert.ok(persisted);
     try {
       const events = await persisted.read();
-      assert.deepEqual(events.filter(e => e.type === "compaction/end"), [accepted]);
       assert.deepEqual(events, session.snapshot().events);
     } finally { await persisted.close(); }
-    assert.equal(hits, 1);
   } finally { mock.mock.restore(); await manager.close(); await sqlite.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test("真实 Turn 中摘要检查点回滚阻止业务模型调用，恢复后队首与 turn/end 按原 seq 落盘", async (t) => {
+test("真实 Turn 中摘要提交回滚阻止业务模型调用，并落盘失败 compaction/end 与错误 turn/end", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "active-storage-fault-"));
   const path = join(dir, "session.sqlite");
   const sqlite = await openTestSqlite(path);
@@ -108,16 +102,15 @@ test("真实 Turn 中摘要检查点回滚阻止业务模型调用，恢复后�
   });
   try {
     const agent = await manager.load("s");
-    agent.session.append({ type: "user/message", surfaceOp: "append", data: { id: "old", role: "user", source: { kind: "user" }, turn: 77, requestId: "old", content: [{ type: "text", text: "旧内容".repeat(2000) }] } });
-    await agent.session.flush();
-    agent.prompt({ requestId: "r", content: [{ type: "text", text: "尾部" }] });
+    await agent.session.commit({ type: "user/message", surfaceOp: "append", data: { id: "old", role: "user", source: { kind: "user" }, turn: 77, requestId: "old", content: [{ type: "text", text: "旧内容".repeat(2000) }] } });
+    await agent.prompt({ requestId: "r", content: [{ type: "text", text: "尾部" }] });
     await agent.waitForIdle();
     assert.equal(hits, 1);
     assert.equal(businessCalls, 0);
     const events = agent.session.snapshot().events;
     assert.equal(events.filter(e => e.type === "turn/end").length, 1);
     assert.equal(events.filter(e => e.type === "compaction/end").length, 1);
-    await agent.session.flush();
+    assert.equal(events.some(e => e.type === "compaction/summary"), false);
     const persisted = await store.open("s", "read"); assert.ok(persisted);
     try {
       assert.deepEqual(await persisted.read(), events);

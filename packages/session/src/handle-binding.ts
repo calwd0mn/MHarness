@@ -2,10 +2,9 @@ import type { SessionEvent } from "./events.ts";
 import type { SessionAccess, SessionHandle, SessionHandleBindOptions } from "./persistence.ts";
 import { SessionProjectionCoordinator } from "./projection-coordinator.ts";
 import type { Session, SessionHeader } from "./session.ts";
-import { SessionWriter } from "./writer.ts";
 
 /**
- * 内聚实现写缓冲与非阻塞目录投影节流的会话句柄基类。
+ * 内聚实现 Commit-Before-Publish 提交绑定与非阻塞目录投影节流的会话句柄基类。
  * 具体持久化后端（内存、SQLite、PostgreSQL 等）只需实现 4 个确定性、无定时器的底层存储原语。
  */
 export abstract class ManagedSessionHandle implements SessionHandle {
@@ -14,8 +13,11 @@ export abstract class ManagedSessionHandle implements SessionHandle {
   readonly access: SessionAccess;
   readonly inheritedEventCount: number;
 
-  #writer?: SessionWriter;
+  #bound = false;
+  #session?: Session;
   #coordinator?: SessionProjectionCoordinator;
+  #onProjectionError?: (error: unknown) => void;
+  readonly #activeCommits = new Set<Promise<void>>();
   #closing?: Promise<void>;
   #closed = false;
 
@@ -28,7 +30,7 @@ export abstract class ManagedSessionHandle implements SessionHandle {
 
   /** 当前是否处于已绑定活动 Session 的活跃状态。 */
   protected get isBound(): boolean {
-    return this.#writer !== undefined && !this.#closed;
+    return this.#bound && !this.#closed;
   }
 
   protected abstract readCommitted(offset?: number, length?: number): Promise<readonly SessionEvent[]>;
@@ -38,12 +40,12 @@ export abstract class ManagedSessionHandle implements SessionHandle {
 
   bind(session: Session, options?: SessionHandleBindOptions): void {
     if (this.access !== "write") {
-      throw new Error("只读会话句柄不能绑定写入器");
+      throw new Error("只读会话句柄不能绑定提交器");
     }
     if (this.#closed || this.#closing) {
       throw new Error("会话句柄已关闭，不能绑定");
     }
-    if (this.#writer) {
+    if (this.#bound) {
       throw new Error("会话句柄已绑定");
     }
     if (session.header.sessionId !== this.id || session.inheritedEventCount !== this.inheritedEventCount) {
@@ -63,27 +65,40 @@ export abstract class ManagedSessionHandle implements SessionHandle {
         })
       : undefined;
 
-    // SessionWriter 必须调用受保护的底层原语（尤其是 flushCommitted），绝不能回调公开 this.flush() 以避免重入死锁。
-    const writer = new SessionWriter(
-      session,
-      {
-        read: (offset, length) => this.readCommitted(offset, length),
-        append: (events) => this.appendCommitted(events),
-        flush: () => this.flushCommitted(),
-      },
-      {
-        writeWindowMs: options?.writeWindowMs,
-        onError: options?.onError,
-        onCommitted: coordinator ? (batch) => coordinator.recordCommitted(batch) : undefined,
-      },
-    );
+    // 绑定失败时保持 #bound / #coordinator 干净；不保留解绑函数以保证关闭后继续 fail-closed 拒绝写入。
+    session.bindCommitter({
+      commit: (events) => this.#commitFromSession(events),
+    });
 
+    this.#bound = true;
+    this.#session = session;
     this.#coordinator = coordinator;
-    this.#writer = writer;
+    this.#onProjectionError = options?.onProjectionError;
 
     if (coordinator && options?.initialCommit === true) {
       coordinator.recordInitialCommit(session.seq, session.listMetadata);
     }
+  }
+
+  #commitFromSession(events: readonly SessionEvent[]): Promise<void> {
+    if (this.#closed || this.#closing) {
+      return Promise.reject(new Error("会话句柄已关闭"));
+    }
+    const coordinator = this.#coordinator;
+    // 在同一在途 Promise 内覆盖落盘与目录投影登记，确保 close() 排空后 flushAndClose() 不会遗漏尾批。
+    const pending = (async () => {
+      await this.appendCommitted(events);
+      if (coordinator) {
+        try {
+          coordinator.recordCommitted(events);
+        } catch (error) {
+          this.#onProjectionError?.(error);
+        }
+      }
+    })();
+    this.#activeCommits.add(pending);
+    void pending.finally(() => { this.#activeCommits.delete(pending); }).catch(() => {});
+    return pending;
   }
 
   read(offset?: number, length?: number): Promise<readonly SessionEvent[]> {
@@ -100,23 +115,33 @@ export abstract class ManagedSessionHandle implements SessionHandle {
     if (this.access !== "write") {
       return Promise.reject(new Error("只读会话句柄不能写入"));
     }
-    if (this.#writer) {
-      return Promise.reject(new Error("已绑定的会话句柄请通过 Session 追加事件"));
+    if (this.#bound) {
+      return Promise.reject(new Error("已绑定的会话句柄请通过 Session 提交事件"));
     }
     return this.appendCommitted(events);
   }
 
-  flush(): Promise<void> {
+  async flush(): Promise<void> {
     if (this.#closed) {
-      return Promise.reject(new Error("会话句柄已关闭"));
+      throw new Error("会话句柄已关闭");
     }
     if (this.access !== "write") {
-      return Promise.reject(new Error("只读会话句柄不能刷盘"));
+      throw new Error("只读会话句柄不能刷盘");
     }
-    if (this.#writer) {
-      return this.#writer.flush();
+    if (this.#bound) {
+      // 同时排空已进入 Session 串行队列的微任务与正在落盘的 #activeCommits，避免连续 commit 后 flush 提前返回。
+      while (true) {
+        const pendingTail = this.#session?.waitForPendingCommits();
+        const active = [...this.#activeCommits];
+        if (pendingTail) await pendingTail;
+        if (active.length > 0) await Promise.allSettled(active);
+        if (this.#activeCommits.size === 0) break;
+      }
+      if (this.#closed) {
+        throw new Error("会话句柄已关闭");
+      }
     }
-    return this.flushCommitted();
+    await this.flushCommitted();
   }
 
   close(): Promise<void> {
@@ -127,21 +152,22 @@ export abstract class ManagedSessionHandle implements SessionHandle {
   }
 
   async #performClose(): Promise<void> {
-    const writer = this.#writer;
     const coordinator = this.#coordinator;
-    this.#writer = undefined;
     this.#coordinator = undefined;
+    this.#session = undefined;
+    this.#bound = false;
     this.#closed = true;
 
     let drainError: unknown;
     let hasDrainError = false;
     try {
-      if (writer) {
-        try {
-          await writer.close();
-        } catch (error) {
-          drainError = error;
-          hasDrainError = true;
+      if (this.#activeCommits.size > 0) {
+        const results = await Promise.allSettled([...this.#activeCommits]);
+        for (const result of results) {
+          if (result.status === "rejected" && !hasDrainError) {
+            drainError = result.reason;
+            hasDrainError = true;
+          }
         }
       }
       if (coordinator) {

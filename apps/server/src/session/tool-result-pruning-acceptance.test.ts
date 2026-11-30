@@ -29,7 +29,6 @@ function sessionWithResult() {
   const session = new Session({ sessionId: "s", createdAt: 1 });
   session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
   const original = session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [0], data: { turn: 1, step: 1, message: { id: "r", role: "user", source: { kind: "tool", callId: "c" }, content: [{ type: "tool-result", toolCallId: "c", isError: false, content: [{ type: "text", text: "long" }] }] } } });
-  session.bindCheckpoint(async () => {});
   return { session, original };
 }
 
@@ -109,7 +108,7 @@ test("恢复和分支拒绝中断的标记及插入事件，完整配对可继�
   assert.deepEqual(replay.deriveSurfaceNodes(), fork.deriveSurfaceNodes());
 });
 
-test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型，故障恢复后按原 seq 自愈落盘", async (testContext) => {
+test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型且零脏内存", async (testContext) => {
   const dir = await mkdtemp(join(tmpdir(), "prune-sqlite-"));
   const path = join(dir, "db.sqlite");
   const sqlite = await openTestSqlite(path);
@@ -119,12 +118,12 @@ test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型，故障
   const session = new Session({ sessionId: "sql", createdAt: 1 });
   const handle = await store.create(session.header);
   await handle.flush();
-  handle.bind(session, { onError: () => {} });
-  session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
-  session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [0], data: { turn: 1, step: 1, message: { id: "r", role: "user", source: { kind: "tool", callId: "c" }, content: [{ type: "tool-result", toolCallId: "c", isError: false, content: [{ type: "text", text: "x".repeat(8193) }] }] } } });
-  await session.flush();
+  handle.bind(session);
+  await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
+  await session.commit({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [0], data: { turn: 1, step: 1, message: { id: "r", role: "user", source: { kind: "tool", callId: "c" }, content: [{ type: "tool-result", toolCallId: "c", isError: false, content: [{ type: "text", text: "x".repeat(8193) }] }] } } });
   const reader = await observer.open("sql", "read"); assert.ok(reader);
   let modelCalls = 0;
+  let faultEnabled = false;
   const runtime = new LlmRuntime({ mock: createMockAdapter(() => {
     modelCalls++;
     return [{ chunk: { type: "text", delta: "回复" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }];
@@ -133,6 +132,7 @@ test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型，故障
   const driver = createModelTurnDriver({
     runtime, config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     preStep: async (context) => {
+      faultEnabled = true;
       await commitToolResultPruning(context, prepared, []);
     },
   });
@@ -143,32 +143,29 @@ test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型，故障
   const signal = new AbortController();
   const stream = followSession(agents, async () => undefined, "sql", signal.signal);
   assert.match((await stream.next()).value ?? "", /"cursor":1/);
-  let faultEnabled = true;
   let writer: DatabaseSync | undefined;
   const exec = DatabaseSync.prototype.exec;
   const writeFault = testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
     if (sql === "BEGIN IMMEDIATE") writer = this;
-    if (this === writer && faultEnabled && sql === "COMMIT") throw Object.assign(new Error("sqlite busy"), { code: "SQLITE_BUSY" });
+    if (this === writer && faultEnabled && sql === "COMMIT") {
+      faultEnabled = false;
+      throw Object.assign(new Error("sqlite busy"), { code: "SQLITE_BUSY" });
+    }
     exec.call(this, sql);
   });
   try {
-    agent.prompt({ requestId: "turn-1", content: [{ type: "text", text: "继续" }] });
+    await agent.prompt({ requestId: "turn-1", content: [{ type: "text", text: "继续" }] });
     await agent.waitForIdle();
     assert.equal(modelCalls, 0);
-    // 数据库不暴露半个修剪批次
+    // Commit-Before-Publish：修剪批次提交回滚后，数据库与内存均不包含修剪事件
     const persisted = await reader.read();
-    assert.equal(persisted.length, 2);
+    const liveTypes = session.snapshot().events.slice(2).map((event) => event.type);
+    assert.deepEqual(liveTypes, ["turn/start", "user/message", "turn/end"]);
+    assert.equal(session.replaceGeneration, 0);
+    assert.deepEqual(persisted, session.snapshot().events);
     const response = await app.inject({ method: "GET", url: "/sessions/sql" });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.json().records.map((record: { event: unknown }) => record.event), persisted);
-    // 内存中成对修剪批次已安装且 turn/end(error) 排在队尾
-    const liveTypes = session.snapshot().events.slice(2).map((event) => event.type);
-    assert.deepEqual(liveTypes, ["turn/start", "user/message", "compaction/prune", "tool/result", "turn/end"]);
-    assert.equal(session.replaceGeneration, 1);
-    // 底层恢复后，后续 flush 按原 seq 完整落盘
-    faultEnabled = false;
-    await session.flush();
-    assert.deepEqual(await reader.read(), session.snapshot().events);
     assert.equal(modelCalls, 0);
   } finally {
     faultEnabled = false; writeFault.mock.restore();
@@ -182,7 +179,6 @@ test("真实修剪按原节点计量并通过单轨批次提交，可重复调�
   const session = new Session({ sessionId: "long", createdAt: 1 });
   session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
   session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [0], data: { turn: 1, step: 1, message: { id: "r", role: "user", source: { kind: "tool", callId: "c" }, content: [{ type: "tool-result", toolCallId: "c", isError: false, content: [{ type: "text", text: "😀".repeat(8193) }] }] } } });
-  session.bindCheckpoint(async () => {});
   const prepared = new LlmRuntime({ mock: createMockAdapter(() => []) }).prepare({ provider: "mock", model: "m" });
   const context = { session };
   const result = await commitToolResultPruning(context, prepared, []);
@@ -207,37 +203,44 @@ test("真实修剪按原节点计量并通过单轨批次提交，可重复调�
   if (original?.type === "tool/result") assert.deepEqual(original.data.message.content[0].content, [{ type: "text", text: "😀".repeat(8193) }]);
 });
 
-test("多节点同批提交并保留调用关联；预取消不改变 surface，检查点失败抛出 CompactionCheckpointError", async () => {
+test("多节点同批提交并保留调用关联；预取消与提交失败均不污染 surface，提交失败抛出 CompactionCheckpointError", async () => {
   const session = new Session({ sessionId: "many", createdAt: 1 });
   for (const step of [1, 2]) {
     const assistant = session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step, message: { id: `a${step}`, role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "same", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
     session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [assistant.seq], data: { turn: 1, step, meta: { step }, error: { name: "failure", code: "E" }, message: { id: `r${step}`, role: "user", source: { kind: "tool", callId: "same" }, content: [{ type: "tool-result", toolCallId: "same", isError: true, content: [{ type: "text", text: "😀".repeat(8193) }, { type: "image", id: step }] }] } } });
   }
-  let failFlush = true; let flushes = 0;
+  let failCommit = true; let commits = 0;
   const fault = new Error("rollback");
-  session.bindCheckpoint(async () => {
-    flushes++;
-    if (failFlush) throw fault;
+  session.bindCommitter({
+    commit: async () => {
+      commits++;
+      if (failCommit) throw fault;
+    },
   });
   const prepared = new LlmRuntime({ mock: createMockAdapter(() => []) }).prepare({ provider: "mock", model: "m" });
   const context = { session };
   const before = session.snapshot();
   const cancelled = AbortSignal.abort(new Error("cancelled"));
   await assert.rejects(commitToolResultPruning(context, prepared, [], undefined, cancelled), /cancelled/);
-  assert.equal(flushes, 0);
+  assert.equal(commits, 0);
   assert.deepEqual(session.snapshot(), before); assert.equal(session.replaceGeneration, 0);
   await assert.rejects(
     commitToolResultPruning(context, prepared, []),
     (error: unknown) => error instanceof CompactionCheckpointError && error.cause === fault,
   );
-  assert.equal(flushes, 1);
+  assert.equal(commits, 1);
+  // Commit-Before-Publish：存储提交失败不污染内存或推进 replaceGeneration
+  assert.deepEqual(session.snapshot(), before);
+  assert.equal(session.replaceGeneration, 0);
+  failCommit = false;
+  const retried = await commitToolResultPruning(context, prepared, []);
+  assert.equal(retried.status, "pruned");
+  assert.equal(commits, 2);
   assert.deepEqual(session.snapshot().events.slice(4).map((event) => event.type), ["compaction/prune", "tool/result", "compaction/prune", "tool/result"]);
   const results = session.deriveSurfaceNodes().filter((node) => node.type === "tool/result");
   assert.equal(results.length, 2); assert.deepEqual(results.map((node) => node.data.meta), [{ step: 1 }, { step: 2 }]);
   assert.deepEqual(results.map((node) => node.data.error), [{ name: "failure", code: "E" }, { name: "failure", code: "E" }]);
   assert.equal(session.replaceGeneration, 2);
-  failFlush = false;
-  await session.flush();
   assert.equal((await commitToolResultPruning(context, prepared, [])).status, "unchanged");
 });
 
@@ -257,9 +260,9 @@ for (const outcome of ["failed", "cancelled", "rolled-back"] as const) test(`已
   const session = new Session({ sessionId: "persisted", createdAt: 1 });
   try {
     const handle = await sqlite.persistence.create(session.header); await handle.flush(); handle.bind(session);
-    session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "mock", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "mock", model: "m" }, content: [{ type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
     const calls = [{ id: "c", name: "read", arguments: "{}" }];
-    assert.equal((await runToolBatch(session, registry, approval, { turn: 1, step: 1 }, calls, new AbortController().signal, () => session.flush())).kind, "completed");
+    assert.equal((await runToolBatch(session, registry, approval, { turn: 1, step: 1 }, calls, new AbortController().signal)).kind, "completed");
     assert.deepEqual([executions, renders, approvals, modelCalls], [1, 1, 1, 0]);
     const before = session.snapshot();
     const original = before.events.find((event) => event.type === "tool/result"); assert.ok(original);
@@ -277,12 +280,11 @@ for (const outcome of ["failed", "cancelled", "rolled-back"] as const) test(`已
     assert.deepEqual({ ...visible.data, message: { ...visible.data.message, content: [{ ...visible.data.message.content[0], content: [] }] } },
       { ...original.data, message: { ...original.data.message, content: [{ ...original.data.message.content[0], content: [] }] } });
     assert.equal(session.replaceGeneration, 1);
-    session.append({ type: "user/message", surfaceOp: "append", data: {
+    await session.commit({ type: "user/message", surfaceOp: "append", data: {
       id: "tail", role: "user", source: { kind: "user" }, turn: 1, requestId: "tail",
       content: [{ type: "text", text: "保留尾部" }],
     } });
-    session.append({ type: "command/run", data: { commandId: "summary-command", name: "compact", source: { kind: "user" } } });
-    await session.flush();
+    await session.commit({ type: "command/run", data: { commandId: "summary-command", name: "compact", source: { kind: "user" } } });
     const pruned = session.snapshot().events;
     const prunedMessages = session.deriveMessages();
     const agent = new ReActAgent(session, async () => assert.fail("恢复不执行 Turn"), handle);
@@ -318,13 +320,9 @@ for (const outcome of ["failed", "cancelled", "rolled-back"] as const) test(`已
           const disk = new Session(session.header, { seed: { kind: "restore", events: persisted, inheritedEventCount: 0 } });
           assert.deepEqual(disk.deriveMessages(), prunedMessages);
           assert.equal(disk.replaceGeneration, 1);
-          assert.deepEqual(persisted.slice(pruned.length).map(event => event.type), ["compaction/start"]);
-          fault?.release();
-          await session.flush();
-          const recovered = await reader.read();
-          assert.deepEqual(recovered.slice(0, pruned.length), pruned);
-          assert.deepEqual(recovered, session.snapshot().events);
-          if (fault) assert.equal(fault.targetCommits, 2);
+          assert.deepEqual(persisted.slice(pruned.length).map(event => event.type), ["compaction/start", "compaction/end"]);
+          assert.deepEqual(persisted, session.snapshot().events);
+          if (fault) assert.equal(fault.targetCommits, 1);
           await reader.close();
         } else {
           const settledResult = await work;
@@ -350,7 +348,7 @@ for (const outcome of ["failed", "cancelled", "rolled-back"] as const) test(`已
     const restored = new Session(reopened.header, { seed: { kind: "restore", events: records, inheritedEventCount: 0 } });
     assert.deepEqual(records, settled.events);
     assert.deepEqual(restored.deriveMessages(), messages);
-    assert.equal(restored.replaceGeneration, outcome === "rolled-back" ? 2 : 1);
+    assert.equal(restored.replaceGeneration, 1);
     assert.deepEqual(records[original.seq], original);
     assert.deepEqual([executions, renders, approvals, modelCalls], [1, 1, 1, 1]);
     await reopened.close();

@@ -54,7 +54,6 @@ test("结束意向保留同批明确错误，并可用同一 Agent 处理下一�
     assert.equal(manager.get("s"), agent); await agent.waitForIdle();
     assert.equal(requests, 2);
     assert.deepEqual(agent.session.snapshot().events.filter((e) => e.type === "turn/end").map((e) => e.data.reason.kind), ["completed", "completed"]);
-    await agent.session.flush();
     const reader = await store.open("s", "read"); assert.ok(reader);
     assert.equal((await reader.read()).filter((e) => e.type === "tool/result").length, 2);
     await reader.close();
@@ -62,7 +61,7 @@ test("结束意向保留同批明确错误，并可用同一 Agent 处理下一�
 });
 
 test("失败结果不能提出结束意向", async () => {
-  const session = new Session({ sessionId: "failed-intent", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "failed-intent", createdAt: 0 });
   let requests = 0;
   const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => ++requests === 1 ? toolChunks(1) : [{ chunk: { type: "text", delta: "完成" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry(() => { throw new HarnessError("失败", "BusinessError", "BUSINESS"); }) });
   await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
@@ -72,7 +71,7 @@ test("失败结果不能提出结束意向", async () => {
 
 test("已有结束意向时取消、拒绝或派发异常仍优先", async () => {
   for (const cause of ["cancel", "reject", "exception"] as const) {
-    const session = new Session({ sessionId: cause, createdAt: 0 }); session.bindCheckpoint(async () => {});
+    const session = new Session({ sessionId: cause, createdAt: 0 });
     const controller = new AbortController(); let requests = 0; let approvals = 0;
     const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { requests++; return toolChunks(2); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry((n) => { if (n === 2 && cause === "cancel") controller.abort(); if (n === 2 && cause === "exception") throw new Error("lost"); return n; }, cause === "reject" ? "ask" : "allow"), approvalService: new ApprovalService(async () => ++approvals === 1 ? "allowed-once" : "rejected") });
     await driver({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });

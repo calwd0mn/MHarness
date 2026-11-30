@@ -167,12 +167,15 @@ test("检查点失败经真实 SSE 发布安全错误及失败终态，不调用
     systemPrompt: () => "",
   });
   const app = await createEventSessionApp(join(dir, "events.sqlite"), false, async (context) => {
-    const checkpoint = context.session.flush;
-    context.session.flush = async () => { throw new Error("private-storage-error"); };
+    const originalCommit = context.session.commit.bind(context.session);
+    context.session.commit = (async (candidate: Parameters<typeof originalCommit>[0]) => {
+      if (candidate.type === "step/start") throw new Error("private-storage-error");
+      return originalCommit(candidate);
+    }) as typeof context.session.commit;
     try {
       await driver(context);
     } finally {
-      context.session.flush = checkpoint;
+      context.session.commit = originalCommit;
     }
   });
   const controller = new AbortController();

@@ -8,7 +8,7 @@ import { createModelTurnDriver, type ExecutionNotice } from "./model-turn.ts";
 
 test("统一流首次关闭块决定结算内容并保留原始分片", async () => {
   const session = new Session({ sessionId: "stream", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
+  session.bindCommitter({ async commit() {} });
   const chunks = [
     { type: "block-start", index: 0, blockType: "text" },
     { type: "text-delta", index: 0, text: "草稿" },
@@ -35,7 +35,7 @@ test("统一流首次关闭块决定结算内容并保留原始分片", async ()
 
 test("空 stop 结算失败并保留用量", async () => {
   const session = new Session({ sessionId: "empty", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
+  session.bindCommitter({ async commit() {} });
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => [
       { chunk: { type: "usage", usage: { inputTokens: 2, outputTokens: 0 } } },
@@ -54,7 +54,7 @@ test("空 stop 结算失败并保留用量", async () => {
 
 test("工具关闭块与已声明标识冲突时失败且不派发", async () => {
   const session = new Session({ sessionId: "conflict", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
+  session.bindCommitter({ async commit() {} });
   const chunks = [
     { type: "block-start", index: 0, blockType: "tool-call" },
     { type: "tool-call-delta", index: 0, id: "a", name: "lookup", argumentsDelta: "{}" },
@@ -80,7 +80,7 @@ test("空闭合内容按最终块判断，stop 携带工具优先为协议失败
     { type: "text" as const, tool: true, expected: "PROTOCOL" },
   ]) {
     const session = new Session({ sessionId: `empty-${scenario.type}-${scenario.tool}`, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
+    session.bindCommitter({ async commit() {} });
     const chunks = [
       { type: "block-start" as const, index: 0, blockType: scenario.type },
       { type: scenario.type === "text" ? "text-delta" as const : "reasoning-delta" as const, index: 0, text: "先前内容" },
@@ -110,7 +110,7 @@ test("空闭合内容按最终块判断，stop 携带工具优先为协议失败
 test("无损与不可无损的非法用量均以 committed 失败结算并保留安全前缀", async () => {
   for (const inputTokens of [-0, -1]) {
     const session = new Session({ sessionId: `usage-${Object.is(inputTokens, -0) ? "negative-zero" : "negative"}`, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
+    session.bindCommitter({ async commit() {} });
     const notices: ExecutionNotice[] = [];
     const prior = { type: "block-start" as const, index: 0, blockType: "text" as const };
     const bad = { type: "usage" as const, usage: { inputTokens, outputTokens: 1 } };

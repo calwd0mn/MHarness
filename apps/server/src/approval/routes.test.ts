@@ -16,14 +16,14 @@ test("真实 HTTP 答复、忙碌、重发与重启后的已保存决定", async
   const approvals = new ApprovalService((asked) => { report(asked.data.id); return new Promise(() => {}); });
   const path = join(dir, "events.sqlite");
   const app = await createEventSessionApp(path, false, async ({ session, turn, step, signal }) => {
-    session.append({ type: "step/start", data: { turn, step } });
-    session.append({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-    session.append({ type: "tool/call", data: { turn, step, callId: "c", name: "t", arguments: "{}" } });
-    const operation = session.append({ type: "tool/operation", data: { turn, step, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+    await session.commit({ type: "tool/call", data: { turn, step, callId: "c", name: "t", arguments: "{}" } });
+    const operation = await session.commit({ type: "tool/operation", data: { turn, step, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
     await approvals.request(session, operation, "r", signal);
-    appendToolResult(session, { turn, step, callId: "c", messageId: "result" }, { isError: true, error: { message: "测试" }, content: [{ type: "text", text: "测试" }] });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+    await appendToolResult(session, { turn, step, callId: "c", messageId: "result" }, { isError: true, error: { message: "测试" }, content: [{ type: "text", text: "测试" }] });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   }, { approvalService: approvals });
   let sessionId = "";
   let id = "";
@@ -63,13 +63,12 @@ test("恢复仅保留 asked 时拒绝迟到答复且不重启审批", async (t) 
   const handle = await persistence.create(session.header);
   await handle.flush();
   handle.bind(session);
-  session.append({ type: "turn/start", data: { turn: 1 } });
-  session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-  session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-  session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
-  session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
-  session.append({ type: "approval/asked", data: { id: "old-approval", operationId: "o", toolName: "t", callId: "c", reason: "r" } });
-  await session.flush();
+  await session.commit({ type: "turn/start", data: { turn: 1 } });
+  await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+  await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+  await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
+  await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+  await session.commit({ type: "approval/asked", data: { id: "old-approval", operationId: "o", toolName: "t", callId: "c", reason: "r" } });
   await handle.close();
   await sqlite.close();
   const app = await createEventSessionApp(path);
@@ -114,16 +113,15 @@ test("无渠道结局可由批次保存配对错误且正文不执行", async (t
   const finished = new Promise<void>((resolve) => { finish = resolve; });
   let bodies = 0;
   const app = await createEventSessionApp(join(dir, "events.sqlite"), false, async ({ session, turn, step, signal }) => {
-    session.append({ type: "step/start", data: { turn, step } });
-    session.append({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-    session.append({ type: "tool/call", data: { turn, step, callId: "c", name: "t", arguments: "{}" } });
-    const operation = session.append({ type: "tool/operation", data: { turn, step, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+    await session.commit({ type: "tool/call", data: { turn, step, callId: "c", name: "t", arguments: "{}" } });
+    const operation = await session.commit({ type: "tool/operation", data: { turn, step, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
     const outcome = await approvals.request(session, operation, "r", signal);
     if (outcome === "allowed-once") bodies++;
-    else appendToolResult(session, { turn, step, callId: "c", messageId: "result" }, { isError: true, error: { message: "审批不可用", info: { name: "ApprovalError", code: "APPROVAL_UNAVAILABLE" } }, content: [{ type: "text", text: "审批不可用" }] });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
-    await session.flush();
+    else await appendToolResult(session, { turn, step, callId: "c", messageId: "result" }, { isError: true, error: { message: "审批不可用", info: { name: "ApprovalError", code: "APPROVAL_UNAVAILABLE" } }, content: [{ type: "text", text: "审批不可用" }] });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
     finish();
   }, { approvalService: approvals });
   try {
@@ -157,9 +155,9 @@ test("follow 与持久历史交付相同的原始操作和审批事件", async (
   const follow = followSession({ get: () => agent, onLoaded: () => () => {} }, async () => undefined, "s", abort.signal);
   try {
     await follow.next();
-    session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-    session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
-    const operation = session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "v1", validatedArgs: { x: 1 } } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+    await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
+    const operation = await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "v1", validatedArgs: { x: 1 } } });
     await new ApprovalService(null).request(session, operation, "r", abort.signal);
     const live = [];
     for (let i = 0; i < session.seq; i++) {
@@ -189,23 +187,21 @@ test("已提交决定的 HTTP 重发不排空失败的在线尾部", async (t) =
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
-  let committed = 0;
   let fail = false;
-  let failedFlushes = 0;
-  session.bindCheckpoint(async () => {
-    if (fail) { failedFlushes++; throw new Error("tail"); }
-    const events = session.snapshot().events;
-    await handle.append(events.slice(committed));
-    committed = events.length;
+  let failedCommits = 0;
+  session.bindCommitter({
+    async commit(events) {
+      if (fail) { failedCommits++; throw new Error("tail"); }
+      await handle.append(events);
+    },
   });
-  session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-  session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
-  const operation = session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+  await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+  await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
+  const operation = await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
   const service = new ApprovalService(() => Promise.resolve("allowed-once"));
   await service.request(session, operation, "r", new AbortController().signal);
   const asked = session.snapshot().events.find((e) => e.type === "approval/asked");
   assert.ok(asked && asked.type === "approval/asked");
-  session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
   fail = true;
   const app = Fastify();
   const agent = new ReActAgent(session, async () => {}, handle);
@@ -218,9 +214,9 @@ test("已提交决定的 HTTP 重发不排空失败的在线尾部", async (t) =
       assert.equal(response.statusCode, status);
       assert.deepEqual(response.json(), { id: asked.data.id, outcome: "allowed-once" });
     }
-    assert.equal(failedFlushes, 0);
+    assert.equal(failedCommits, 0);
     const restored = new Session(session.header, { seed: { kind: "restore", events: await handle.read(), inheritedEventCount: 0 } });
-    restored.bindCheckpoint(async () => { throw new Error("tail"); });
+    restored.bindCommitter({ async commit() { throw new Error("tail"); } });
     current = new ReActAgent(restored, async () => {}, handle);
     const reopened = await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } });
     assert.equal(reopened.statusCode, 200);
@@ -241,17 +237,16 @@ test("HTTP 不能把仅内存接受的决定当成已提交", async (t) => {
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const handle = await persistence.create(session.header);
   await handle.flush();
-  let committed = 0;
   let fail = false;
-  session.bindCheckpoint(async () => {
-    if (fail) throw new Error("disk");
-    const events = session.snapshot().events;
-    await handle.append(events.slice(committed));
-    committed = events.length;
+  session.bindCommitter({
+    async commit(events) {
+      if (fail) throw new Error("disk");
+      await handle.append(events);
+    },
   });
-  session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-  session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
-  const operation = session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+  await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+  await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
+  const operation = await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
   let ready!: () => void;
   const requested = new Promise<void>((resolve) => { ready = resolve; });
   const service = new ApprovalService(() => { ready(); return new Promise(() => {}); });
@@ -268,8 +263,10 @@ test("HTTP 不能把仅内存接受的决定当成已提交", async (t) => {
     const first = await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } });
     assert.equal(first.statusCode, 500);
     await assert.rejects(waiting);
-    assert.equal((await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } })).statusCode, 500);
+    // Commit-Before-Publish 下决定提交失败后内存无 decided 且 pending 已清理，再次答复返回 409 approval_not_active
+    assert.equal((await app.inject({ method: "POST", url, payload: { outcome: "allowed-once" } })).statusCode, 409);
     assert.equal((await handle.read()).some((e) => e.type === "approval/decided"), false);
+    assert.equal(session.snapshot().events.some((e) => e.type === "approval/decided"), false);
   } finally { await app.close(); await agent.stop(); await handle.close(); await sqlite.close(); }
 });
 
@@ -286,17 +283,16 @@ test("持久读取截点与在线决定竞争时重新核验已提交决定", as
     const session = new Session({ sessionId: "s", createdAt: 0 });
     const handle = await persistence.create(session.header);
     await handle.flush();
-    let committed = 0;
     let fail = false;
-    session.bindCheckpoint(async () => {
-      if (fail) throw new Error("tail");
-      const events = session.snapshot().events;
-      await handle.append(events.slice(committed));
-      committed = events.length;
+    session.bindCommitter({
+      async commit(events) {
+        if (fail) throw new Error("tail");
+        await handle.append(events);
+      },
     });
-    session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
-    session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
-    const operation = session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
+    await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "c", name: "t", arguments: "{}" } });
+    const operation = await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "c", operationId: "o", toolName: "t", toolVersion: "1", validatedArgs: {} } });
     let reply!: (value: "allowed-once") => void;
     let requested!: () => void;
     const channelStarted = new Promise<void>((resolve) => { requested = resolve; });
@@ -331,7 +327,7 @@ test("持久读取截点与在线决定竞争时重新核验已提交决定", as
       await readCaptured;
       reply("allowed-once");
       assert.equal(await waiting, "allowed-once");
-      session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+      await session.commit({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
       fail = true;
       release();
       const response = await pending;

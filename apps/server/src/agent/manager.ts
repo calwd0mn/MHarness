@@ -179,9 +179,6 @@ export class AgentManager {
   }
   #bindWriter(handle: SessionHandle, agent: ReActAgent, initialCommit = false): void {
     handle.bind(agent.session, {
-      onError: (error) => {
-        console.error("会话后台写入失败", error);
-      },
       ...(this.#projectionStore ? { projectionStore: this.#projectionStore } : {}),
       ...(this.#onProjectionError ? { onProjectionError: this.#onProjectionError } : {}),
       initialCommit,

@@ -123,21 +123,21 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
       turn: 1, requestId: "r1", id: "u1", role: "user", source: { kind: "user" },
       content: [{ type: "text", text: "原文" }],
     } });
+    await handle.append(session.snapshot().events);
     let config = { provider: "mock", model: "m", params: { temperature: 0.2, stop: ["结束"] } };
     let prompt = "系统一";
     let tools: { name: string; inputSchema: Record<string, unknown> }[] = [{ name: "lookup", inputSchema: { type: "object" } }];
-    let persisted = 0;
-    let firstCheckpoint = true;
-    session.bindCheckpoint(async () => {
-      if (firstCheckpoint) {
-        config.params.temperature = 0.4;
-        tools[0]!.inputSchema.type = "string";
-        firstCheckpoint = false;
-      }
-      const events = session.snapshot().events.slice(persisted);
-      await handle.append(events);
-      persisted += events.length;
-      await handle.flush();
+    let firstCommit = true;
+    session.bindCommitter({
+      async commit(events) {
+        if (firstCommit) {
+          config.params.temperature = 0.4;
+          tools[0]!.inputSchema.type = "string";
+          firstCommit = false;
+        }
+        await handle.append(events);
+        await handle.flush();
+      },
     });
     const drive = createModelTurnDriver({ runtime, config: () => config, systemPrompt: () => prompt, tools: () => tools });
     const run = (turn: number) => drive({
@@ -152,14 +152,14 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     assert.equal(headerCount, 2);
     await run(3);
     assert.equal(session.snapshot().events.filter((event) => event.type === "request/header").length, headerCount);
-    session.append({ type: "user/message", surfaceOp: { op: "replace", start: 0, end: 0 }, sourceEventSeqs: [0], data: {
+    await session.commit({ type: "user/message", surfaceOp: { op: "replace", start: 0, end: 0 }, sourceEventSeqs: [0], data: {
       id: "summary", role: "user", source: { kind: "compact", compactionId: "c1" },
       content: [{ type: "text", text: "摘要" }],
     } });
     await run(4);
     const summary = session.snapshot().events.find((event) => event.type === "user/message" && event.data.id === "summary");
     assert.ok(summary);
-    session.append({ type: "user/message", surfaceOp: { op: "replace", start: summary.seq, end: summary.seq }, sourceEventSeqs: [summary.seq], data: {
+    await session.commit({ type: "user/message", surfaceOp: { op: "replace", start: summary.seq, end: summary.seq }, sourceEventSeqs: [summary.seq], data: {
       id: "summary2", role: "user", source: { kind: "compact", compactionId: "c2" },
       content: [{ type: "text", text: "新摘要" }],
     } });
@@ -167,7 +167,6 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     prompt = "系统二";
     tools = [{ name: "search", inputSchema: { type: "object", properties: { q: { type: "string" } } } }];
     await run(5);
-    await session.flush();
     await handle.close();
     await db.close();
 
@@ -180,7 +179,6 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     resumedHandle.bind(resumed);
     await drive({ session: resumed, turn: 6, step: 1, signal: new AbortController().signal,
       publish: () => {} });
-    await resumed.flush();
     await resumedHandle.close();
     const read = await store.open("s", "read");
     assert.ok(read);
@@ -238,16 +236,15 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
     await handle.flush();
     const session = new Session(handle.header);
     handle.bind(session);
-    session.append({ type: "turn/start", data: { turn: 1 } });
-    session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-    session.append({ type: "user/message", surfaceOp: "append", data: {
+    await session.commit({ type: "turn/start", data: { turn: 1 } });
+    await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+    await session.commit({ type: "user/message", surfaceOp: "append", data: {
       turn: 1, requestId: "r", id: "u", role: "user", source: { kind: "user" },
       content: [{ type: "text", text: "待处理" }],
     } });
-    session.append({ type: "request/header", data: {
+    await session.commit({ type: "request/header", data: {
       reason: "initial", header: { config: { provider: "mock", model: "m" }, system: "系统" },
     } });
-    await session.flush();
     process.exit(0);
   `;
   await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", crash, path]);
@@ -274,7 +271,7 @@ test("模型调用前已提交的未闭合范围在重开时修复且不续跑",
 });
 
 
-test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次", async () => {
+test("SQLite 写入失败阻止模型并提交错误终态，内存与数据库保持一致", async () => {
   const dir = await mkdtemp(join(tmpdir(), "model-fault-"));
   const path = join(dir, "sessions.sqlite");
   const sqlite = await openTestSqlite(path);
@@ -283,7 +280,7 @@ test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次"
   await handle.flush();
   await handle.close();
   const db = new DatabaseSync(path);
-  db.exec("CREATE TRIGGER reject_events BEFORE INSERT ON mh_events BEGIN SELECT RAISE(ABORT, 'private storage detail'); END");
+  db.exec("CREATE TRIGGER reject_step_start BEFORE INSERT ON mh_events WHEN NEW.event_json LIKE '%\"step/start\"%' BEGIN SELECT RAISE(ABORT, 'private storage detail'); END");
   let calls = 0;
   const runtime = new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) });
   const manager = new AgentManager(store, createModelTurnDriver({ runtime, config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "系统" }));
@@ -299,18 +296,17 @@ test("SQLite 写入失败阻止模型并保留终态，修复后排空原批次"
     await agent.waitForIdle();
     assert.equal(calls, 0);
     assert.deepEqual(notices, ["本轮执行失败"]);
+    assert.equal(agent.session.snapshot().events.some((event) => event.type === "step/start"), false);
     const ends = agent.session.snapshot().events.filter((event) => event.type === "turn/end");
     assert.equal(ends.length, 1);
     assert.deepEqual(ends[0]?.data.reason, { kind: "error", error: { code: "ERR_SQLITE_ERROR", message: "本轮执行失败" } });
-    db.exec("DROP TRIGGER reject_events");
-    await agent.session.flush();
     const read = await store.open("s", "read");
     assert.ok(read);
     assert.deepEqual(await read.read(), agent.session.snapshot().events);
     await read.close();
     assert.equal(calls, 0);
   } finally {
-    db.exec("DROP TRIGGER IF EXISTS reject_events");
+    db.exec("DROP TRIGGER IF EXISTS reject_step_start");
     db.close();
     await manager.close();
     await sqlite.close();
@@ -475,7 +471,7 @@ test("同一步超限重试的两个 SQLite 前缀分别重建实际请求", asy
   const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: adapter }), config: () => ({ provider: "mock", model: "m", params: { temperature: 0.4 } }), systemPrompt: () => "系统", tools: () => [{ name: "t", inputSchema: { type: "object" } }],
     recoverOverflow: async ({ session }) => {
       const user = session.snapshot().events.find((event) => event.type === "user/message"); assert.ok(user);
-      session.append({ type: "user/message", surfaceOp: { op: "replace", start: user.seq, end: user.seq }, sourceEventSeqs: [user.seq], data: { id: "summary", role: "user", source: { kind: "compact", compactionId: "c" }, content: [{ type: "text", text: "摘要" }] } });
+      await session.commit({ type: "user/message", surfaceOp: { op: "replace", start: user.seq, end: user.seq }, sourceEventSeqs: [user.seq], data: { id: "summary", role: "user", source: { kind: "compact", compactionId: "c" }, content: [{ type: "text", text: "摘要" }] } });
       return true;
     },
   });
@@ -483,7 +479,7 @@ test("同一步超限重试的两个 SQLite 前缀分别重建实际请求", asy
     const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
     const manager = new AgentManager(store, driver); const commands = new SessionCommandController(manager);
     await commands.prompt({ sessionId: "s", requestId: "r", content: [{ type: "text", text: "原文" }] });
-    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle(); await agent.session.flush(); await manager.close(); await db.close();
+    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle(); await manager.close(); await db.close();
     db = await openTestSqlite(path); store = db.persistence; const read = await store.open("s", "read"); assert.ok(read); const events = await read.read();
     const settlements = events.filter((event) => event.type === "assistant/attempt" || event.type === "assistant/message"); assert.equal(settlements.length, 2);
     for (const [index, settlement] of settlements.entries()) {

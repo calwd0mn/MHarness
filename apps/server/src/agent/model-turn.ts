@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import type { Session } from "@mharness/session/server";
 import { LlmError } from "../model/adapter.ts";
 import type {
-
   LlmFinishReason,
   ModelTool,
 } from "../model/adapter.ts";
@@ -22,7 +21,7 @@ export type ExecutionNotice = AssistantStreamFrame | { type: "agent/error"; turn
 
 /** 一次已受理 Turn 的运行上下文。publish 同步交付实时通知。 */
 export type ModelTurnContext = {
-  /** 已接受本轮输入并绑定持久化检查点的会话。 */
+  /** 已接受本轮输入的会话。 */
   session: Session;
   /** 会话内从 1 开始的轮次。 */
   turn: number;
@@ -71,14 +70,14 @@ type Content = (
 )[];
 
 /**
- * 创建有限步数的 Turn 驱动，检查点成功后启动模型并结算每个 Step。
- * 未配置工具注册表时工具调用追加 TOOL_NOT_STARTED 并以 blocked 结束；耗尽步数时不再派发。
+ * 创建有限步数的 Turn 驱动，每条结构化事件经 Commit-Before-Publish 落盘后再推进模型或工具执行。
+ * 未配置工具注册表时工具调用提交 TOOL_NOT_STARTED 并以 blocked 结束；耗尽步数时不再派发。
  * 已完成批次中的成功结束意向使 Turn 以 completed 结束，不再请求模型续答。
  * 副作用或未知工具超时以及只读超时预算耗尽时以对应错误码结束；只读预算跨 Step 累计，每轮重置。
  * 已取消时不进入下一步；否则先固定模型配置并等待 preStep 后开步。
- * 每次请求在检查点后重新检查取消；检查点失败优先于同时发生的取消。
- * 超限恢复回调等待失败 Attempt 落盘后才可运行，获准后在原 Step 重建请求并再次检查点。
- * 压缩或修剪持久化检查点失败时 fail-closed 发出 agent/error 并关闭已打开的 Step 和 Turn，不再发起后续模型或工具调用。
+ * 每次请求在 `step/start` 与 `request/header` 提交后重新检查取消；存储提交失败优先于同时发生的取消。
+ * 超限恢复回调在失败 Attempt 落盘后运行，获准后在原 Step 重建请求并重试。
+ * 压缩或修剪持久化提交失败时 fail-closed 发出 agent/error 并关闭已打开的 Step 和 Turn，不再发起后续模型或工具调用。
  * @param options - Runtime、每步配置及可选等待和恢复回调。
  * @returns 可注入 Agent 的异步驱动；取消信号传给等待点、模型请求和工具批次。
  * @throws 步数或只读超时上限不是正安全整数时抛出 RangeError。
@@ -118,9 +117,18 @@ export function createModelTurnDriver(
         let stepOpen = false;
         let storageCode = "UNKNOWN";
         let storageFailed = false;
+        let errorPublished = false;
         const storageFailure = (error: unknown) => {
           storageFailed = true;
           if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && (error.code === "ERR_SQLITE_ERROR" || /^SQLITE_[A-Z0-9_]{1,40}$/.test(error.code))) storageCode = error.code;
+        };
+        const commitEvent = async <T>(operation: () => Promise<T>): Promise<T> => {
+          try {
+            return await operation();
+          } catch (error) {
+            storageFailure(error);
+            throw error;
+          }
         };
         try {
           const fixed = prepareRequest.snapshot();
@@ -143,19 +151,13 @@ export function createModelTurnDriver(
             throw error;
           }
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
-          session.append({ type: "step/start", data: { turn, step } });
+          await commitEvent(() => session.commit({ type: "step/start", data: { turn, step } }));
           stepOpen = true;
           let overflowRetries = 0;
           while (true) {
-            const { prepared, input } = prepareRequest(session, false, fixed);
-            try {
-              await session.flush();
-            } catch (error) {
-              storageFailure(error);
-              throw error;
-            }
+            const { prepared, input } = await prepareRequest(session, false, fixed, storageFailure);
             if (signal.aborted) {
-              session.append({
+              await commitEvent(() => session.commit({
                 type: "assistant/attempt",
                 data: {
                   turn,
@@ -165,7 +167,7 @@ export function createModelTurnDriver(
                   stream: [],
                   includeInModelContext: false,
                 },
-              });
+              }));
               turnReason = { kind: "aborted", reason: "user" };
               return;
             }
@@ -176,10 +178,10 @@ export function createModelTurnDriver(
               } catch {
                 // 释放失败不能把已经确认的取消改写成模型失败。
               }
-              session.append({
+              await commitEvent(() => session.commit({
                 type: "assistant/attempt",
                 data: { turn, step, outcome: "cancelled", reason: "aborted", stream: [], includeInModelContext: false },
-              });
+              }));
               turnReason = { kind: "aborted", reason: "user" };
               return;
             }
@@ -209,7 +211,7 @@ export function createModelTurnDriver(
             };
             if (finish.kind === "stop" || finish.kind === "tool-calls") {
               turnReason = { kind: finish.kind === "tool-calls" ? "blocked" : "completed" };
-              event = attempt.commit(() => session.append({
+              event = await attempt.commit(() => commitEvent(() => session.commit({
                 type: "assistant/message",
                 surfaceOp: "append",
                 data: {
@@ -226,7 +228,7 @@ export function createModelTurnDriver(
                   ...(usage ? { usage } : {}),
                   includeInModelContext: true,
                 },
-              }));
+              })));
             } else {
               const outcome =
                 finish.kind === "aborted"
@@ -240,7 +242,7 @@ export function createModelTurnDriver(
                   : finish.kind === "error"
                     ? finish.failure
                     : "aborted";
-              event = attempt.commit(() => session.append({
+              event = await attempt.commit(() => commitEvent(() => session.commit({
                 type: "assistant/attempt",
                 data: {
                   turn,
@@ -251,7 +253,7 @@ export function createModelTurnDriver(
                   ...(outcome !== "failed" && text ? { text } : {}),
                   includeInModelContext: false,
                 },
-              }));
+              })));
               turnReason =
                 finish.kind === "aborted"
                   ? { kind: "aborted", reason: "user" }
@@ -265,12 +267,6 @@ export function createModelTurnDriver(
               finish.kind === "error" && finish.failure.code === "CONTEXT_WINDOW_EXCEEDED" && options.recoverOverflow) {
               attempt.abandon();
               attempt = undefined;
-              try {
-                await session.flush();
-              } catch (error) {
-                storageFailure(error);
-                throw error;
-              }
               if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
               let approved = false;
               try {
@@ -291,20 +287,8 @@ export function createModelTurnDriver(
             if (event.type === "assistant/message" && calls.length) {
               const toolCalls = content.filter((part): part is Extract<Content[number], { type: "tool-call" }> => part.type === "tool-call");
               const canDispatch = finish.kind === "tool-calls" && options.toolRegistry && count + 1 < maxSteps && !signal.aborted;
-              const checkpoint = async () => {
-                try { await session.flush(); }
-                catch (error) {
-                  storageFailure(error);
-                  throw error;
-                }
-              };
               if (canDispatch) {
-                try { await checkpoint(); }
-                catch (error) {
-                  for (const call of toolCalls) appendToolResult(session, { turn, step, callId: call.id, messageId: randomUUID() }, { isError: true, error: { message: "工具尚未派发", info: { name: "ToolError", code: "TOOL_NOT_STARTED" } }, content: [{ type: "text", text: "工具尚未派发" }] });
-                  throw error;
-                }
-                const batch = await runToolBatch(session, options.toolRegistry!, approvals, { turn, step }, toolCalls, signal, checkpoint, storageFailure, timeoutBudget);
+                const batch = await runToolBatch(session, options.toolRegistry!, approvals, { turn, step }, toolCalls, signal, storageFailure, timeoutBudget);
                 if (batch.kind === "completed") {
                   if (batch.concludeTurn) turnReason = { kind: "completed" };
                   else continued = true;
@@ -317,7 +301,14 @@ export function createModelTurnDriver(
               } else {
                 const message = signal.aborted ? "用户取消，工具未执行。" : "工具尚未派发";
                 const code = signal.aborted ? "ABORTED_BEFORE_DISPATCH" : "TOOL_NOT_STARTED";
-                for (const call of toolCalls) appendToolResult(session, { turn, step, callId: call.id, messageId: randomUUID() }, { isError: true, error: { message, info: { name: "ToolError", code } }, content: [{ type: "text", text: message }] });
+                try {
+                  for (const call of toolCalls) {
+                    await appendToolResult(session, { turn, step, callId: call.id, messageId: randomUUID() }, { isError: true, error: { message, info: { name: "ToolError", code } }, content: [{ type: "text", text: message }] });
+                  }
+                } catch (error) {
+                  storageFailure(error);
+                  throw error;
+                }
                 if (signal.aborted) turnReason = { kind: "aborted", reason: "user" };
                 else if (options.toolRegistry && count + 1 >= maxSteps && finish.kind === "tool-calls") turnReason = { kind: "error", error: { code: "MAX_STEPS", message: "模型步数预算已耗尽" } };
               }
@@ -332,31 +323,36 @@ export function createModelTurnDriver(
               kind: "error",
               error: { code: storageCode, message: "本轮执行失败" },
             };
+            errorPublished = true;
             publish({ type: "agent/error", turn, message: "本轮执行失败" });
           }
         } finally {
           attempt?.abandon();
-          if (stepOpen) session.append({ type: "step/end", data: { turn, step } });
+          if (stepOpen) {
+            try {
+              await session.commit({ type: "step/end", data: { turn, step } });
+            } catch (error) {
+              continued = false;
+              if (!errorPublished) {
+                storageFailure(error);
+                turnReason = {
+                  kind: "error",
+                  error: { code: storageCode, message: "本轮执行失败" },
+                };
+                errorPublished = true;
+                publish({ type: "agent/error", turn, message: "本轮执行失败" });
+              }
+            }
+          }
         }
         if (!continued) break;
-        try {
-          await session.flush();
-        } catch (error) {
-          storageFailure(error);
-          turnReason = {
-            kind: "error",
-            error: { code: storageCode, message: "本轮执行失败" },
-          };
-          publish({ type: "agent/error", turn, message: "本轮执行失败" });
-          break;
-        }
         if (signal.aborted) {
           turnReason = { kind: "aborted", reason: "user" };
           break;
         }
       }
     } finally {
-      session.append({ type: "turn/end", data: { turn, reason: turnReason } });
+      await session.commit({ type: "turn/end", data: { turn, reason: turnReason } });
     }
   };
 }

@@ -80,9 +80,9 @@ test("两个真实连接按序接收创建、运行、活动、错误和空闲�
     now += 100;
     const prompt = await fetch(`${base}/api/sessions/${sessionId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: "r", content: [{ type: "text", text: "hello" }] }) });
     assert.equal(prompt.status, 202); await reached;
-    assert.deepEqual(await both(), { type: "api-session/status", sessionId, running: true, revision: 2 });
-    assert.deepEqual(await both(), { type: "api-session/updated", sessionId, blank: false, seq: 0, revision: 3 });
-    assert.deepEqual(await both(), { type: "api-session/activity", sessionId, updatedAt: now, revision: 4 });
+    assert.deepEqual(await both(), { type: "api-session/updated", sessionId, blank: false, seq: 0, revision: 2 });
+    assert.deepEqual(await both(), { type: "api-session/activity", sessionId, updatedAt: now, revision: 3 });
+    assert.deepEqual(await both(), { type: "api-session/status", sessionId, running: true, revision: 4 });
     assert.deepEqual(await both(), { type: "api-session/error", sessionId, message: "公开错误" });
     finish(); assert.deepEqual(await both(), { type: "api-session/status", sessionId, running: false, revision: 5 });
 

@@ -12,7 +12,6 @@ import { AgentManager } from "./manager.ts";
 import { createModelTurnDriver } from "./model-turn.ts";
 import { followSession } from "../session/follow.ts";
 import { type RunTurn } from "./react-agent.ts";
-import { SessionWriter } from "../../../../packages/session/src/writer.ts";
 import { openTestSqlite } from "../test-support/sqlite.ts";
 
 const summaryInput = { systemPrompt: "摘要", messages: [], tools: [] } as const;
@@ -34,32 +33,25 @@ function deferred<TResult>() {
   return { promise, resolve, reject };
 }
 
-for (const stage of ["checkpoint", "port"] as const) {
-  test(`真实写入器的 ${stage} 错误携带已接受 start 的身份且不调用模型`, async () => {
-    const session = new Session({ sessionId: stage, createdAt: 1 });
-    const fault = new Error(stage);
-    let calls = 0;
-    const persisted: ReturnType<Session["snapshot"]>["events"][number][] = [];
-    const writer = new SessionWriter(session, {
-      append: async events => {
-        if (stage === "port") throw fault;
-        persisted.push(...events);
-      },
-      read: async () => persisted,
-      flush: async () => { if (stage === "checkpoint") throw fault; },
-    });
-    const result = await runCompactionAttempt(
-      { session, turn: null, signal: new AbortController().signal },
-      () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
-    );
-    assert.equal(result.status, "start-not-confirmed");
-    assert.equal(result.error, fault);
-    assert.equal(calls, 0);
-    assert.equal(session.seq, 1);
-    assert.deepEqual(session.snapshot().events[0]?.data, result.attempt);
-    await assert.rejects(writer.close(), (error: unknown) => error === fault);
+test("底层提交失败时 compaction/start 返回 start-not-confirmed、内存零污染且不调用模型", async () => {
+  const session = new Session({ sessionId: "start-fail", createdAt: 1 });
+  const fault = new Error("commit failed");
+  let calls = 0;
+  session.bindCommitter({
+    async commit() {
+      throw fault;
+    },
   });
-}
+  const result = await runCompactionAttempt(
+    { session, turn: null, signal: new AbortController().signal },
+    () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
+  );
+  assert.equal(result.status, "start-not-confirmed");
+  assert.equal(result.error, fault);
+  assert.equal(calls, 0);
+  assert.equal(session.seq, 0);
+  assert.deepEqual(session.snapshot().events, []);
+});
 
 async function persistedAgent(testContext: TestContext, runTurn: RunTurn) {
   const dir = await mkdtemp(join(tmpdir(), "compact-agent-"));
@@ -148,10 +140,9 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
           assert.equal(result.status, "generated");
           assert.deepEqual(result.value.finishReason, { kind: "stop" });
         }
-        context.session.appendBatch((firstSeq) => cancel
+        await context.session.commitBatch((firstSeq) => cancel
           ? [{ type: "compaction/end", data: { ...result.attempt, status: "cancelled", reason: "user" } }]
           : batch(firstSeq, result.attempt, { start: 1, end: 1 }));
-        await context.session.flush();
       };
       const { path, manager, agent, read } = await persistedAgent(testContext, createModelTurnDriver({
         runtime, config: () => ({ provider: "business", model: "m" }), systemPrompt: () => "业务",
@@ -167,9 +158,9 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
       let startCommitChecked = false;
       const exec = DatabaseSync.prototype.exec;
       const monitor = testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
-        if (sql === "COMMIT" && this.isTransaction && observed.includes("compaction/start") && readCount() === 3) {
+        if (sql === "COMMIT" && this.isTransaction && readCount() === expectedStart) {
           startCommitChecked = true;
-          assert.equal(agent.session.seq, expectedStart + 1);
+          assert.equal(agent.session.seq, expectedStart);
           assert.equal(summaryCalls, 0);
         }
         exec.call(this, sql);
@@ -178,7 +169,7 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
       try {
         assert.equal(followFrame(await follow.next()).type, "snapshot");
         if (inTurn) {
-          agent.prompt(request);
+          await agent.prompt(request);
           operation = agent.waitForIdle();
         } else {
           operation = agent.runMaintenance((signal) => summarize({
@@ -212,8 +203,8 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         } finally { await reconnect.return(undefined); }
         await follow.return(undefined);
         assert.equal(signal.aborted, false);
-        assert.deepEqual(agent.prompt(inTurn ? request : prompt("old")), { accepted: true });
-        assert.throws(() => agent.prompt(prompt("busy")), { code: "agent_busy" });
+        assert.deepEqual(await agent.prompt(inTurn ? request : prompt("old")), { accepted: true });
+        await assert.rejects(agent.prompt(prompt("busy")), { code: "agent_busy" });
         await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_busy" });
         if (cancel) { agent.cancel(); await abort.promise; }
         modelGate.resolve();
@@ -226,7 +217,6 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         assert.equal(businessCalls, 0);
         settlementGate.resolve();
         await operation;
-        await agent.session.flush();
         assert.equal(agent.state, "idle");
         assert.equal(summaryCalls, 1);
         const events = (await read())?.records.map(({ event }) => event);
@@ -254,10 +244,10 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
   }
 }
 
-test("同步捕获后写入 start，确认后 Adapter 仅使用已捕获值", async () => {
+test("同步捕获后提交 start，确认后 Adapter 仅使用已捕获值", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
   const commit = deferred<void>();
-  session.bindCheckpoint(async () => { await commit.promise; });
+  session.bindCommitter({ async commit() { await commit.promise; } });
   let system = "captured";
   let captures = 0;
   let atCaptureMicrotask: number | undefined;
@@ -282,7 +272,8 @@ test("同步捕获后写入 start，确认后 Adapter 仅使用已捕获值", as
   try {
     await Promise.resolve();
     assert.equal(system, "changed");
-    assert.equal(atCaptureMicrotask, 1);
+    // Commit-Before-Publish：落盘确认前 session.seq 仍为 0
+    assert.equal(atCaptureMicrotask, 0);
     assert.deepEqual(sent, []);
   } finally { commit.resolve(); }
   const result = await operation;
@@ -295,28 +286,27 @@ test("同步捕获后写入 start，确认后 Adapter 仅使用已捕获值", as
   assert.deepEqual(events[0]?.data, result.attempt);
 });
 
-test("无范围、捕获异常和预先取消都不追加 start", async () => {
+test("无范围、捕获异常和预先取消都不提交 start", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
   const controller = new AbortController();
   let captures = 0;
-  let flushes = 0;
+  let commits = 0;
   const failure = new Error("capture failed");
   const context = { session, turn: null, signal: controller.signal };
   const capture = () => {
     captures++;
     return { kind: "no-range" } as const;
   };
-  session.bindCheckpoint(async () => { flushes++; });
+  session.bindCommitter({ async commit() { commits++; } });
   assert.deepEqual(await runCompactionAttempt(context, capture), { status: "no-range" });
   await assert.rejects(runCompactionAttempt(context, () => { throw failure; }), (error) => error === failure);
   controller.abort(failure);
   await assert.rejects(runCompactionAttempt(context, capture), (error) => error === failure);
-  assert.deepEqual({ captures, flushes, events: session.seq }, { captures: 1, flushes: 0, events: 0 });
+  assert.deepEqual({ captures, commits, events: session.seq }, { captures: 1, commits: 0, events: 0 });
 });
 
 test("摘要入口组装模型输出及用量", async () => {
   const session = new Session({ sessionId: "summary-output", createdAt: 1 });
-  session.bindCheckpoint(async () => {});
   let calls = 0;
   const prepared = new LlmRuntime({ mock: { async *generate() {
     calls++;
@@ -339,14 +329,16 @@ test("等待确认期间取消，保留提交的 start 且不启动生成", asyn
   const session = new Session({ sessionId: "s", createdAt: 1 });
   const controller = new AbortController();
   const commit = deferred<void>();
+  const started = deferred<void>();
   let calls = 0;
-  session.bindCheckpoint(async () => { await commit.promise; });
+  session.bindCommitter({ async commit() { started.resolve(); await commit.promise; } });
   const operation = runCompactionAttempt(
     { session, turn: null, signal: controller.signal },
     () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
   );
   try {
-    assert.equal(session.seq, 1);
+    await started.promise;
+    assert.equal(session.seq, 0);
     controller.abort();
   } finally { commit.resolve(); }
   const result = await operation;
@@ -358,7 +350,7 @@ test("等待确认期间取消，保留提交的 start 且不启动生成", asyn
   assert.deepEqual(events[0]?.data, result.attempt);
 });
 
-test("SQLite start 事务回滚时维护退出且不生成摘要，故障恢复后按序自愈落盘", async (testContext) => {
+test("SQLite start 事务回滚时内存零污染、不生成摘要，故障恢复后可正常重试", async (testContext) => {
   const { path, agent, read } = await persistedAgent(testContext, async () => {});
   const prefix = await read();
   const observe: string[] = [];
@@ -376,10 +368,15 @@ test("SQLite start 事务回滚时维护退出且不生成摘要，故障恢复�
     assert.equal(agent.state, "idle");
     assert.equal(calls, 0);
     assert.deepEqual(await read(), prefix);
-    assert.deepEqual(observe, ["compaction/start"]);
-    assert.equal(agent.snapshot().records.length, (prefix?.records.length ?? 0) + 1);
+    assert.deepEqual(observe, []);
+    assert.equal(agent.snapshot().records.length, prefix?.records.length ?? 0);
     db.exec("DROP TRIGGER fail_start");
-    await agent.session.flush();
+    const retry = await agent.runMaintenance((signal) => runCompactionAttempt(
+      { session: agent.session, turn: null, signal },
+      () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { calls++; }) }),
+    ));
+    assert.equal(retry.status, "generated");
+    assert.equal(calls, 1);
     assert.deepEqual(agent.snapshot().records, (await read())?.records);
   } finally {
     db.exec("DROP TRIGGER IF EXISTS fail_start");
@@ -396,8 +393,7 @@ test("维护压缩各自分配身份并在原占用封口", async (testContext) 
       const result = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel() }));
       assert.equal(result.status, "generated");
       assert.equal(agent.state, "maintenance");
-      agent.session.appendBatch((seq) => batch(seq, result.attempt, range));
-      await agent.session.flush();
+      await agent.session.commitBatch((seq) => batch(seq, result.attempt, range));
       return result.attempt;
     });
     assert.ok(identity.compactionId);
@@ -460,8 +456,7 @@ test("手动身份贯穿真实 SQLite 的开始、摘要、checkpoint 和终态"
     assert.equal(persistedBeforeGeneration, true);
     assert.deepEqual(attempt.attempt, { ...identity, turn: null });
     assert.ok(Object.isFrozen(attempt.attempt));
-    agent.session.appendBatch((firstSeq) => batch(firstSeq, attempt.attempt, { start: 1, end: 1 }));
-    await agent.session.flush();
+    await agent.session.commitBatch((firstSeq) => batch(firstSeq, attempt.attempt, { start: 1, end: 1 }));
     return attempt;
   });
   const history = await read();
@@ -486,7 +481,6 @@ test("手动身份贯穿真实 SQLite 的开始、摘要、checkpoint 和终态"
 
 test("手动生成失败保留身份，自动生成省略命令关联，旧日志可重放", async () => {
   const session = new Session({ sessionId: "identity", createdAt: 1 });
-  session.bindCheckpoint(async () => {});
   const controller = new AbortController();
   const signal = controller.signal;
   const context = { session, turn: null, signal };
@@ -501,19 +495,17 @@ test("手动生成失败保留身份，自动生成省略命令关联，旧日�
   assert.notEqual(automatic.attempt.compactionId, "fixed");
   assert.equal(Object.hasOwn(automatic.attempt, "sourceCommandId"), false);
   const old = new Session({ sessionId: "old", createdAt: 1 });
-  old.bindCheckpoint(async () => {});
   prefix(old);
-  old.appendBatch(batch);
-  await old.flush();
+  await old.commitBatch(batch);
   const restored = new Session(old.header, { seed: { kind: "restore", inheritedEventCount: 0, events: old.snapshot().events } });
   assert.deepEqual(restored.snapshot().events, old.snapshot().events);
 });
 
-test("单轨批次同步发布完整事件，协议保留原始事件", async () => {
+test("单轨批次提交后同步发布完整事件，协议保留原始事件", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
-  let checkpoints = 0;
-  session.bindCheckpoint(async () => { checkpoints++; });
   prefix(session);
+  let commits = 0;
+  session.bindCommitter({ async commit() { commits++; } });
   const observed: number[] = [];
   session.on("session/event", (event) => {
     observed.push(event.seq);
@@ -521,10 +513,9 @@ test("单轨批次同步发布完整事件，协议保留原始事件", async ()
     assert.equal(session.deriveMessages().length, 1);
     assert.equal(session.replaceGeneration, 1);
   });
-  session.appendBatch(batch);
+  await session.commitBatch(batch);
   assert.deepEqual(observed, [3, 4, 5]);
-  await session.flush(); await session.flush();
-  assert.equal(checkpoints, 2);
+  assert.equal(commits, 1);
   const records = session.snapshot().events.map((event) => ({ type: "event" as const, event }));
   for (const frame of records) {
     assert.deepEqual(rawSessionEventFrameSchema.parse(frame), frame);
@@ -545,7 +536,7 @@ test("单轨批次同步发布完整事件，协议保留原始事件", async ()
   ]) assert.equal(rawSessionEventFrameSchema.safeParse({ type: "event", event: { ...event, seq: 0, time: 1 } }).success, true);
 });
 
-test("真实 SQLite 单轨批次在失败时整批回滚，恢复后按原 seq 完整落盘", async (testContext) => {
+test("真实 SQLite 单轨批次在失败时整批回滚且内存零污染，恢复后按原 seq 完整落盘", async (testContext) => {
   const dir = await mkdtemp(join(tmpdir(), "compact-sqlite-"));
   const path = join(dir, "db.sqlite");
   const sqlite = await openTestSqlite(path);
@@ -557,19 +548,24 @@ test("真实 SQLite 单轨批次在失败时整批回滚，恢复后按原 seq �
     const handle = await store.create(header);
     await handle.flush();
     const session = new Session(header);
-    handle.bind(session, { onError: () => {} });
-    prefix(session);
-    await session.flush();
+    handle.bind(session);
+    for (const turn of [1, 2]) {
+      await session.commit({ type: "user/message", surfaceOp: "append", data: {
+        id: `u${turn}`, role: "user", turn, requestId: `r${turn}`, source: { kind: "user" }, content: [{ type: "text", text: `消息${turn}` }],
+      } });
+    }
+    await session.commit({ type: "compaction/start", data: { compactionId: "c", turn: null } });
     if (id === "rollback") injection.exec("CREATE TRIGGER fail_compact BEFORE INSERT ON mh_events WHEN NEW.session_id = 'rollback' AND NEW.seq = 4 BEGIN SELECT RAISE(ABORT, 'failure'); END");
-    session.appendBatch(batch);
     if (id === "rollback") {
-      await assert.rejects(session.flush());
+      await assert.rejects(session.commitBatch(batch));
       const duringFailure = await readPersistedSessionHistory(store, id);
       assert.equal(duringFailure?.records.length, 3);
+      assert.equal(session.seq, 3);
+      assert.equal(session.replaceGeneration, 0);
       injection.exec("DROP TRIGGER fail_compact");
-      await session.flush();
+      await session.commitBatch(batch);
     } else {
-      await session.flush();
+      await session.commitBatch(batch);
     }
     await store.flush();
     const history = await readPersistedSessionHistory(store, id);
@@ -583,10 +579,12 @@ test("真实 SQLite 单轨批次在失败时整批回滚，恢复后按原 seq �
 
 test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
   const session = new Session({ sessionId: "s", createdAt: 1 });
-  let flushes = 0;
+  session.append({ type: "turn/start", data: { turn: 1 } });
+  session.append({ type: "user/message", surfaceOp: "append", data: { id: "u", role: "user", turn: 1, requestId: "r", source: { kind: "user" }, content: [{ type: "text", text: "消息" }] } });
+  let commits = 0;
   let summaryCalls = 0;
   let surfaceSeq = 1;
-  session.bindCheckpoint(async () => { flushes++; });
+  session.bindCommitter({ async commit() { commits++; } });
   const driver = createModelTurnDriver({
     runtime: new LlmRuntime({ mock: { async *generate() { yield { type: "finish", reason: { kind: "stop" } }; } } }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
@@ -595,18 +593,15 @@ test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
         const result = await runCompactionAttempt(context, () => ({ kind: "ready", input: summaryInput, model: summaryModel(() => { summaryCalls++; }) }));
         assert.equal(result.status, "generated");
         const range = { start: surfaceSeq, end: surfaceSeq };
-        context.session.appendBatch((seq) => {
+        await context.session.commitBatch((seq) => {
           surfaceSeq = seq + 1;
           return batch(seq, result.attempt, range, `summary-${result.attempt.compactionId}`);
         });
-        await context.session.flush();
       }
     },
   });
-  session.append({ type: "turn/start", data: { turn: 1 } });
-  session.append({ type: "user/message", surfaceOp: "append", data: { id: "u", role: "user", turn: 1, requestId: "r", source: { kind: "user" }, content: [{ type: "text", text: "消息" }] } });
   await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
-  assert.ok(flushes >= 4);
+  assert.ok(commits >= 4);
   assert.equal(summaryCalls, 2);
   const events = session.snapshot().events;
   const starts = events.flatMap((event) => event.type === "compaction/start" ? [event.data] : []);

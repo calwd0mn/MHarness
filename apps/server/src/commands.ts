@@ -42,7 +42,7 @@ export class SessionCommandController {
     });
     return { sessionId };
   }
-  /** 首次提交按需加载 Agent；重发和首次受理均返回确认，不等待执行结束。 */
+  /** 首次提交按需加载 Agent；原子落盘受理或重发命中均返回确认，不等待执行结束。 */
   async prompt(request: PromptRequest & { sessionId: string }): Promise<PromptResponse> {
     const agent = await this.agents.load(request.sessionId);
     return agent.prompt(request);
@@ -75,10 +75,9 @@ export class SessionCommandController {
     }
     return agent.runMaintenance(async signal => {
       const writeDone = async (result: { kind: "success"; text?: string; sourceEventSeq?: number } | { kind: "error"; text: string }) => {
-        session.append({ type: "command/done", data: { commandId, ...result } });
-        await session.flush();
+        await session.commit({ type: "command/done", data: { commandId, ...result } });
       };
-      session.append({ type: "command/run", data: run });
+      await session.commit({ type: "command/run", data: run });
       let result: CompactionSettlementResult;
       try {
         result = await agent.settleCompaction({

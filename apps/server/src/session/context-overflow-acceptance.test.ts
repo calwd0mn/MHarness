@@ -436,33 +436,32 @@ for (const mode of ["attempt-flush", "summary-rollback", "retry-flush"] as const
     const agent = await agents.load(seed.header.sessionId);
     const observed: AgentObservation[] = [];
     agent.onObservation(notice => observed.push(notice));
-    agent.prompt({ requestId: "new", content: [{ type: "text", text: "当前问题" }] });
+    await agent.prompt({ requestId: "new", content: [{ type: "text", text: "当前问题" }] });
     await agent.waitForIdle();
     assert.deepEqual([businessCalls, summaryCalls, recoveryCalls], mode === "attempt-flush" ? [1, 0, 0] : [1, 1, 1]);
     const events = agent.session.snapshot().events;
     const durable = await reader.read();
     const end = events.find(event => event.type === "turn/end" && event.data.turn === 2);
     const attempt = events.find(event => event.type === "assistant/attempt" && event.data.turn === 2);
-    assert.ok(attempt);
-    assert.ok(observed.some(notice => notice.type === "assistant-stream" && notice.frame.type === "end" &&
-      notice.frame.outcome.kind === "committed" && notice.frame.outcome.seq === attempt.seq));
+    if (mode === "attempt-flush") {
+      assert.equal(attempt, undefined);
+      assert.ok(observed.some(notice => notice.type === "assistant-stream" && notice.frame.type === "end" &&
+        notice.frame.outcome.kind === "abandoned"));
+    } else {
+      assert.ok(attempt);
+      assert.ok(observed.some(notice => notice.type === "assistant-stream" && notice.frame.type === "end" &&
+        notice.frame.outcome.kind === "committed" && notice.frame.outcome.seq === attempt.seq));
+    }
     assert.ok(end?.type === "turn/end" && end.data.reason.kind === "error");
     assert.deepEqual(observed.find(notice => notice.type === "agent/error"), { type: "agent/error", turn: 2, message: "本轮执行失败" });
     if (mode === "summary-rollback") {
       assert.ok(fault);
       assert.equal(fault.targetCommits, 1);
     }
-    assert.equal(durable.some(event => event.seq === attempt.seq), mode !== "attempt-flush");
     assert.equal(durable.some(event => event.type === "compaction/summary"), mode === "retry-flush");
     assert.equal(durable.some(event => event.type === "request/header" && event.data.reason === "series"), false);
-
-    if (mode === "summary-rollback") fault?.release();
-    else inject.exec("DROP TRIGGER reject_checkpoint");
-    await agent.session.flush();
-    const recovered = await reader.read();
-    assert.deepEqual(recovered, agent.session.snapshot().events);
-    assert.equal(recovered.filter(event => event.type === "assistant/attempt" && event.data.turn === 2).length, 1);
-    assert.equal(recovered.filter(event => event.type === "turn/end" && event.data.turn === 2).length, 1);
+    assert.deepEqual(durable, events);
+    assert.equal(durable.filter(event => event.type === "turn/end" && event.data.turn === 2).length, 1);
     assert.equal(businessCalls, 1);
   } finally {
     fault?.restore();

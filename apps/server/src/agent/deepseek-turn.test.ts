@@ -28,7 +28,7 @@ test("DeepSeek 异常结束或截断均不派发工具", async () => {
   ];
   for (const scenario of cases) {
     const session = new Session({ sessionId: scenario.name, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
+    session.bindCommitter({ async commit() {} });
     let executions = 0;
     const registry = new ToolRegistry();
     registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({}), timeoutMs: 1000,
@@ -57,7 +57,7 @@ test("DeepSeek 请求失败在 Turn 持久结算且不重发或派发工具", as
   ];
   for (const scenario of cases) {
     const session = new Session({ sessionId: scenario.name, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
+    session.bindCommitter({ async commit() {} });
     let calls = 0;
     let executions = 0;
     const registry = new ToolRegistry();
@@ -85,7 +85,7 @@ test("DeepSeek 请求超时或取消在 Turn 保留不同结算", async (context
   context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   for (const mode of ["timeout", "abort"] as const) {
     const session = new Session({ sessionId: mode, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
+    session.bindCommitter({ async commit() {} });
     const upstream = new AbortController();
     let calls = 0;
     let started!: () => void;
@@ -109,7 +109,7 @@ test("DeepSeek 请求超时或取消在 Turn 保留不同结算", async (context
 });
 
 test("DeepSeek 每步固定凭据与路由并保留推理和工具配对", async () => {
-  const session = new Session({ sessionId: "credentials", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "credentials", createdAt: 0 });
   let key = "fake-old-key"; let model = "deepseek-v4-pro"; let release!: () => void; let entered!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; }); const waiting = new Promise<void>((resolve) => { entered = resolve; });
   const auth: string[] = []; const bodies: { model: string; messages: { role: string; reasoning_content?: string; tool_call_id?: string }[] }[] = [];

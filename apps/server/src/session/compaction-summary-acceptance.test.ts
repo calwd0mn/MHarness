@@ -74,34 +74,33 @@ async function fixture(runTurn: RunTurn = async () => {}) {
   const handle = await store.create(session.header);
   await handle.flush();
   const agent = new ReActAgent(session, runTurn, handle);
-  handle.bind(session, { onError: () => {} });
+  handle.bind(session);
   const observerSqlite = await openTestSqlite(path, { readOnly: true });
   const observer = observerSqlite.persistence;
   const reader = await observer.open("summary", "read");
   assert.ok(reader);
-  session.append({ type: "turn/start", data: { turn: 1 } });
-  session.append({ type: "user/message", surfaceOp: "append", data: { id: "old-user", role: "user", turn: 1, requestId: "old", source: { kind: "user" }, content: [{ type: "text", text: "旧任务内容".repeat(4000) }] } });
-  session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-  const declaration = session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "call-message", role: "assistant", source: { provider: "mock", model: "business" }, content: [{ type: "tool-call", id: "call", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
-  const call = session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "call", name: "read", arguments: "{}" } });
-  session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "call", operationId: "operation", toolName: "read", toolVersion: "1", validatedArgs: {} } });
-  session.append({ type: "approval/asked", data: { id: "approval", operationId: "operation", toolName: "read", callId: "call", reason: "policy" } });
-  session.append({ type: "approval/decided", data: { id: "approval", outcome: "allowed-once" } });
-  const original = session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [call.seq], data: { turn: 1, step: 1, operationId: "operation", message: { id: "result", role: "user", source: { kind: "tool", callId: "call" }, content: [{ type: "tool-result", toolCallId: "call", isError: false, content: ["ORIGINAL_PRIVATE_RESULT".repeat(200)] }] } } });
-  session.append({ type: "step/end", data: { turn: 1, step: 1 } });
-  session.append({ type: "step/start", data: { turn: 1, step: 2 } });
-  const assistant = session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 2, message: { id: "answer", role: "assistant", source: { provider: "mock", model: "business" }, content: [{ type: "text", text: "旧轮次结论" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
-  session.append({ type: "step/end", data: { turn: 1, step: 2 } });
-  session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  session.append({ type: "turn/start", data: { turn: 2 } });
-  const tail = session.append({ type: "user/message", surfaceOp: "append", data: { id: "tail", role: "user", turn: 2, requestId: "tail", source: { kind: "user" }, content: [{ type: "text", text: "RETAINED_TAIL" }] } });
-  session.append({ type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
+  await session.commit({ type: "turn/start", data: { turn: 1 } });
+  await session.commit({ type: "user/message", surfaceOp: "append", data: { id: "old-user", role: "user", turn: 1, requestId: "old", source: { kind: "user" }, content: [{ type: "text", text: "旧任务内容".repeat(4000) }] } });
+  await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+  const declaration = await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "call-message", role: "assistant", source: { provider: "mock", model: "business" }, content: [{ type: "tool-call", id: "call", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
+  const call = await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "call", name: "read", arguments: "{}" } });
+  await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "call", operationId: "operation", toolName: "read", toolVersion: "1", validatedArgs: {} } });
+  await session.commit({ type: "approval/asked", data: { id: "approval", operationId: "operation", toolName: "read", callId: "call", reason: "policy" } });
+  await session.commit({ type: "approval/decided", data: { id: "approval", outcome: "allowed-once" } });
+  const original = await session.commit({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [call.seq], data: { turn: 1, step: 1, operationId: "operation", message: { id: "result", role: "user", source: { kind: "tool", callId: "call" }, content: [{ type: "tool-result", toolCallId: "call", isError: false, content: ["ORIGINAL_PRIVATE_RESULT".repeat(200)] }] } } });
+  await session.commit({ type: "step/end", data: { turn: 1, step: 1 } });
+  await session.commit({ type: "step/start", data: { turn: 1, step: 2 } });
+  const assistant = await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 2, message: { id: "answer", role: "assistant", source: { provider: "mock", model: "business" }, content: [{ type: "text", text: "旧轮次结论" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
+  await session.commit({ type: "step/end", data: { turn: 1, step: 2 } });
+  await session.commit({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+  await session.commit({ type: "turn/start", data: { turn: 2 } });
+  const tail = await session.commit({ type: "user/message", surfaceOp: "append", data: { id: "tail", role: "user", turn: 2, requestId: "tail", source: { kind: "user" }, content: [{ type: "text", text: "RETAINED_TAIL" }] } });
+  await session.commit({ type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
   const context = { session };
-  session.appendBatch(() => [
+  await session.commitBatch(() => [
     { type: "compaction/prune", data: { shadowedSeq: original.seq, beforeTokens: 1000 } },
     { type: "tool/result", surfaceOp: { op: "replace", start: original.seq, end: original.seq }, sourceEventSeqs: [original.seq], data: { ...original.data, message: { ...original.data.message, content: [{ type: "tool-result", toolCallId: "call", isError: false, content: ["PRUNED_RESULT"] }] } } },
   ]);
-  await session.flush();
   const persisted = await reader.read();
   assert.deepEqual(persisted, session.snapshot().events);
   const replacement = session.deriveSurfaceNodes().find((node) => node.type === "tool/result");
@@ -171,8 +170,7 @@ for (const kind of ["manual", "turn"] as const) test(`SQLite 摘要身份与用�
   registerSessionRoutes(app, "/api/sessions", f.observer, { prompt: async () => ({ accepted: true }), cancel: async () => ({ accept: true }) }, { get: () => f.agent, onLoaded: () => () => {} }, () => new SessionDirectory());
   try {
     if (kind === "manual") {
-      f.session.append({ type: "command/run", data: { commandId: "command-fixed", name: "compact", source: { kind: "user" } } });
-      await f.session.flush();
+      await f.session.commit({ type: "command/run", data: { commandId: "command-fixed", name: "compact", source: { kind: "user" } } });
     }
     const runtime = new LlmRuntime({ mock: { async *generate() {
       assert.equal(f.agent.state, kind === "manual" ? "maintenance" : "running");
@@ -192,7 +190,7 @@ for (const kind of ["manual", "turn"] as const) test(`SQLite 摘要身份与用�
       work = f.agent.runMaintenance((signal) => commitCompactionSummary({ ...f.context, signal, turn: null, identity: { compactionId: "compact-fixed", sourceCommandId: "command-fixed" } }, options));
     } else {
       run = async (signal, turn) => { resolveDone(await commitCompactionSummary({ ...f.context, signal, turn }, options)); };
-      f.agent.prompt({ requestId: "turn-request", content: [{ type: "text", text: "新轮次" }] });
+      await f.agent.prompt({ requestId: "turn-request", content: [{ type: "text", text: "新轮次" }] });
       work = done;
     }
     const result = await bounded(work, t.signal);
@@ -280,8 +278,9 @@ for (const mode of ["成功", "回滚"] as const) test(`SQLite 摘要批次的�
         const visible = prepare.call(sqlObserver, "SELECT event_json FROM mh_events WHERE session_id=? ORDER BY seq").all("summary");
         assert.equal(visible.length, f.persisted.length + 1);
         assert.equal(JSON.parse(String(visible.at(-1)?.event_json)).type, "compaction/start");
-        assert.equal(f.session.snapshot().events.at(-1)?.type, "compaction/end");
-        assert.equal(f.session.replaceGeneration, generation + 1);
+        // Commit-Before-Publish：SQLite COMMIT 尚未完成前，内存快照与 replaceGeneration 均未推进
+        assert.equal(f.session.snapshot().events.at(-1)?.type, "compaction/start");
+        assert.equal(f.session.replaceGeneration, generation);
         if (mode === "回滚") throw failure;
         execute.call(this, sql);
         return;
@@ -317,13 +316,11 @@ for (const mode of ["成功", "回滚"] as const) test(`SQLite 摘要批次的�
       assert.equal(result.status, "commit-checkpoint-failed");
       assert.equal(result.side, "success");
       assert.equal(result.error, failure);
-      assert.equal(notifications.length, 3);
-      const live = f.session.snapshot().events.slice(-3);
-      for (const event of live) assert.deepEqual(await bounded(first.next(), t.signal), { type: "event", event });
-      assert.equal(f.session.replaceGeneration, generation + 1);
+      // Commit-Before-Publish：成功批次提交回滚后不通知、不推进 replaceGeneration、内存与数据库保持一致
+      assert.equal(notifications.length, 0);
+      assert.equal(f.session.replaceGeneration, generation);
       assert.equal(persisted.length, f.persisted.length + 1);
-      await f.session.flush();
-      assert.deepEqual(await f.reader.read(), f.session.snapshot().events);
+      assert.deepEqual(persisted, f.session.snapshot().events);
       return;
     }
     assert.equal(result.status, "succeeded"); assert.ok(result.status === "succeeded");
@@ -348,8 +345,7 @@ for (const mode of ["成功", "回滚"] as const) test(`SQLite 摘要批次的�
     assert.equal(notifications[0]?.generation, generation + 1);
     assert.deepEqual(notifications[0]?.surface, f.session.deriveSurfaceNodes());
     assert.deepEqual(f.session.deriveSurfaceNodes().map((node) => node.seq), [checkpoint.seq, f.tail.seq]);
-    const sentinel = f.session.append({ type: "turn/start", data: { turn: 3 } });
-    await f.session.flush();
+    const sentinel = await f.session.commit({ type: "turn/start", data: { turn: 3 } });
     const sentinelFrame = await bounded(first.next(), t.signal);
     assert.deepEqual(sentinelFrame, { type: "event", event: sentinel });
     const withSentinel = await f.reader.read();
@@ -368,7 +364,7 @@ for (const mode of ["成功", "回滚"] as const) test(`SQLite 摘要批次的�
     const restored = new Session(f.session.header, { seed: { kind: "restore", events: persisted, inheritedEventCount: 0 } });
     assert.deepEqual(restored.deriveSurfaceNodes(), f.session.deriveSurfaceNodes());
     assert.deepEqual(restored.deriveMessages(), f.session.deriveMessages());
-    const business = preparer(restored, false, fixed);
+    const business = await preparer(restored, false, fixed);
     assert.equal(business.input.systemPrompt, "BUSINESS_SYSTEM");
     assert.deepEqual(business.input.tools, businessTools);
     assert.equal(business.prepared, fixed.prepared);

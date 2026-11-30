@@ -169,27 +169,28 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         const session = new Session(header);
         const handle = await persistence.create(header);
         await handle.flush();
-        handle.bind(session, { writeWindowMs: 5_000 });
-
-        session.append(turnStart(1, 101));
-        session.append(turnEnd(1, 102));
+        handle.bind(session);
 
         execLog.length = 0;
         failNextCommit = true;
-        await assert.rejects(session.flush(), /injected COMMIT failure/);
+        await assert.rejects(
+          session.commitBatch(() => [turnStart(1, 101), turnEnd(1, 102)]),
+          /injected COMMIT failure/,
+        );
 
-        // 分支 1：触发显式 ROLLBACK，事务已结束，写连接未退役，失败批次留在队头未落盘
+        // 分支 1：触发显式 ROLLBACK，事务已结束，写连接未退役，内存零污染
         assert.ok(execLog.includes("ROLLBACK"), "应执行显式 ROLLBACK");
         assert.equal(rawDb.isTransaction, false);
         assert.equal(db.writeRetired, false);
+        assert.equal(session.seq, 0);
         assert.equal((await persistence.stat(header.sessionId))?.eventCount, 0);
 
-        // 追加新事件后再次 flush，原失败批次与新事件按 seq 顺序完整重试提交
-        session.append(turnStart(2, 103));
-        await session.flush();
+        // 后续提交可从原 seq 0 正常继续
+        await session.commitBatch(() => [turnStart(1, 101), turnEnd(1, 102), turnStart(2, 103)]);
 
         const committed = await handle.read();
         assert.deepEqual(committed.map((e) => e.seq), [0, 1, 2]);
+        assert.equal(session.seq, 3);
         await handle.close();
       } finally {
         await persistence.close();
@@ -234,25 +235,27 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         const session = new Session(header);
         const handle = await persistence.create(header);
         await handle.flush();
-        handle.bind(session, { writeWindowMs: 5_000 });
-
-        session.append(turnStart(1, 201));
-        session.append(turnEnd(1, 202));
+        handle.bind(session);
 
         execLog.length = 0;
         simulateAutoRollback = true;
-        await assert.rejects(session.flush(), /injected SQLite auto-rollback failure/);
+        await assert.rejects(
+          session.commitBatch(() => [turnStart(1, 201), turnEnd(1, 202)]),
+          /injected SQLite auto-rollback failure/,
+        );
 
-        // 分支 2：isTransaction 已经为 false，不得冗余调用 ROLLBACK
+        // 分支 2：isTransaction 已经为 false，不得冗余调用 ROLLBACK，且内存零污染
         assert.ok(!execLog.includes("ROLLBACK"), "SQLite 自动回滚后不应重复执行 ROLLBACK");
         assert.equal(rawDb.isTransaction, false);
         assert.equal(db.writeRetired, false);
+        assert.equal(session.seq, 0);
         assert.equal((await persistence.stat(header.sessionId))?.eventCount, 0);
 
-        // 后续 flush 正常重试提交
-        await session.flush();
+        // 后续可从原 seq 0 正常继续提交
+        await session.commitBatch(() => [turnStart(1, 201), turnEnd(1, 202)]);
         const committed = await handle.read();
         assert.deepEqual(committed.map((e) => e.seq), [0, 1]);
+        assert.equal(session.seq, 2);
         await handle.close();
       } finally {
         await persistence.close();
@@ -307,17 +310,17 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
           metadata: { blank: true, lastPromptAt: null },
         });
 
-        handle.bind(session, { writeWindowMs: 5_000 });
-        session.append(turnEnd(1, 302));
+        handle.bind(session);
 
         triggerUnconfirmedRollback = true;
-        await assert.rejects(session.flush(), WriteConnectionRetiredError);
+        await assert.rejects(session.commit(turnEnd(1, 302)), WriteConnectionRetiredError);
 
-        // 写连接已关闭并永久退役
+        // 写连接已关闭并永久退役，且内存无未提交事件
         assert.equal(db.writeRetired, true);
         assert.equal(rawDb.isOpen, false);
+        assert.equal(session.seq, 1);
 
-        // 后续所有写路径与重放均以 WriteConnectionRetiredError 拒绝，且不触碰已退役写连接
+        // 后续所有写路径均以 WriteConnectionRetiredError fail-closed 拒绝，且不触碰已退役写连接
         await assert.rejects(
           persistence.create({ sessionId: "tx-branch-3-new", createdAt: 305 }),
           WriteConnectionRetiredError,
@@ -327,7 +330,7 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
           WriteConnectionRetiredError,
         );
         await assert.rejects(
-          session.flush(),
+          session.commit(turnEnd(1, 303)),
           WriteConnectionRetiredError,
         );
         await assert.rejects(
@@ -354,8 +357,8 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         const proj = await projectionStore.get(header.sessionId);
         assert.equal(proj?.eventCount, 1);
 
-        // 关闭原写句柄会因剩余未提交事件 flush 失败而抛 WriteConnectionRetiredError，但不影响清理
-        await assert.rejects(handle.close(), WriteConnectionRetiredError);
+        // 无在途未提交批次，关闭原写句柄正常释放所有权
+        await handle.close();
       } finally {
         await persistence.close();
         await db.close();

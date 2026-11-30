@@ -7,7 +7,7 @@ import { approvalDecisionRequestSchema } from "./contracts.ts";
 import { ApprovalCheckpointError, type ApprovalResponse, type ApprovalService } from "./service.ts";
 
 /**
- * 注册审批决定入口；历史查询不加载 Agent，在已提交前缀中确认的决定直接复用，不排空在线尾部。
+ * 注册审批决定入口；历史查询不加载 Agent，在已提交前缀中确认的决定直接复用。
  * @param app - HTTP 应用。
  * @param path - 会话集合路径。
  * @param persistence - 提供未加载会话的已提交历史。

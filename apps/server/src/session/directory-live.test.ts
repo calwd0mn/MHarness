@@ -26,12 +26,13 @@ test("真实 Agent 在首次 Turn 和收尾时同步更新目录", async (t) => 
   directory.onObservation(notice => notices.push(notice));
   manager.onLoaded(agent => directory.observeAgent(agent));
   const agent = await manager.load("live");
-  agent.prompt({ requestId: "r1", content: [{ type: "text", text: "hello" }] });
-  assert.deepEqual(notices.slice(0, 2), [
-    { type: "api-session/status", sessionId: "live", running: true, revision: 1 },
-    { type: "api-session/updated", sessionId: "live", blank: false, seq: 0, revision: 2 },
+  await agent.prompt({ requestId: "r1", content: [{ type: "text", text: "hello" }] });
+  assert.deepEqual(notices.slice(0, 3), [
+    { type: "api-session/updated", sessionId: "live", blank: false, seq: 0, revision: 1 },
+    { type: "api-session/activity", sessionId: "live", updatedAt: agent.session.snapshot().events[1]?.time, revision: 2 },
+    { type: "api-session/status", sessionId: "live", running: true, revision: 3 },
   ]);
-  assert.equal((await storage.stat("live"))?.eventCount, 0);
+  assert.equal((await storage.stat("live"))?.eventCount, 2);
   assert.equal(directory.snapshot().sessions[0]?.blank, false);
   const before = directory.snapshot().revision;
   finish();
@@ -53,7 +54,7 @@ test("批次逐条发布首次 Turn 与真实用户活动并忽略不推进时�
   const agent = await manager.load("batch");
   const observed: { notice: unknown; updatedAt: number | undefined }[] = [];
   directory.onObservation(notice => observed.push({ notice, updatedAt: directory.snapshot().sessions[0]?.updatedAt }));
-  agent.session.appendBatch(() => [
+  await agent.session.commitBatch(() => [
     { type: "turn/start", time: 110, data: { turn: 1 } },
     { type: "user/message", time: 120, surfaceOp: "append", data: { turn: 1, requestId: "a", id: "a", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "a" }] } },
     { type: "user/message", time: 119, surfaceOp: "append", data: { turn: 1, requestId: "b", id: "b", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "b" }] } },
@@ -86,7 +87,7 @@ test("公开错误先于退出运行，维护和停止保持目录状态准确",
   directory.onObservation(notice => notices.push(notice));
   await agent.runMaintenance(async () => {});
   assert.equal(directory.snapshot().revision, 0);
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
   await reached;
   const before = directory.snapshot().revision;
   assert.deepEqual(notices.at(-1), { type: "api-session/error", sessionId: "error", message: "公开错误" });
@@ -111,7 +112,7 @@ test("运行状态监听器同步停止时等待驱动退出", async (t) => {
   let stopped = false;
   let stopping: Promise<void> | undefined;
   agent.onStateChange(state => { if (state === "running") stopping = agent.stop().then(() => { stopped = true; }); });
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
   await Promise.resolve(); await Promise.resolve();
   assert.equal(signal?.aborted, true);
   assert.equal(stopped, false);
@@ -130,14 +131,15 @@ test("目录重入通知保持各监听器版本顺序，idle 发布期间拒绝
   const a = await manager.load("a");
   const b = await manager.load("b");
   let rejected = false;
-  a.onStateChange(state => { if (state === "idle") { try { a.prompt({ requestId: "again", content: [{ type: "text", text: "x" }] }); } catch { rejected = true; } } });
+  a.onStateChange(state => { if (state === "idle") { void a.prompt({ requestId: "again", content: [{ type: "text", text: "x" }] }).catch(() => { rejected = true; }); } });
   directory.observeAgent(a); directory.observeAgent(b);
   let triggered = false;
-  directory.onObservation(frame => { if (!triggered && frame.type === "api-session/status" && frame.sessionId === "a" && frame.running) { triggered = true; b.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); } });
+  directory.onObservation(frame => { if (!triggered && frame.type === "api-session/status" && frame.sessionId === "a" && frame.running) { triggered = true; void b.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); } });
   const revisions: number[] = [];
   directory.onObservation(frame => { if ("revision" in frame) revisions.push(frame.revision); });
-  a.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] });
+  await a.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] });
   await Promise.all([a.waitForIdle(), b.waitForIdle()]);
+  await Promise.resolve();
   assert.deepEqual(revisions, [...revisions].sort((x, y) => x - y));
   assert.equal(rejected, true);
 });
@@ -148,7 +150,7 @@ test("失败终态和驱动拒绝只发送目录错误，不改变聊天错误�
   const storage = db.persistence;
   const manager = new AgentManager(storage, async context => {
     if (context.session.header.sessionId === "reject") throw new Error("secret");
-    context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "secret" } } } });
+    await context.session.commit({ type: "turn/end", data: { turn: context.turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "secret" } } } });
   });
   t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const sessionId of ["end", "reject"]) { const writer = await storage.create({ sessionId, createdAt: 1 }); await writer.flush(); await writer.close(); }
@@ -160,7 +162,7 @@ test("失败终态和驱动拒绝只发送目录错误，不改变聊天错误�
     const agent = await manager.load(sessionId);
     const chat: string[] = [];
     agent.onObservation(frame => { if (frame.type === "agent/error") chat.push(frame.message); });
-    agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
+    await agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
     await agent.waitForIdle();
     assert.deepEqual(chat, []);
     const errors = notices.filter(frame => frame.type === "api-session/error" && frame.sessionId === sessionId);
@@ -173,7 +175,7 @@ test("清单读取期间通知后 Agent 释放则重读清单", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-query-release-"));
   const db = await openTestSqlite(join(dir, "events.sqlite"));
   const storage = db.persistence;
-  const manager = new AgentManager(storage, async context => { context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); }, { projectionStore: db.projectionStore });
+  const manager = new AgentManager(storage, async context => { await context.session.commit({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); }, { projectionStore: db.projectionStore });
   t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "query", createdAt: 1 }); await writer.flush(); await writer.close();
   const directory = await SessionDirectory.restore(storage, db.projectionStore);
@@ -189,7 +191,7 @@ test("清单读取期间通知后 Agent 释放则重读清单", async (t) => {
     id => online ? manager.get(id) : undefined,
   );
   await reached;
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
   await agent.waitForIdle(); await manager.close(); online = false; release();
   const snapshot = await query;
   assert.equal(calls, 2);
@@ -220,12 +222,12 @@ test("真实模型流缺少 finish 只产生一次目录错误，成功不产生
   const chat: string[] = [];
   directory.onObservation(frame => { if (frame.type === "api-session/error") notices.push(frame.message); });
   agent.onObservation(frame => { if (frame.type === "agent/error") chat.push(frame.message); });
-  agent.prompt({ requestId: "missing", content: [{ type: "text", text: "x" }] });
+  await agent.prompt({ requestId: "missing", content: [{ type: "text", text: "x" }] });
   await agent.waitForIdle();
   assert.deepEqual(notices, ["本轮执行失败"]);
   assert.deepEqual(chat, []);
   model = "success";
-  agent.prompt({ requestId: "success", content: [{ type: "text", text: "x" }] });
+  await agent.prompt({ requestId: "success", content: [{ type: "text", text: "x" }] });
   await agent.waitForIdle();
   assert.deepEqual(notices, ["本轮执行失败"]);
 });
@@ -245,7 +247,7 @@ test("取消驱动不产生目录错误", async (t) => {
   const agent = await manager.load("cancel");
   const errors: unknown[] = [];
   directory.onObservation(frame => { if (frame.type === "api-session/error") errors.push(frame); });
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] });
   await Promise.resolve();
   agent.cancel(); await agent.waitForIdle();
   assert.deepEqual(errors, []);
@@ -255,7 +257,7 @@ test("第二次清单读取期间再次离线变化时有界合并", async (t) =
   const dir = await mkdtemp(join(tmpdir(), "mh-directory-query-twice-"));
   const db = await openTestSqlite(join(dir, "events.sqlite"));
   const storage = db.persistence;
-  const manager = new AgentManager(storage, async context => { context.session.append({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); });
+  const manager = new AgentManager(storage, async context => { await context.session.commit({ type: "turn/end", data: { turn: context.turn, reason: { kind: "completed" } } }); });
   t.after(async () => { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   for (const sessionId of ["first", "second"]) { const writer = await storage.create({ sessionId, createdAt: 1 }); await writer.flush(); await writer.close(); }
   const directory = await SessionDirectory.restore(storage, db.projectionStore);
@@ -277,9 +279,9 @@ test("第二次清单读取期间再次离线变化时有界合并", async (t) =
     id => online.has(id) ? manager.get(id) : undefined,
   );
   await reached[0];
-  first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.stop(); online.delete("first"); releaseFirst();
+  await first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.stop(); online.delete("first"); releaseFirst();
   await reached[1];
-  second.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); await second.waitForIdle(); await second.stop(); online.delete("second"); releaseSecond();
+  await second.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); await second.waitForIdle(); await second.stop(); online.delete("second"); releaseSecond();
   const result = await query;
   assert.equal(calls, 2);
   assert.equal(result.revision, directory.snapshot().revision);
@@ -309,8 +311,8 @@ test("重读检查点落后时保留首读期间已观察活动", async (t) => {
     id => online ? manager.get(id) : undefined,
   );
   await reached;
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] }); await agent.waitForIdle();
-  await agent.session.flush(); await agent.stop(); online = false;
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "x" }] }); await agent.waitForIdle();
+  await agent.stop(); online = false;
   const record = (await storage.list())[0]; assert.equal(record?.eventCount, 2); assert.equal((await db.projectionStore.get("stale"))?.eventCount, 0);
   const notificationsBeforeRead = notices.length;
   release(); const result = await query;
@@ -339,9 +341,9 @@ test("仅被 GET 发现的分支在第二次读取期间变化并离线", async 
   );
   await reached[0];
   const branch = await manager.initializeFork({ sessionId: "fork", createdAt: 1, isSeeded: true, parentSession: "first" }, async () => []);
-  first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.session.flush(); await first.stop(); online.delete("first"); releaseFirst();
+  await first.prompt({ requestId: "a", content: [{ type: "text", text: "a" }] }); await first.waitForIdle(); await first.stop(); online.delete("first"); releaseFirst();
   await reached[1];
-  branch.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); await branch.waitForIdle(); await branch.session.flush(); await branch.stop(); online.delete("fork"); releaseSecond();
+  await branch.prompt({ requestId: "b", content: [{ type: "text", text: "b" }] }); await branch.waitForIdle(); await branch.stop(); online.delete("fork"); releaseSecond();
   const result = await query; const fork = result.sessions.find(item => item.sessionId === "fork");
   assert.equal(calls, 2); assert.ok(fork); assert.equal(fork.blank, false); assert.ok(fork.updatedAt > 1);
   assert.equal(result.revision, directory.snapshot().revision);
@@ -363,8 +365,8 @@ test("真实 Agent 的全部业务监听按领域参数交付", async (t) => {
   directory.on("api-session/updated", (id, blank, seq) => business.push(["updated", id, blank, seq]));
   directory.on("api-session/activity", (id, time) => business.push(["activity", id, time]));
   directory.on("api-session/error", (id, message) => business.push(["error", id, message]));
-  const agent = await manager.load("business"); agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
+  const agent = await manager.load("business"); await agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
   await reached; const revision = directory.snapshot().revision; finish(); await agent.waitForIdle();
-  assert.deepEqual(business, [["status", "business", true], ["updated", "business", false, 0], ["activity", "business", agent.session.snapshot().events[1]?.time], ["error", "business", "公开错误"], ["status", "business", false]]);
+  assert.deepEqual(business, [["updated", "business", false, 0], ["activity", "business", agent.session.snapshot().events[1]?.time], ["status", "business", true], ["error", "business", "公开错误"], ["status", "business", false]]);
   assert.equal(directory.snapshot().revision, revision + 1);
 });

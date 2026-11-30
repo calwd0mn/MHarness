@@ -57,7 +57,6 @@ for (const scenario of ["timeout-cleanup", "cancel-cleanup", "late-resolve", "la
         session.on("session/event", (event) => observed.push(event));
       }
       await drive(context);
-      await context.session.flush();
       finished[context.turn - 1]?.resolve();
     });
     await app.ready();

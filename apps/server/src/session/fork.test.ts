@@ -301,7 +301,7 @@ test("SQLite 首批拒绝标记时回滚子 header 和 seed，释放子写入权
   }
 });
 
-test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", async (t) => {
+test("SQLite 独立恢复已提交父历史与嵌套谱系", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dir = await mkdtemp(join(tmpdir(), "mharness-fork-reopen-"));
   const path = join(dir, "events.sqlite");
@@ -311,7 +311,6 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
   const agents = new AgentManager(storage, async () => {});
   let reopenedCtx: TestSqliteContext | undefined;
   let after: AgentManager | undefined;
-  let parentWriteRejected = false;
   try {
     const header = await storage.create({ sessionId: "parent", createdAt: 1 });
     await header.flush();
@@ -325,24 +324,27 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
     for (const event of seed.slice(0, 2)) {
       if (event.type === "turn/start" || event.type === "user/message") {
         const { seq: _, ...append } = event;
-        session.append(append);
+        await session.commit(append);
       }
     }
-    await session.flush();
     await assert.rejects(commands.fork({ sessionId: "parent", atSeq: 1 }), { code: "session/fork-unavailable" });
     const end = seed[2];
     assert.ok(end.type === "turn/end");
-    session.append({ type: "turn/end", time: end.time, data: end.data });
     db.exec(`CREATE TRIGGER reject_parent_tail BEFORE INSERT ON mh_events
       WHEN NEW.session_id = 'parent' AND NEW.seq = 2
       BEGIN SELECT RAISE(ABORT, '父尾部未提交'); END`);
-    parentWriteRejected = true;
+    await assert.rejects(session.commit({ type: "turn/end", time: end.time, data: end.data }), /父尾部未提交/);
+    assert.equal(session.seq, 2);
+    assert.equal((await storage.stat("parent"))?.eventCount, 2);
+    await assert.rejects(commands.fork({ sessionId: "parent" }), { code: "session/fork-unavailable" });
+    db.exec(`DROP TRIGGER reject_parent_tail`);
+    await session.commit({ type: "turn/end", time: end.time, data: end.data });
     const { sessionId: childId } = await commands.fork({ sessionId: "parent" });
     const child = agents.get(childId)?.session;
     assert.ok(child);
     assert.equal(child.inheritedEventCount, 3);
     assert.deepEqual(child.snapshot().events.slice(0, 3), seed);
-    assert.equal((await storage.stat("parent"))?.eventCount, 2);
+    assert.equal((await storage.stat("parent"))?.eventCount, 3);
     assert.equal(session.seq, 3);
     const { sessionId: grandchildId } = await commands.fork({ sessionId: childId, atSeq: 3 });
     const grandchild = agents.get(grandchildId)?.session;
@@ -350,14 +352,13 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
     assert.equal(grandchild.inheritedEventCount, 4);
     assert.equal(grandchild.header.parentSession, childId);
     assert.deepEqual(grandchild.snapshot().events.filter((event) => event.type === "session/end-seed").map((event) => event.seq), [3, 4]);
-    await assert.rejects(agents.close(), (error: unknown) => error instanceof AggregateError
-      && error.errors.some((item: unknown) => item instanceof Error && item.message.includes("父尾部未提交")));
+    await agents.close();
     await storageCtx.close();
 
     reopenedCtx = await openTestSqlite(path);
     const reopened = reopenedCtx.persistence;
     after = new AgentManager(reopened, async () => {});
-    assert.equal((await reopened.stat("parent"))?.eventCount, 2);
+    assert.equal((await reopened.stat("parent"))?.eventCount, 3);
     for (const original of [child, grandchild]) {
       const recovered: Session = (await after.load(original.header.sessionId)).session;
       assert.deepEqual(recovered.header, original.header);
@@ -370,8 +371,7 @@ test("SQLite 独立恢复比父持久历史更长的 seed 和嵌套谱系", asyn
     await after?.close();
     await reopenedCtx?.close();
     db.close();
-    if (parentWriteRejected) await agents.close().catch(() => {});
-    else await agents.close();
+    await agents.close();
     await storageCtx.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -449,12 +449,9 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   assert.deepEqual(child.session.deriveMessages(), expectedMessages);
   assert.deepEqual(surface.map(node => node.seq), [10, 4]);
   assert.equal(child.session.replaceGeneration, 1);
-  for (let i = 0; i < 2; i++) {
-    await child.session.flush();
-    assert.deepEqual(child.session.snapshot().events, expectedChildEvents);
-    assert.deepEqual(await childReader.read(), expectedChildEvents);
-    assert.deepEqual(child.session.deriveMessages(), expectedMessages);
-  }
+  assert.deepEqual(child.session.snapshot().events, expectedChildEvents);
+  assert.deepEqual(await childReader.read(), expectedChildEvents);
+  assert.deepEqual(child.session.deriveMessages(), expectedMessages);
   const parent = await agents.load(fixture.header.sessionId);
   const parentEvents = parent.session.snapshot().events;
   const done = parentEvents.filter(event => event.type === "command/done");
@@ -493,7 +490,6 @@ test("成功压缩缺少命令终态时 fork 的子会话跨在线恢复与重�
   assert.deepEqual(recovered.session.deriveSurfaceNodes(), surface);
   assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
   assert.equal(recovered.session.replaceGeneration, 1);
-  for (let i = 0; i < 2; i++) await recovered.session.flush();
   const reader = await reopened.open(childId, "read"); assert.ok(reader);
   try { assert.deepEqual(await reader.read(), expectedChildEvents); } finally { await reader.close(); }
   assert.deepEqual(recovered.session.snapshot().events, expectedChildEvents);
@@ -566,12 +562,8 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
       try {
         assert.equal(reader.inheritedEventCount, cut);
         assert.deepEqual(await reader.read(), expected);
-        for (let i = 0; i < 2; i++) {
-          await child.session.flush();
-          assert.deepEqual(child.session.snapshot().events, expected);
-          assert.deepEqual(await reader.read(), expected);
-          assert.deepEqual(child.session.deriveMessages(), expectedMessages);
-        }
+        assert.deepEqual(child.session.snapshot().events, expected);
+        assert.deepEqual(child.session.deriveMessages(), expectedMessages);
         assert.deepEqual(await parentReader.read(), fixture.events);
       } finally { await reader.close(); }
       children.push({ id, parentId: fixture.header.sessionId, inherited: cut, expected, parentTail, parentEvents: fixture.events });
@@ -615,10 +607,7 @@ test("命令及压缩终态的 fork 边界在恢复和重开后稳定", async (t
     assert.deepEqual(recovered.session.deriveSurfaceNodes().map(node => node.seq), [1, 4]);
     assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
     assert.equal(recovered.session.replaceGeneration, 0);
-    for (let i = 0; i < 2; i++) {
-      await recovered.session.flush();
-      assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
-    }
+    assert.deepEqual(recovered.session.deriveMessages(), expectedMessages);
     assert.deepEqual(recovered.session.snapshot().events, child.expected);
     const reader: SessionHandle | undefined = await reopened.open(child.id, "read"); assert.ok(reader);
     try { assert.deepEqual(await reader.read(), child.expected); } finally { await reader.close(); }

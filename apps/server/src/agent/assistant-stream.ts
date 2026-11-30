@@ -148,14 +148,16 @@ export class AssistantStreamAttempt {
   }
 
   /**
-   * 追加结算事件；追加成功后发布引用该事件的结束帧。
-   * @param append - 同步追加并返回结算事件引用的操作。
-   * @returns 已追加的结算事件引用。
-   * @throws 追加失败时传播错误，由调用方执行 abandon。
+   * 异步等待结算事件落盘提交；提交确认后置位结束并发布引用该事件的结束帧。
+   * @param persist - 异步提交并返回结算事件引用的操作。
+   * @returns 已提交的结算事件引用。
+   * @throws 不在发布中或提交失败时拒绝；失败时不置位结束，由调用方在收尾时执行 abandon。
    */
-  commit<T extends { type: "assistant/message" | "assistant/attempt"; seq: number }>(append: () => T): T {
+  async commit<T extends { type: "assistant/message" | "assistant/attempt"; seq: number }>(
+    persist: () => Promise<T>,
+  ): Promise<T> {
     if (!this.#started || this.#ended) throw new Error("Attempt 不在发布中");
-    const event = append();
+    const event = await persist();
     this.#ended = true;
     this.publish({ type: "assistant/end", attemptId: this.attemptId, turn: this.turn, step: this.step,
       index: this.#index, outcome: { kind: "committed", eventType: event.type, seq: event.seq } });

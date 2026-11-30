@@ -367,28 +367,26 @@ test("冷 follow 观察未闭合审批崩溃会话后提交新消息，按需恢
     const handle = await seed.persistence.create(session.header);
     await handle.flush();
     handle.bind(session);
-    session.append({ type: "turn/start", data: { turn: 1 } });
-    session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-    session.append({
+    await session.commit({ type: "turn/start", data: { turn: 1 } });
+    await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+    await session.commit({
       type: "assistant/message", surfaceOp: "append", data: {
         turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
         message: { id: "a1", role: "assistant", source: { provider: "mock", model: "m" }, content: [{ type: "tool-call", id: "call-1", name: "edit", arguments: "{}" }] },
       },
     });
-    session.append({ type: "tool/call", data: { turn: 1, step: 1, callId: "call-1", name: "edit", arguments: "{}" } });
-    session.append({ type: "tool/operation", data: { turn: 1, step: 1, callId: "call-1", operationId: "op-1", toolName: "edit", toolVersion: "1", validatedArgs: {} } });
-    session.append({ type: "approval/asked", data: { id: "apr-1", operationId: "op-1", toolName: "edit", callId: "call-1", reason: "confirm" } });
-    await session.flush();
+    await session.commit({ type: "tool/call", data: { turn: 1, step: 1, callId: "call-1", name: "edit", arguments: "{}" } });
+    await session.commit({ type: "tool/operation", data: { turn: 1, step: 1, callId: "call-1", operationId: "op-1", toolName: "edit", toolVersion: "1", validatedArgs: {} } });
+    await session.commit({ type: "approval/asked", data: { id: "apr-1", operationId: "op-1", toolName: "edit", callId: "call-1", reason: "confirm" } });
     await handle.close();
   } finally {
     await seed.close();
   }
 
   const app = await createEventSessionApp(path, false, async ({ session, turn, step }) => {
-    session.append({ type: "step/start", data: { turn, step } });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
-    await session.flush();
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
   const followAbort = new AbortController();
   try {
@@ -458,9 +456,9 @@ test("SQLite、HTTP 与浏览器契约保留事件的原始 JSON 键", async (t)
     const handle = await db.persistence.create(session.header);
     await handle.flush();
     handle.bind(session);
-    session.append({ type: "turn/start", data: { turn: 1 } });
-    session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-    session.append({
+    await session.commit({ type: "turn/start", data: { turn: 1 } });
+    await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+    await session.commit({
       type: "assistant/message", surfaceOp: "append", data: {
         turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
         message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [
@@ -468,13 +466,12 @@ test("SQLite、HTTP 与浏览器契约保留事件的原始 JSON 键", async (t)
         ] },
       },
     });
-    session.append({ type: "tool/call", data: {
+    await session.commit({ type: "tool/call", data: {
       turn: 1, step: 1, callId: "call", name: "read", arguments: JSON.stringify(validatedArgs),
     } });
-    operation = session.append({ type: "tool/operation", data: {
+    operation = await session.commit({ type: "tool/operation", data: {
       turn: 1, step: 1, callId: "call", operationId: "op", toolName: "read", toolVersion: "1", validatedArgs,
     } });
-    await session.flush();
     assert.deepEqual((await handle.read(operation.seq, 1))[0], operation);
   } finally {
     await db.close();
@@ -571,8 +568,7 @@ test("不同端口的独立进程不能抢占在线库，持有者退出后可�
     owner.kill();
     await exited;
     const replacement = await createEventSessionApp(path, false, async ({ session, turn }) => {
-      session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
-      await session.flush();
+      await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
     });
     const followAbort = new AbortController();
     try {

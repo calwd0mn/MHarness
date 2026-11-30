@@ -34,6 +34,18 @@ export interface SessionSnapshot {
   readonly events: readonly SessionEvent[];
 }
 
+/** 在线会话绑定的底层提交器；commit 确认落盘后 Session 才安装进内存并发布事件。 */
+export interface SessionCommitter {
+  /** 原子持久化连续事件批次；失败时必须拒绝且不产生部分写入。 */
+  readonly commit: (events: readonly SessionEvent[]) => Promise<void>;
+}
+
+/** 批量提交的可选生命周期钩子。 */
+export interface SessionCommitBatchOptions {
+  /** 整批本地构建与全部校验通过、即将进入底层提交前同步触发，用于区分本地校验失败与存储提交失败。 */
+  readonly onPrepared?: () => void;
+}
+
 /** 当前 surface 中的事件节点；顺序由读取结果决定，而非事件序号。 */
 export type SurfaceNode = Extract<SessionEvent, { surfaceOp: unknown }>;
 /** 从当前 surface 提取的不可变模型消息。 */
@@ -92,15 +104,13 @@ function reportListenerError(error: unknown): void {
   console.error("会话监听器失败", error);
 }
 
-/** 在内存中接受和读取会话事件。事件接受可同步观察。 */
+/** 在内存中接受和读取会话事件。已绑定提交器时采用 Commit-Before-Publish 异步串行提交。 */
 export class Session {
   readonly #events: SessionEvent[] = [];
   #toolCalls = new SessionToolCalls();
   readonly #notifications: { "session/event": Notifications<SessionEvent> };
-  #checkpoint?: {
-    readonly flush: (eventCount: number) => Promise<void>;
-    readonly enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void;
-  };
+  #committer?: SessionCommitter;
+  #commitTail: Promise<void> = Promise.resolve();
   #appending = false;
   #surface: SurfaceNode[] = [];
   #messages: SessionMessage[] | undefined = [];
@@ -165,14 +175,16 @@ export class Session {
   }
 
   /**
-   * 接受一条记录并向当前监听器同步发布。
+   * 在未绑定持久化提交器的纯内存会话中，同步接受一条记录并向当前监听器发布。
+   * 已绑定提交器的在线会话禁止调用本方法，请改用 `commit()` 或 `commitBatch()`。
    * @param candidate - 载荷的字段须符合事件类别。调用方不得传入序号，省略时间时使用当前 Unix 毫秒。
    * @returns 已接受的不可变事件，与日志和通知共享同一快照。单一事件类别可直接读取该类别的载荷，联合输入返回对应类别的联合。
-   * @throws 事件载荷或日志关联无效、压缩终态 ID 已存在、尝试普通追加修剪标记或自行写入分支标记，或在当前追加中重入时抛出。
+   * @throws 已绑定持久化提交器、事件载荷或日志关联无效、压缩终态 ID 已存在、尝试普通追加修剪标记或自行写入分支标记，或在当前追加中重入时抛出。
    */
   append<const Input extends SessionAppendInput>(
     candidate: Input & ([UnexpectedAppendFields<NoInfer<Input>>] extends [never] ? unknown : never),
   ): AppendedEvent<Input> {
+    if (this.#committer) throw new Error("已绑定写句柄的会话禁止同步追加，请使用 commit() 或 commitBatch()");
     if (this.#appending) throw new Error("会话事件追加不允许重入");
     this.#appending = true;
     try {
@@ -183,7 +195,6 @@ export class Session {
         throw new Error("压缩终态标识已存在");
       }
       this.#accept(event);
-      this.#checkpoint?.enqueue?.([event], false);
       this.#notifications["session/event"].emit(event);
       // 快照沿用输入的事件类别，经过共享 Schema 校验后可以按该类别收窄。
       return event as AppendedEvent<Input>;
@@ -193,24 +204,113 @@ export class Session {
   }
 
   /**
-   * 同步校验并接受整个批次，在发布第一条通知前交给绑定的写入器，保留整批落盘边界。
-   * 支持单轨成对提交 `compaction/prune` 与对应 `tool/result` 替换。
+   * 在未绑定持久化提交器的纯内存会话中，同步校验并接受整个批次。
+   * 支持单轨成对提交 `compaction/prune` 与对应 `tool/result` 替换；已绑定提交器的在线会话禁止调用本方法。
    * @param build - 用首序号同步构建连续候选，可引用同批中较早的记录。
-   * @returns 已接受的不可变批次。需要持久化确认时由调用方等待 `flush()`。
-   * @throws 空批次、记录或关联无效、孤立或不匹配的修剪标记、或追加重入时抛出。
+   * @returns 已接受的不可变批次。
+   * @throws 已绑定持久化提交器、空批次、记录或关联无效、孤立或不匹配的修剪标记、或追加重入时抛出。
    */
   appendBatch(build: (firstSeq: number) => readonly SessionAppendInput[]): readonly SessionEvent[] {
+    if (this.#committer) throw new Error("已绑定写句柄的会话禁止同步追加，请使用 commit() 或 commitBatch()");
     if (this.#appending) throw new Error("会话写入已被占用");
     this.#appending = true;
     try {
       const { draft, events } = this.#prepareBatch(build);
       this.#installBatch(draft, events);
-      this.#checkpoint?.enqueue?.(events, true);
       for (const event of events) this.#notifications["session/event"].emit(event);
       return events;
     } finally {
       this.#appending = false;
     }
+  }
+
+  /**
+   * 按会话级串行顺序提交一条记录：已绑定提交器时先等待底层原子落盘确认，再安装进内存并同步发布 `session/event`。
+   * 底层提交失败时原样拒绝，不修改内存状态且不发布通知；未绑定提交器时直接本地校验并兑现。
+   * @param candidate - 载荷的字段须符合事件类别。调用方不得传入序号，省略时间时使用当前 Unix 毫秒。
+   * @returns 已提交并安装的不可变事件。
+   * @throws 事件载荷或日志关联无效、压缩终态 ID 已存在、尝试单条提交修剪标记或分支标记，或底层提交失败时拒绝。
+   */
+  commit<const Input extends SessionAppendInput>(
+    candidate: Input & ([UnexpectedAppendFields<NoInfer<Input>>] extends [never] ? unknown : never),
+  ): Promise<AppendedEvent<Input>> {
+    return this.#serializeCommit(async () => {
+      this.#appending = true;
+      let prepared: { readonly draft: Session; readonly events: readonly SessionEvent[] };
+      try {
+        if (candidate.type === "compaction/prune") {
+          throw new Error("修剪标记必须在批量提交中与对应工具替换成对提交");
+        }
+        prepared = this.#prepareBatch(() => [candidate]);
+      } finally {
+        this.#appending = false;
+      }
+      const committer = this.#committer;
+      if (committer) {
+        await committer.commit(prepared.events);
+      }
+      this.#appending = true;
+      try {
+        this.#installBatch(prepared.draft, prepared.events);
+        this.#notifications["session/event"].emit(prepared.events[0]!);
+        // 快照沿用输入的事件类别，经过共享 Schema 校验后可以按该类别收窄。
+        return prepared.events[0] as AppendedEvent<Input>;
+      } finally {
+        this.#appending = false;
+      }
+    });
+  }
+
+  /**
+   * 按会话级串行顺序原子提交一个事件批次：在轮到本次提交时基于最新 `seq` 构建并校验整批，
+   * 已绑定提交器时先等待底层原子落盘确认，再安装进内存并按序号同步发布 `session/event`。
+   * @param build - 用当前首序号同步构建连续候选，可引用同批中较早的记录。
+   * @param options - 可选生命周期钩子；`onPrepared` 在本地构建与全部校验通过、即将进入底层提交前同步触发。
+   * @returns 已提交并安装的不可变批次。
+   * @throws 空批次、记录或关联无效、孤立或不匹配的修剪标记，或底层提交失败时拒绝且不修改内存状态。
+   */
+  commitBatch(
+    build: (firstSeq: number) => readonly SessionAppendInput[],
+    options?: SessionCommitBatchOptions,
+  ): Promise<readonly SessionEvent[]> {
+    return this.#serializeCommit(async () => {
+      this.#appending = true;
+      let prepared: { readonly draft: Session; readonly events: readonly SessionEvent[] };
+      try {
+        prepared = this.#prepareBatch(build);
+        options?.onPrepared?.();
+      } finally {
+        this.#appending = false;
+      }
+      const committer = this.#committer;
+      if (committer) {
+        await committer.commit(prepared.events);
+      }
+      this.#appending = true;
+      try {
+        this.#installBatch(prepared.draft, prepared.events);
+        for (const event of prepared.events) this.#notifications["session/event"].emit(event);
+        return prepared.events;
+      } finally {
+        this.#appending = false;
+      }
+    });
+  }
+
+  /**
+   * 等待当前已排入会话串行提交队列的全部提交完成（无论成功或失败），不触发新的写入。
+   * 供绑定句柄在执行存储屏障前排空已排队但尚未进入底层提交的微任务。
+   * @returns 调用时刻前已入队的提交全部结束后兑现。
+   */
+  waitForPendingCommits(): Promise<void> {
+    return this.#commitTail;
+  }
+
+  #serializeCommit<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#commitTail.then(operation);
+    // 吞掉前驱拒绝，避免单次失败永久卡死后续串行提交队列。
+    this.#commitTail = result.then(() => {}, () => {});
+    return result;
   }
 
   #prepareBatch(build: (firstSeq: number) => readonly SessionAppendInput[]) {
@@ -365,32 +465,18 @@ export class Session {
   }
 
   /**
-   * 绑定此 Session 的持久化检查点，调用方须在接收新事件前完成绑定。
-   * @param checkpoint - 负责确认调用时传入的事件数已提交。
-   * @param enqueue - 已接受事件须在此同步完整入队，不得抛错；atomic 为 true 时须保留原批次边界。
+   * 绑定此 Session 的持久化提交器；绑定后同步 `append()` / `appendBatch()` 将被拒绝，
+   * 必须通过 `commit()` / `commitBatch()` 先确认落盘再安装进内存。
+   * @param committer - 负责将事件批次原子落盘的底层提交器。
    * @returns 解除本次绑定的函数。
    * @throws 已有绑定时抛出。
    */
-  bindCheckpoint(
-    checkpoint: (eventCount: number) => Promise<void>,
-    enqueue?: (events: readonly SessionEvent[], atomic: boolean) => void,
-  ): () => void {
-    if (this.#checkpoint) throw new Error("会话已绑定持久化检查点");
-    const binding = { flush: checkpoint, enqueue };
-    this.#checkpoint = binding;
+  bindCommitter(committer: SessionCommitter): () => void {
+    if (this.#committer) throw new Error("会话已绑定持久化提交器");
+    this.#committer = committer;
     return () => {
-      if (this.#checkpoint === binding) this.#checkpoint = undefined;
+      if (this.#committer === committer) this.#committer = undefined;
     };
-  }
-
-  /**
-   * 确认调用开始时已接受的事件全部提交。
-   * @returns 检查点覆盖目标前缀后兑现。
-   * @throws 未绑定、排空失败或持久前缀未达到目标时拒绝。
-   */
-  async flush(): Promise<void> {
-    if (!this.#checkpoint) throw new Error("会话未绑定持久化检查点");
-    await this.#checkpoint.flush(this.seq);
   }
 }
 

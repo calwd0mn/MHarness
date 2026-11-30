@@ -229,7 +229,7 @@ test("真实请求与计量共享推理可见性和结构化工具结果", async
     session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "deepseek", model: "m" }, content: [{ type: "text", text: "A" }, { type: "text", text: "B" }, { type: "reasoning", text: "想😀" }, { type: "reasoning", text: "继续🤖" }, { type: "tool-call", id: "c", name: "read", arguments: "{}" }] }, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true } });
     session.append({ type: "tool/result", surfaceOp: "append", sourceEventSeqs: [0], data: { turn: 1, step: 1, message: { id: "r", role: "user", source: { kind: "tool", callId: "c" }, content: [{ type: "tool-result", toolCallId: "c", isError: false, content: [{ type: "future", value: 1 }, { type: "text", text: "ok" }] }] } } });
     const tools = withTools ? [{ name: "read", inputSchema: {} }] : [];
-    const { prepared, input } = createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m", params: { reasoningEffort: effort } }), systemPrompt: () => "sys", tools: () => tools })(session);
+    const { prepared, input } = await createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m", params: { reasoningEffort: effort } }), systemPrompt: () => "sys", tools: () => tools })(session);
     const first = session.deriveMessages()[0]; assert.ok(first);
     assert.equal(estimateSurfaceMessageTokens(prepared, first, tools), expected);
     assert.deepEqual(rebuildRequestContext(session).input, input);
@@ -250,7 +250,7 @@ test("生成默认上限优先于计量预留且与 wire、请求头一致", asy
     const runtime = new LlmRuntime({ deepseek: { ...adapter, modelInfo: { ...adapter.modelInfo, ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }) }, modelBudgets: { m: { contextWindow: 100000, defaultOutputTokens: 2000 } } } });
     const session = new Session({ sessionId: "defaults", createdAt: 1 });
     session.append({ type: "user/message", surfaceOp: "append", data: { id: "u", role: "user", source: { kind: "user" }, turn: 1, requestId: "r", content: [{ type: "text", text: "abcd" }] } });
-    const { prepared, input } = createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m" }), systemPrompt: () => "sys" })(session);
+    const { prepared, input } = await createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m" }), systemPrompt: () => "sys" })(session);
     const measured = measureRequestPressure(prepared, { systemPrompt: "sys", tools: [], messages: session.deriveMessages() });
     assert.equal(measured.status === "measured" && measured.inputTokens, 14);
     assert.equal(measured.status === "measured" && measured.pressure, defaultMaxTokens === undefined ? 2014 : 526);
@@ -276,7 +276,7 @@ test("真实空推理块与缺省推理均发送空串但只为空块计费", as
   for (const hasEmptyReasoning of [false, true]) {
     const session = new Session({ sessionId: "empty-reasoning", createdAt: 1 });
     session.append({ type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, message: { id: "a", role: "assistant", source: { provider: "deepseek", model: "m" }, content: hasEmptyReasoning ? [{ type: "reasoning", text: "" }] : [] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true } });
-    const { prepared, input } = createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m", params: { reasoningEffort: "high" } }), systemPrompt: () => "sys", tools: () => tools })(session);
+    const { prepared, input } = await createRequestPreparer({ runtime, config: () => ({ provider: "deepseek", model: "m", params: { reasoningEffort: "high" } }), systemPrompt: () => "sys", tools: () => tools })(session);
     costs.push(estimateSurfaceMessageTokens(prepared, session.deriveMessages()[0]!, tools));
     await collect(prepared.generate(input, new AbortController().signal));
   }

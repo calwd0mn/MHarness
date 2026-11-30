@@ -31,9 +31,9 @@ test("MemorySessionPersistence.flush() 汇总多个失败句柄为 AggregateErro
   const sFail2 = new Session(hFail2Header);
   const sOk = new Session(hOkHeader);
 
-  handleFail1.bind(sFail1, { writeWindowMs: 5_000 });
-  handleFail2.bind(sFail2, { writeWindowMs: 5_000 });
-  handleOk.bind(sOk, { writeWindowMs: 5_000 });
+  handleFail1.bind(sFail1);
+  handleFail2.bind(sFail2);
+  handleOk.bind(sOk);
 
   const err1 = new Error("flush fail 1");
   const err2 = new Error("flush fail 2");
@@ -45,12 +45,9 @@ test("MemorySessionPersistence.flush() 汇总多个失败句柄为 AggregateErro
     value: async () => { throw err2; },
   });
 
-  sFail1.append({ type: "turn/start", time: 110, data: { turn: 1 } });
-  sFail2.append({ type: "turn/start", time: 111, data: { turn: 1 } });
-  sOk.append({ type: "turn/start", time: 112, data: { turn: 1 } });
-
-  // 健康句柄尚未刷盘
-  assert.equal(await persistence.stat("s-ok"), undefined);
+  await sFail1.commit({ type: "turn/start", time: 110, data: { turn: 1 } });
+  await sFail2.commit({ type: "turn/start", time: 111, data: { turn: 1 } });
+  await sOk.commit({ type: "turn/start", time: 112, data: { turn: 1 } });
 
   let caught: unknown;
   try {
@@ -75,7 +72,7 @@ test("MemorySessionPersistence.flush() 汇总多个失败句柄为 AggregateErro
     ],
   );
 
-  // 健康句柄应已照常提交
+  // 健康句柄保持已提交持久化状态
   const okStat = await persistence.stat("s-ok");
   assert.ok(okStat);
   assert.equal(okStat.eventCount, 1);

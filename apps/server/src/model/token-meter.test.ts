@@ -115,7 +115,7 @@ test("已有 A 请求头的会话按当前 B 快照计量且不追加事件", as
   const input = () => ({ systemPrompt: "sys", tools: [], messages: session.deriveMessages() });
   assert.equal(foldRequestHeader(session.snapshot().events), undefined);
   assert.equal(measureRequestPressure(snapshotA, input()).status, "measured");
-  const { prepared: headerA } = createRequestPreparer({ runtime, config, systemPrompt: () => "sys" })(session);
+  const { prepared: headerA } = await createRequestPreparer({ runtime, config, systemPrompt: () => "sys" })(session);
   assert.equal(foldRequestHeader(session.snapshot().events)?.config.model, "a");
   selectedModel = "b";
   const snapshotB = runtime.prepare(config());

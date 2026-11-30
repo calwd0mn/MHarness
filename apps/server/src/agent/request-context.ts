@@ -68,13 +68,13 @@ export type StepSnapshot = Readonly<{
 }>;
 
 /**
- * 创建两阶段请求准备器：固定 Step 配置后，可用最新会话消息准备多次请求并按需记录请求头。
+ * 创建两阶段请求准备器：固定 Step 配置后，可用最新会话消息异步准备多次请求并按需提交请求头。
  * @param options - Runtime 及每步读取的配置、系统提示和工具供应者。
- * @returns 准备函数及其 snapshot 方法；调用方须在每次生成前 flush 会话。startsSeries 显式开启新消息系列。
- * @throws 固定配置时无法记录路由或参数、模型配置无效或工具不可记录时抛出。
+ * @returns 异步准备函数及其 snapshot 方法；需要新请求头时先经 `session.commit()` 落盘再更新内部缓存。`startsSeries` 显式开启新消息系列。
+ * @throws 固定配置时无法记录路由或参数、模型配置无效、工具不可记录，或请求头提交失败时拒绝。
  */
 export function createRequestPreparer(options: RequestContextOptions):
-  ((session: Session, startsSeries?: boolean, snapshot?: StepSnapshot) => { prepared: PreparedModel; input: ModelInput }) & { snapshot(): StepSnapshot } {
+  ((session: Session, startsSeries?: boolean, snapshot?: StepSnapshot, onCommitError?: (error: unknown) => void) => Promise<{ prepared: PreparedModel; input: ModelInput }>) & { snapshot(): StepSnapshot } {
   const seen = new WeakMap<Session, { header: Header; generation: number }>();
   const snapshot = (): StepSnapshot => {
     const config = options.config();
@@ -98,7 +98,7 @@ export function createRequestPreparer(options: RequestContextOptions):
     freezeTree(header);
     return { prepared, header, tools: checkedTools };
   };
-  const prepare = (session: Session, startsSeries = false, fixed = snapshot()) => {
+  const prepare = async (session: Session, startsSeries = false, fixed = snapshot(), onCommitError?: (error: unknown) => void) => {
     const { prepared, header } = fixed;
     const previous = seen.get(session);
     const priorHeader = foldRequestHeader(session.snapshot().events);
@@ -107,11 +107,17 @@ export function createRequestPreparer(options: RequestContextOptions):
     const series = startsSeries || (previous !== undefined && previous.generation !== session.replaceGeneration);
     let actualHeader: Header;
     if (!previous || changed || series) {
-      const event = session.append({ type: "request/header", data: {
-        header: header as Header,
-        reason: !previous ? resumes ? "resume" : "initial" : changed ? "change" : "series",
-        ...(previous && changed && series ? { startsSeries: true as const } : {}),
-      } });
+      let event: Extract<Event, { type: "request/header" }>;
+      try {
+        event = await session.commit({ type: "request/header", data: {
+          header: header as Header,
+          reason: !previous ? resumes ? "resume" : "initial" : changed ? "change" : "series",
+          ...(previous && changed && series ? { startsSeries: true as const } : {}),
+        } });
+      } catch (error) {
+        onCommitError?.(error);
+        throw error;
+      }
       actualHeader = event.data.header;
     } else actualHeader = priorHeader ?? previous.header;
     seen.set(session, { header: actualHeader, generation: session.replaceGeneration });

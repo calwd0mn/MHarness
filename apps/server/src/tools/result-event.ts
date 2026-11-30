@@ -14,15 +14,15 @@ export interface ToolResultIdentity {
 }
 
 /**
- * 将规范化工具结果追加到会话；仅保存模型内容、展示元数据和可公开错误标识。
- * 来源和操作标识从当前日志中按调用范围取得；结果追加本身不等待持久化提交。
- * @param session - 接收结果的会话，调用方负责持久化检查点。
+ * 将规范化工具结果经 `session.commit()` 原子提交到会话；仅保存模型内容、展示元数据和可公开错误标识。
+ * 来源和操作标识从当前日志中按调用范围取得。
+ * @param session - 接收结果的会话。
  * @param identity - 已声明调用的范围和新结果消息身份。
  * @param result - 已规范化的结果；原始值和结束意向不会写入日志。
- * @returns 已由会话接受的不可变结果事件。
- * @throws 找不到调用声明，或会话拒绝无效关联、重复结算或载荷时抛出。
+ * @returns 已提交并安装的不可变结果事件。
+ * @throws 找不到调用声明、会话拒绝无效关联/重复结算/载荷，或底层提交失败时拒绝。
  */
-export function appendToolResult<Value>(session: Session, identity: ToolResultIdentity, result: ToolResult<Value>) {
+export async function appendToolResult<Value>(session: Session, identity: ToolResultIdentity, result: ToolResult<Value>) {
   const { turn, step, callId, messageId } = identity;
   const events = session.snapshot().events;
   const declaration = events.find((event) => event.type === "assistant/message" && event.data.turn === turn
@@ -32,7 +32,7 @@ export function appendToolResult<Value>(session: Session, identity: ToolResultId
     && event.data.step === step && event.data.callId === callId);
   const operation = events.find((event) => event.type === "tool/operation" && event.data.turn === turn
     && event.data.step === step && event.data.callId === callId);
-  return session.append({
+  return session.commit({
     type: "tool/result", surfaceOp: "append", sourceEventSeqs: [call?.seq ?? declaration.seq], data: {
       turn, step,
       ...(operation?.type === "tool/operation" ? { operationId: operation.data.operationId } : {}),

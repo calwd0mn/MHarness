@@ -49,12 +49,12 @@ export type CompactionAttemptResult =
   | { readonly status: "generation-failed"; readonly attempt: CompactionAttemptIdentity; readonly error: unknown; readonly cancelled?: boolean };
 
 /**
- * 同步捕获摘要输入，确认 start 持久化检查点后消费固定模型的生成流。
+ * 同步捕获摘要输入，经 Commit-Before-Publish 确认 `compaction/start` 落盘后消费固定模型的生成流。
  * @param context - 调用方持有的维护或 Turn 占用、会话和取消信号；取消传播到模型流。
  * @param capture - 同步提供相互匹配的固定模型和独立、不可变的输入；无安全范围时跳过。
  * @param options - 是否启用摘要专用终态观察及原异常交接。
- * @returns 无范围、start 未确认、已组装的模型输出或确认 start 后的生成失败。确认提交后若模型流结束前取消，返回带原身份的生成失败；模型输出可能含失败终态，须由调用方校验。确认 start 后仍需由调用方在原占用内结算。
- * @throws 已取消、固定 ID 已存在、捕获或开始记录追加失败时拒绝。已知错误以原值传播。
+ * @returns 无范围、start 未确认（此时内存无 `compaction/start`）、已组装的模型输出或确认 start 后的生成失败。确认提交后若模型流结束前取消，返回带原身份的生成失败；模型输出可能含失败终态，须由调用方校验。确认 start 后仍需由调用方在原占用内结算。
+ * @throws 已取消、固定 ID 已存在或捕获失败时拒绝。已知错误以原值传播。
  */
 export async function runCompactionAttempt(
   context: CompactionAttemptContext,
@@ -74,9 +74,8 @@ export async function runCompactionAttempt(
     ? { compactionId: context.identity.compactionId, sourceCommandId: context.identity.sourceCommandId, turn }
     : { compactionId: randomUUID(), turn });
   signal.throwIfAborted();
-  context.session.append({ type: "compaction/start", data: attempt });
   try {
-    await context.session.flush();
+    await context.session.commit({ type: "compaction/start", data: attempt });
   } catch (error) {
     return { status: "start-not-confirmed", attempt, error };
   }

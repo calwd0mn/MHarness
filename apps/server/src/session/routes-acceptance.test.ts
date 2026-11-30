@@ -335,7 +335,7 @@ test("响应丢失并并发重发同一编号只执行一次真实模型请求",
   }
 });
 
-test("follow 可见未刷新的正式回答，独立读取及重启只恢复已提交前缀", { timeout: 8000 }, async () => {
+test("follow、独立读取及重启看到的正式回答与已提交历史严格一致", { timeout: 8000 }, async () => {
   const { Session } = await import("@mharness/session/server");
   const { ReActAgent } = await import("../agent/react-agent.ts");
   const { createModelTurnDriver } = await import("../agent/model-turn.ts");
@@ -350,7 +350,7 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
   const handle = await storage.create({ sessionId: "s", createdAt: 1 });
   await handle.flush();
   const session = new Session(handle.header);
-  session.bindCheckpoint(async () => { await handle.append(session.snapshot().events); await handle.flush(); });
+  handle.bind(session);
   let calls = 0;
   const driver = createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => {
@@ -361,7 +361,7 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
   });
   const agent = new ReActAgent(session, driver, handle);
   try {
-    agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
+    await agent.prompt({ requestId: "r", content: [{ type: "text", text: "hello" }] });
     await agent.waitForIdle();
     const stream = followSession({ get: () => agent, onLoaded: () => () => {} }, async () => undefined, "s", new AbortController().signal);
     const first = await stream.next();
@@ -373,7 +373,8 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
       const read = await observer.open("s", "read");
       const committed = await read?.read();
       assert.ok(committed?.some((event) => event.type === "request/header"));
-      assert.equal(committed?.some((event) => event.type === "assistant/message"), false);
+      assert.equal(committed?.some((event) => event.type === "assistant/message"), true);
+      assert.equal(committed?.at(-1)?.type, "turn/end");
       await read?.close();
     } finally { await observerDb.close(); }
     const { execFile } = await import("node:child_process");
@@ -396,7 +397,8 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
     const types: unknown = JSON.parse(child.stdout);
     assert.ok(Array.isArray(types));
     assert.ok(types.includes("request/header"));
-    assert.equal(types.includes("assistant/message"), false);
+    assert.equal(types.includes("assistant/message"), true);
+    assert.equal(types.at(-1), "turn/end");
     assert.equal(calls, 1);
   } finally {
     await agent.stop();
@@ -408,12 +410,12 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
   try {
     const origin = await reopened.listen({ host: "127.0.0.1", port: 0 });
     const history = (await reopened.inject({ method: "GET", url: "/api/sessions/s" })).json() as { records: { event: { type: string } }[] };
-    assert.equal(history.records.some(({ event }) => event.type === "assistant/message"), false);
-    assert.equal(history.records.at(-1)?.event.type, "request/header");
+    assert.equal(history.records.some(({ event }) => event.type === "assistant/message"), true);
+    assert.equal(history.records.at(-1)?.event.type, "turn/end");
     const sub = await followReader(origin, "/api/sessions/s", followAbort.signal);
     const snapshot = await sub.next();
     assert.equal(snapshot.type, "snapshot");
-    assert.equal(snapshot.records.some(({ event }) => event.type === "assistant/message"), false);
+    assert.equal(snapshot.records.some(({ event }) => event.type === "assistant/message"), true);
     assert.equal(snapshot.records.at(-1)?.event.type, "turn/end");
     await sub.reader.cancel();
     assert.equal(calls, 1);
@@ -424,18 +426,19 @@ test("follow 可见未刷新的正式回答，独立读取及重启只恢复已�
   }
 });
 
-test("模型结算追加失败后实时流发布 abandoned 而不引用事件", async () => {
+test("模型结算提交失败后实时流发布 abandoned 而不引用事件", async () => {
   const { Session } = await import("@mharness/session/server");
   const { createModelTurnDriver } = await import("../agent/model-turn.ts");
   const { createMockAdapter } = await import("../model/providers/mock.ts");
   const { LlmRuntime } = await import("../model/runtime.ts");
   const session = new Session({ sessionId: "s", createdAt: 1 });
-  session.bindCheckpoint(async () => {});
-  const append = session.append.bind(session);
-  session.append = (input) => {
-    if (input.type === "assistant/message") throw new Error("append failed");
-    return append(input);
-  };
+  session.bindCommitter({
+    commit: async (events) => {
+      if (events.some((event) => event.type === "assistant/message")) {
+        throw new Error("append failed");
+      }
+    },
+  });
   const notices: import("../agent/model-turn.ts").ExecutionNotice[] = [];
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => [
@@ -499,14 +502,14 @@ for (const failSettlement of [false, true]) {
       config: () => ({ provider: "mock", model: "test" }), systemPrompt: () => "",
     });
     const manager = new AgentManager(persistence, async (context) => {
-      const append = context.session.append.bind(context.session);
+      const commit = context.session.commit.bind(context.session);
       if (failSettlement) {
-        context.session.append = (input) => {
-          if (input.type === "assistant/message") throw new Error("settlement failure");
-          return append(input);
+        context.session.commit = (input) => {
+          if (input.type === "assistant/message") return Promise.reject(new Error("settlement failure"));
+          return commit(input);
         };
       }
-      try { await driver(context); } finally { context.session.append = append; }
+      try { await driver(context); } finally { context.session.commit = commit; }
     });
     const app = Fastify();
     registerSessionRoutes(app, "/api/sessions", persistence, new SessionCommandController(manager), manager, () => new SessionDirectory());
@@ -1128,10 +1131,10 @@ for (const phase of ["prepare", "adapter"] as const) test(`手动压缩 ${phase}
   });
   try {
     const agent = await manager.load(compactSessionId);
-    const append = agent.session.append.bind(agent.session);
-    const failure = t.mock.method(agent.session, "append", (...args: Parameters<typeof append>) => {
-      if (args[0].type === "command/done") throw storage;
-      return append(...args);
+    const commit = agent.session.commit.bind(agent.session);
+    const failure = t.mock.method(agent.session, "commit", (...args: Parameters<typeof commit>) => {
+      if (args[0].type === "command/done") return Promise.reject(storage);
+      return commit(...args);
     });
     assert.ok(commands.compact);
     const result = await commands.compact({ sessionId: compactSessionId, compactionId: compactId }).then(
@@ -1254,9 +1257,9 @@ test("HTTP 受理不等待首步，重发去重且新请求保持忙碌", async 
   const waiting = new Promise<void>((resolve) => { entered = resolve; });
   const manager = new AgentManager(persistence, async ({ session, turn, step }) => {
     entered(); await gate;
-    session.append({ type: "step/start", data: { turn, step } });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
   const app = Fastify();
   registerSessionRoutes(app, "/api/sessions", persistence, new SessionCommandController(manager), manager, () => new SessionDirectory());

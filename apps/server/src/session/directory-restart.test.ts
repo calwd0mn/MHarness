@@ -29,9 +29,12 @@ const exitDuringFirstTurn = `
     metadata: { blank: true, lastPromptAt: null },
   });
   handle.bind(session);
-  session.append({ type: "turn/start", time: 20, data: { turn: 1 } });
-  assert.equal(session.listMetadata.blank, false);
-  if (mode === "committed") await session.flush();
+  if (mode === "committed") {
+    await session.commit({ type: "turn/start", time: 20, data: { turn: 1 } });
+    assert.equal(session.listMetadata.blank, false);
+  } else {
+    assert.equal(session.listMetadata.blank, true);
+  }
   process.exit(0);
 `;
 

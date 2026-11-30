@@ -63,7 +63,6 @@ test("真实 Turn 持久操作标识并投影 content-only 和结构化结果", 
     { name: "mock_write", version: "1", sideEffect: "side-effect", approvalPolicy: "allow" },
   ]);
   const session = new Session({ sessionId: "mcp", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   let requests = 0;
   const drive = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => ++requests === 1 ? [
     { chunk: { type: "tool_call", index: 0, callId: "r", name: "mock_read", argumentsDelta: '{"text":"read"}' } },
@@ -191,7 +190,7 @@ test("真实 Agent 与 SQLite 持久化 MCP 操作和结果", async () => {
   const manager = new AgentManager(store, drive);
   try {
     await new SessionCommandController(manager).prompt({ sessionId: "s", requestId: "r", content: [{ type: "text", text: "go" }] });
-    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle(); await agent.session.flush();
+    const agent = manager.get("s"); assert.ok(agent); await agent.waitForIdle();
     const reader = await store.open("s", "read"); assert.ok(reader);
     const events = await reader.read(); await reader.close();
     const operation = events.find((event) => event.type === "tool/operation");

@@ -20,7 +20,7 @@ function deferred() {
 for (const sideEffect of ["side-effect", "unknown"] as const) {
   test(`${sideEffect} 超时优先于结束意向且不重试`, async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const session = new Session({ sessionId: sideEffect, createdAt: 0 }); session.bindCheckpoint(async () => {});
+    const session = new Session({ sessionId: sideEffect, createdAt: 0 });
     const entered = deferred(); const release = deferred(); const ran: number[] = [];
     const registry = new ToolRegistry();
     registry.register(defineLocalTool<typeof input, Promise<number>>({ name: "write", version: "1", description: "write", input, output, sideEffect, approvalPolicy: "allow", supportsIdempotency: true, supportsResultQuery: true, timeoutMs: 10, concludeTurn: true, handler: async ({ n }) => { ran.push(n); if (n === 2) { entered.resolve(); await release.promise; } return n; } }));
@@ -40,7 +40,7 @@ for (const sideEffect of ["side-effect", "unknown"] as const) {
 
 test("只读超时预算跨 Step 累计，在新 Turn 重置", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const session = new Session({ sessionId: "budget", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "budget", createdAt: 0 });
   const entered = Array.from({ length: 6 }, deferred); const releases = Array.from({ length: 6 }, deferred);
   let executions = 0; let requests = 0;
   const registry = new ToolRegistry();
@@ -65,7 +65,7 @@ test("只读超时预算跨 Step 累计，在新 Turn 重置", async (t) => {
 
 test("可注入只读超时上限并拒绝无效配置", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const session = new Session({ sessionId: "custom-budget", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "custom-budget", createdAt: 0 });
   const entered = deferred(); const release = deferred();
   const registry = new ToolRegistry();
   registry.register(defineLocalTool<typeof input, Promise<number>>({ name: "read", version: "1", description: "read", input, output, sideEffect: "read-only", timeoutMs: 10, handler: async () => { entered.resolve(); await release.promise; return 1; } }));

@@ -13,7 +13,7 @@ import { rebuildRequestContext } from "../agent/request-context.ts";
 import { appendToolResult } from "./result-event.ts";
 
 function declare(session: Session, step: number, turn = 1, name = "read", args = "{}") {
-  return session.append({ type: "assistant/message", surfaceOp: "append", data: {
+  return session.commit({ type: "assistant/message", surfaceOp: "append", data: {
     turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
     message: { id: `a${turn}-${step}`, role: "assistant", source: { provider: "p", model: "m" }, content: [
       { type: "tool-call", id: "same", name, arguments: args },
@@ -21,7 +21,7 @@ function declare(session: Session, step: number, turn = 1, name = "read", args =
   } });
 }
 function schedule(session: Session, step: number, turn = 1, name = "read", args = "{}") {
-  return session.append({ type: "tool/call", data: { turn, step, callId: "same", name, arguments: args } });
+  return session.commit({ type: "tool/call", data: { turn, step, callId: "same", name, arguments: args } });
 }
 
 test("结果按调用范围匹配来源，持久化并重开时保留安全投影", async (t) => {
@@ -37,7 +37,7 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
     const handle = await storage.create(session.header);
     await handle.flush();
     handle.bind(session);
-    session.append({ type: "request/header", data: { reason: "initial", header: { config: { provider: "p", model: "m" } } } });
+    await session.commit({ type: "request/header", data: { reason: "initial", header: { config: { provider: "p", model: "m" } } } });
     const registry = new ToolRegistry();
     registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({}), timeoutMs: 1000, sideEffect: "read-only",
       handler: () => ({ secret: "private-value" }),
@@ -49,32 +49,31 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
       render: () => { renders++; return [{ type: "text", text: "visible" }]; },
       presentationMeta: () => ({ ui: "only" }),
     }), prepared.call.args, await prepared.call.execute(), true);
-    declare(session, 1);
-    const firstCall = schedule(session, 1);
-    const first = appendToolResult(session, { turn: 1, step: 1, callId: "same", messageId: "r1" }, normalized);
+    await declare(session, 1);
+    const firstCall = await schedule(session, 1);
+    const first = await appendToolResult(session, { turn: 1, step: 1, callId: "same", messageId: "r1" }, normalized);
     assert.deepEqual(first.sourceEventSeqs, [firstCall.seq]);
     assert.equal(first.data.operationId, undefined);
-    declare(session, 2);
-    const secondCall = schedule(session, 2);
-    session.append({ type: "tool/operation", data: { turn: 1, step: 2, callId: "same", operationId: "op", toolName: "read", toolVersion: "1", validatedArgs: {} } });
-    const second = appendToolResult(session, { turn: 1, step: 2, callId: "same", messageId: "r2" }, {
+    await declare(session, 2);
+    const secondCall = await schedule(session, 2);
+    await session.commit({ type: "tool/operation", data: { turn: 1, step: 2, callId: "same", operationId: "op", toolName: "read", toolVersion: "1", validatedArgs: {} } });
+    const second = await appendToolResult(session, { turn: 1, step: 2, callId: "same", messageId: "r2" }, {
       isError: true, error: { message: "secret-not-stored", info: { name: "ToolError", code: "FAIL" } }, content: [{ type: "text", text: "safe" }], meta: { ui: 2 },
     });
     assert.deepEqual(second.sourceEventSeqs, [secondCall.seq]);
     assert.equal(second.data.operationId, "op");
     assert.deepEqual(second.data.error, { name: "ToolError", code: "FAIL" });
-    const thirdDeclaration = declare(session, 3);
-    const third = appendToolResult(session, { turn: 1, step: 3, callId: "same", messageId: "r3" }, normalizeToolError(new Error("secret")));
+    const thirdDeclaration = await declare(session, 3);
+    const third = await appendToolResult(session, { turn: 1, step: 3, callId: "same", messageId: "r3" }, normalizeToolError(new Error("secret")));
     assert.deepEqual(third.sourceEventSeqs, [thirdDeclaration.seq]);
     assert.equal(third.data.error, undefined);
-    declare(session, 1, 2);
-    const otherTurnCall = schedule(session, 1, 2);
-    const otherTurn = appendToolResult(session, { turn: 2, step: 1, callId: "same", messageId: "r4" }, { isError: false, content: [] });
+    await declare(session, 1, 2);
+    const otherTurnCall = await schedule(session, 1, 2);
+    const otherTurn = await appendToolResult(session, { turn: 2, step: 1, callId: "same", messageId: "r4" }, { isError: false, content: [] });
     assert.deepEqual(otherTurn.sourceEventSeqs, [otherTurnCall.seq]);
-    assert.throws(() => session.append({ type: "tool/result", surfaceOp: { op: "replace", start: first.seq, end: first.seq }, sourceEventSeqs: [first.seq], data: { ...first.data, message: { ...first.data.message, id: "changed" } } }));
-    assert.throws(() => appendToolResult(session, { turn: 1, step: 4, callId: "same", messageId: "missing" }, { isError: false, content: [] }));
-    assert.throws(() => appendToolResult(session, { turn: 1, step: 1, callId: "same", messageId: "duplicate" }, { isError: false, content: [] }));
-    await session.flush();
+    await assert.rejects(session.commit({ type: "tool/result", surfaceOp: { op: "replace", start: first.seq, end: first.seq }, sourceEventSeqs: [first.seq], data: { ...first.data, message: { ...first.data.message, id: "changed" } } }));
+    await assert.rejects(Promise.resolve().then(() => appendToolResult(session, { turn: 1, step: 4, callId: "same", messageId: "missing" }, { isError: false, content: [] })));
+    await assert.rejects(Promise.resolve().then(() => appendToolResult(session, { turn: 1, step: 1, callId: "same", messageId: "duplicate" }, { isError: false, content: [] })));
     events = await handle.read();
     assert.deepEqual(events, session.snapshot().events);
     assert.doesNotMatch(JSON.stringify(events), /private-value|secret-not-stored|concludeTurn/);
@@ -101,7 +100,7 @@ test("结果按调用范围匹配来源，持久化并重开时保留安全投�
 });
 
 
-test("准备失败只结算原调用且不执行工具正文", () => {
+test("准备失败只结算原调用且不执行工具正文", async () => {
   const registry = new ToolRegistry();
   let executions = 0;
   registry.register(defineLocalTool({ name: "read", version: "1", description: "read", input: z.strictObject({}),
@@ -111,13 +110,13 @@ test("准备失败只结算原调用且不执行工具正文", () => {
   const session = new Session({ sessionId: "failures", createdAt: 0 });
   for (const [index, [name, args, code]] of cases.entries()) {
     const step = index + 1;
-    declare(session, step, 1, name, args);
-    const call = schedule(session, step, 1, name, args);
+    await declare(session, step, 1, name, args);
+    const call = await schedule(session, step, 1, name, args);
     const prepared = registry.prepare(name, args);
     assert.equal(prepared.ok, false);
     if (prepared.ok) throw new Error("预期准备失败");
     assert.equal(prepared.code, code);
-    const event = appendToolResult(session, { turn: 1, step, callId: "same", messageId: `failure-${step}` }, {
+    const event = await appendToolResult(session, { turn: 1, step, callId: "same", messageId: `failure-${step}` }, {
       isError: true, error: { message: "工具准备失败", info: { name: "ToolError", code: prepared.code } },
       content: [{ type: "text", text: "工具准备失败" }],
     });

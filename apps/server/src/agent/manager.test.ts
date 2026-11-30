@@ -18,15 +18,15 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
   try {
     const agent = await manager.load("s");
     const request = { requestId: "old", content: [{ type: "text" as const, text: "hello" }] };
-    agent.prompt(request);
+    await agent.prompt(request);
     await agent.waitForIdle();
     const task: Promise<string> = agent.runMaintenance(async () => {
       await new Promise<void>((resolve) => { release = resolve; });
       return "result";
     });
     assert.equal(agent.state, "maintenance");
-    assert.deepEqual(agent.prompt(request), { accepted: true });
-    assert.throws(() => agent.prompt({ ...request, requestId: "new" }), { code: "agent_busy" });
+    assert.deepEqual(await agent.prompt(request), { accepted: true });
+    await assert.rejects(agent.prompt({ ...request, requestId: "new" }), { code: "agent_busy" });
     await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_busy" });
     let idle = false;
     const waiting = agent.waitForIdle().then(() => { idle = true; });
@@ -41,7 +41,7 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
     await assert.rejects(agent.runMaintenance(async () => { throw failure; }), (error) => error === failure);
     await agent.waitForIdle();
     agent.beginStop();
-    assert.throws(() => agent.prompt({ ...request, requestId: "closed" }), { code: "agent_closed" });
+    await assert.rejects(agent.prompt({ ...request, requestId: "closed" }), { code: "agent_closed" });
     await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_closed" });
   } finally {
     release?.();
@@ -69,10 +69,10 @@ test("继承的用户编号不占用子会话的受理编号", async () => {
   await handle.close();
   let calls = 0;
   const manager = new AgentManager(store, async ({ session, turn, step }) => {
-    session.append({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/start", data: { turn, step } });
     calls++;
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
   try {
     const commands = new SessionCommandController(manager);
@@ -99,17 +99,21 @@ test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
   await handle.flush(); await handle.close();
   let calls = 0;
   let release: (() => void) | undefined;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
   const manager = new AgentManager(store, async ({ session, turn, step }) => {
-    session.append({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/start", data: { turn, step } });
     calls++;
+    entered();
     await new Promise<void>((resolve) => { release = resolve; });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
   const commands = new SessionCommandController(manager);
   const request = { sessionId: "s", requestId: "r", content: [{ type: "text" as const, text: "first" }] };
   try {
     assert.deepEqual(await Promise.all([commands.prompt(request), commands.prompt({ ...request, content: [{ type: "text", text: "other" }] })]), [{ accepted: true }, { accepted: true }]);
+    await started;
     assert.equal(calls, 1);
     await assert.rejects(commands.prompt({ ...request, requestId: "new" }), { code: "agent_busy" });
     const agent = manager.get("s"); assert.ok(agent);
@@ -129,9 +133,9 @@ test("单轨写入失败后不封锁新任务准入，底层恢复后后续 flus
   const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   const manager = new AgentManager(store, async ({ session, turn, step }) => {
-    session.append({ type: "step/start", data: { turn, step } });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
   const commands = new SessionCommandController(manager);
   const request = { sessionId: "s", requestId: "r", content: [{ type: "text" as const, text: "x" }] };
@@ -141,7 +145,6 @@ test("单轨写入失败后不封锁新任务准入，底层恢复后后续 flus
     assert.equal(agent.state, "idle");
     assert.deepEqual(await commands.prompt(request), { accepted: true });
     await commands.prompt({ ...request, requestId: "next" }); await agent.waitForIdle();
-    await agent.session.flush();
     const read = await store.open("s", "read"); assert.ok(read);
     assert.deepEqual(await read.read(), agent.session.snapshot().events);
     await read.close();
@@ -155,13 +158,13 @@ test("加载通知同步连接观察，取消等待驱动退出并关闭释放�
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   let stopped = false;
   const manager = new AgentManager(store, async ({ session, turn, step, signal, publish }) => {
-    session.append({ type: "step/start", data: { turn, step } });
+    await session.commit({ type: "step/start", data: { turn, step } });
     publish({ type: "assistant/start", attemptId: "a", turn, step });
     publish({ type: "assistant/chunk", attemptId: "a", index: 0, chunk: { type: "text-delta", index: 0, text: "x" } });
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
     publish({ type: "assistant/end", attemptId: "a", turn, step, index: 1, outcome: { kind: "abandoned" } });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "aborted", reason: "cancelled" } } });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "aborted", reason: "cancelled" } } });
     stopped = true;
   });
   const observations: string[] = [];
@@ -258,31 +261,35 @@ test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async 
   await handle.flush();
   await handle.close();
   let release: (() => void) | undefined;
+  let entered = () => {};
   const manager = new AgentManager(store, async ({ session, turn, step }) => {
-    session.append({ type: "step/start", data: { turn, step } });
-    await new Promise<void>((resolve) => { release = resolve; });
-    session.append({ type: "step/end", data: { turn, step } });
-    session.append({ type: "turn/end", data: { turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "driver failed" } } } });
+    await session.commit({ type: "step/start", data: { turn, step } });
+    await new Promise<void>((resolve) => { release = resolve; entered(); });
+    await session.commit({ type: "step/end", data: { turn, step } });
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "error", error: { code: "UNKNOWN", message: "driver failed" } } } });
     throw new Error("driver failed");
   });
   const commands = new SessionCommandController(manager);
   try {
     const request = { sessionId: "s", requestId: "first", content: [{ type: "text" as const, text: "x" }] };
+    const firstEntered = new Promise<void>((resolve) => { entered = resolve; });
     await commands.prompt(request);
     const agent = manager.get("s");
     assert.ok(agent);
+    await firstEntered;
     release?.();
     await agent.waitForIdle();
-    await agent.session.flush();
     const events = agent.session.snapshot().events;
     assert.deepEqual(events.slice(-2).map((event) => event.type), ["step/end", "turn/end"]);
     const persisted = await store.open("s", "read");
     assert.ok(persisted);
     assert.deepEqual(await persisted.read(), events);
     await persisted.close();
+    const secondEntered = new Promise<void>((resolve) => { entered = resolve; });
     await commands.prompt({ ...request, requestId: "second" });
     const types = agent.session.snapshot().events.map((event) => event.type);
     assert.ok(types.indexOf("turn/end") < types.lastIndexOf("turn/start"));
+    await secondEntered;
     release?.();
     await agent.waitForIdle();
   } finally {

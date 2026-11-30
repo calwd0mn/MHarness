@@ -33,7 +33,6 @@ test("检查点成功后流式结算并记录可重放请求", async () => {
       content: [{ type: "text", text: "你好" }],
     },
   });
-  session.bindCheckpoint(async () => {});
   const calls: unknown[] = [];
   const runtime = new LlmRuntime({
     mock: createMockAdapter((request) => {
@@ -82,36 +81,40 @@ test("检查点成功后流式结算并记录可重放请求", async () => {
   ]);
 });
 
-test("检查点失败阻止模型调用并发布安全错误", async () => {
-  const session = new Session({ sessionId: "s", createdAt: 0 });
-  session.bindCheckpoint(async () => {
-    throw new Error("secret");
-  });
-  let calls = 0;
-  let blocked = false;
-  const runtime = new LlmRuntime({
-    mock: createMockAdapter(() => {
-      calls++;
-      return [];
-    }),
-  });
-  const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({
-    runtime,
-    config: () => ({ provider: "mock", model: "m" }),
-    systemPrompt: () => "",
-  })({
-    session,
-    turn: 1,
-    step: 1,
-    signal: new AbortController().signal,
-    publish: (n) => notices.push(n),
-  });
-  assert.equal(calls, 0);
-  assert.deepEqual(notices, [
-    { type: "agent/error", turn: 1, message: "本轮执行失败" },
-  ]);
-  assert.equal(session.snapshot().events.at(-1)?.type, "turn/end");
+test("step/start 或 request/header 提交失败阻止模型调用并发布安全错误", async () => {
+  for (const target of ["step/start", "request/header"] as const) {
+    const session = new Session({ sessionId: `fail-${target}`, createdAt: 0 });
+    session.bindCommitter({
+      async commit(events) {
+        if (events.some((e) => e.type === target)) throw new Error("secret");
+      },
+    });
+    let calls = 0;
+    const runtime = new LlmRuntime({
+      mock: createMockAdapter(() => {
+        calls++;
+        return [];
+      }),
+    });
+    const notices: ExecutionNotice[] = [];
+    await createModelTurnDriver({
+      runtime,
+      config: () => ({ provider: "mock", model: "m" }),
+      systemPrompt: () => "",
+    })({
+      session,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      publish: (n) => notices.push(n),
+    });
+    assert.equal(calls, 0);
+    assert.deepEqual(notices, [
+      { type: "agent/error", turn: 1, message: "本轮执行失败" },
+    ]);
+    assert.equal(session.snapshot().events.some((e) => e.type === target), false);
+    assert.equal(session.snapshot().events.at(-1)?.type, "turn/end");
+  }
 });
 
 test("失败、截断和取消分别结算，部分输出不进入模型上下文", async () => {
@@ -131,8 +134,7 @@ test("失败、截断和取消分别结算，部分输出不进入模型上下�
     ],
   ] as const) {
     const session = new Session({ sessionId: "s", createdAt: 0 });
-    session.bindCheckpoint(async () => {});
-    const adapter = {
+      const adapter = {
       async *generate() {
         yield { type: "block-start" as const, index: 0, blockType: "text" as const };
         yield { type: "text-delta" as const, index: 0, text: "前" };
@@ -190,11 +192,13 @@ test("配置与消息快照在检查点期间保持不变，后续请求复用�
     params: { maxOutputTokens: 99 },
   };
   let first = true;
-  session.bindCheckpoint(async () => {
-    if (first) {
-      config.params.maxOutputTokens = 33;
-      first = false;
-    }
+  session.bindCommitter({
+    async commit() {
+      if (first) {
+        config.params.maxOutputTokens = 33;
+        first = false;
+      }
+    },
   });
   const requests: ModelRequest[] = [];
   const runtime = new LlmRuntime({
@@ -291,7 +295,6 @@ test("恢复会话写 resume 并记录 Adapter 最大输出默认值", async () 
       inheritedEventCount: 0,
     },
   });
-  session.bindCheckpoint(async () => {});
   const requests: ModelRequest[] = [];
   const adapter = {
     ...createMockAdapter((request) => {
@@ -324,8 +327,10 @@ test("恢复会话写 resume 并记录 Adapter 最大输出默认值", async () 
 test("检查点期间取消不启动实时流或 Provider，仍结算取消", async () => {
   const session = new Session({ sessionId: "s", createdAt: 0 });
   const controller = new AbortController();
-  session.bindCheckpoint(async () => {
-    controller.abort();
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "request/header")) controller.abort();
+    },
   });
   let calls = 0;
   const notices: ExecutionNotice[] = [];
@@ -367,7 +372,6 @@ test("surface 替换写 series，配置同时变化时写 change 和 startsSerie
       content: [{ type: "text", text: "原文" }],
     },
   });
-  session.bindCheckpoint(async () => {});
   let model = "m";
   const drive = createModelTurnDriver({
     runtime: new LlmRuntime({
@@ -431,7 +435,6 @@ test("surface 替换写 series，配置同时变化时写 change 和 startsSerie
 
 test("工具调用分片保留原参数、顺序和 usage，实时 end 引用结算", async () => {
   const session = new Session({ sessionId: "s", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const notices: ExecutionNotice[] = [];
   const runtime = new LlmRuntime({
     mock: createMockAdapter(() => [
@@ -477,7 +480,6 @@ test("工具调用分片保留原参数、顺序和 usage，实时 end 引用结
 
 test("Adapter 默认 topP 无法记录时不调用 Provider", async () => {
   const session = new Session({ sessionId: "s", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   let calls = 0;
   const adapter = {
     ...createMockAdapter(() => {
@@ -506,7 +508,6 @@ test("Adapter 默认 topP 无法记录时不调用 Provider", async () => {
 
 test("未派发工具的结算进入下一轮模型请求，调用与结果配对", async () => {
   const session = new Session({ sessionId: "s", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const requests: ModelRequest[] = [];
   const runtime = new LlmRuntime({
     mock: createMockAdapter((request) => {
@@ -567,7 +568,6 @@ test("未派发工具的结算进入下一轮模型请求，调用与结果配�
       inheritedEventCount: 0,
     },
   });
-  replay.bindCheckpoint(async () => {});
   await drive({
     session: replay,
     turn: 2,
@@ -599,8 +599,10 @@ test("检查点失败保留安全代码，无法分类时使用 UNKNOWN", async 
     [Object.assign(new Error("secret"), { code: "secret text" }), "UNKNOWN"],
   ] as const) {
     const session = new Session({ sessionId: "s", createdAt: 0 });
-    session.bindCheckpoint(async () => {
-      throw error;
+    session.bindCommitter({
+      async commit(events) {
+        if (events.some((e) => e.type === "step/start")) throw error;
+      },
     });
     await createModelTurnDriver({
       runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }),
@@ -633,8 +635,10 @@ test("检查点失败保留安全代码，无法分类时使用 UNKNOWN", async 
 test("模型步数达到上限时保留工具配对并停止调度", async () => {
   const session = new Session({ sessionId: "budget", createdAt: 0 });
   let checkpoints = 0;
-  session.bindCheckpoint(async () => {
-    checkpoints++;
+  session.bindCommitter({
+    async commit() {
+      checkpoints++;
+    },
   });
   let calls = 0;
   let batches = 0;
@@ -702,7 +706,6 @@ test("模型步数配置必须是正安全整数", () => {
 
 test("无效工具分片结算为失败并保留诊断流", async () => {
   const session = new Session({ sessionId: "malformed", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const notices: ExecutionNotice[] = [];
   await createModelTurnDriver({
     runtime: new LlmRuntime({
@@ -738,13 +741,15 @@ test("无效工具分片结算为失败并保留诊断流", async () => {
   assert.equal(notices.at(-1)?.type, "assistant/end");
 });
 
-test("批次前检查点失败仍配对未派发调用", async () => {
+test("assistant/message 提交失败发 end: abandoned、阻止工具派发且无内存脏状态", async () => {
   const session = new Session({ sessionId: "flush-failure", createdAt: 0 });
-  let checkpoints = 0;
-  session.bindCheckpoint(async () => {
-    if (++checkpoints === 2) throw new Error("secret");
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "assistant/message")) throw new Error("secret");
+    },
   });
   let batches = 0;
+  const notices: ExecutionNotice[] = [];
   await createModelTurnDriver({
     runtime: new LlmRuntime({
       mock: createMockAdapter(() => [
@@ -768,19 +773,17 @@ test("批次前检查点失败仍配对未派发调用", async () => {
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publish: (n) => notices.push(n),
   });
   assert.equal(batches, 0);
-  const result = session
-    .snapshot()
-    .events.find((e) => e.type === "tool/result");
-  assert.equal(result?.data.error?.code, "TOOL_NOT_STARTED");
+  assert.equal(session.snapshot().events.some((e) => e.type === "assistant/message" || e.type === "tool/call" || e.type === "tool/result"), false);
+  const endNotice = notices.find((n) => n.type === "assistant/end");
+  assert.ok(endNotice?.type === "assistant/end" && endNotice.outcome.kind === "abandoned");
   assert.equal(session.snapshot().events.at(-1)?.type, "turn/end");
 });
 
 test("工具正文异常时不声称工具尚未开始", async () => {
   const session = new Session({ sessionId: "batch-failure", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   await createModelTurnDriver({
     runtime: new LlmRuntime({
       mock: createMockAdapter(() => [
@@ -812,10 +815,13 @@ test("工具正文异常时不声称工具尚未开始", async () => {
   assert.equal(result?.data.error, undefined);
 });
 
-test("工具结果检查点失败后不打开下一步", async () => {
+test("工具结果提交失败后不打开下一步且内存无未落盘 tool/result", async () => {
   const session = new Session({ sessionId: "result-checkpoint", createdAt: 0 });
-  let checkpoints = 0;
-  session.bindCheckpoint(async () => { if (++checkpoints === 4) throw Object.assign(new Error("secret"), { code: "SQLITE_BUSY" }); });
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "tool/result")) throw Object.assign(new Error("secret"), { code: "SQLITE_BUSY" });
+    },
+  });
   let calls = 0;
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => {
@@ -830,7 +836,7 @@ test("工具结果检查点失败后不打开下一步", async () => {
   const events = session.snapshot().events;
   assert.equal(calls, 1);
   assert.deepEqual(events.filter((e) => e.type === "step/start").map((e) => e.data.step), [1]);
-  assert.equal(events.filter((e) => e.type === "tool/result").length, 1);
+  assert.equal(events.filter((e) => e.type === "tool/result").length, 0);
   const end = events.at(-1);
   assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_BUSY");
 });
@@ -838,7 +844,6 @@ test("工具结果检查点失败后不打开下一步", async () => {
 test("批次前取消不派发并保留工具配对", async () => {
   const session = new Session({ sessionId: "cancel-batch", createdAt: 0 });
   const controller = new AbortController();
-  session.bindCheckpoint(async () => {});
   let batches = 0;
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => [
@@ -859,7 +864,6 @@ test("批次前取消不派发并保留工具配对", async () => {
 
 test("工具续答成功时 Turn 以 completed 结束", async () => {
   const session = new Session({ sessionId: "continued", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   let calls = 0;
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => ++calls === 1 ? [
@@ -875,7 +879,6 @@ test("工具续答成功时 Turn 以 completed 结束", async () => {
 
 test("后续工具异常时保留已确认结果", async () => {
   const session = new Session({ sessionId: "partial-batch", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   let executions = 0;
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => [
@@ -906,7 +909,7 @@ async function observeInvalidStream(session: Session, chunks: readonly StreamChu
     valid.push(followFrameSchema.safeParse(notice).success);
     valid.push(followFrameSchema.safeParse({ type: "snapshot", ...agent.snapshot() }).success);
   });
-  agent.prompt({ requestId: "r", content: [{ type: "text", text: "输入" }] });
+  await agent.prompt({ requestId: "r", content: [{ type: "text", text: "输入" }] });
   await agent.waitForIdle();
   await agent.stop();
   return { valid, delivered };
@@ -925,8 +928,7 @@ test("非法工具分片只进入诊断流，所有实时帧和活动快照符�
   ];
   for (const [i, { prefix, bad }] of invalid.entries()) {
     const session = new Session({ sessionId: `malformed-${i}`, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
-    const { valid, delivered } = await observeInvalidStream(session, [...prefix, bad]);
+      const { valid, delivered } = await observeInvalidStream(session, [...prefix, bad]);
     assert.ok(valid.every(Boolean));
     assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "chunk").length, i >= 4 ? 1 : 0);
     const attempt = session.snapshot().events.find((e) => e.type === "assistant/attempt");
@@ -937,7 +939,6 @@ test("非法工具分片只进入诊断流，所有实时帧和活动快照符�
 });
 test("取得流时同步取消会释放流且不发布实时帧", async () => {
   const session = new Session({ sessionId: "sync-abort", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const controller = new AbortController();
   let released = 0;
   let consumed = 0;
@@ -963,7 +964,6 @@ test("取得流时同步取消会释放流且不发布实时帧", async () => {
 
 test("同步生成异常不发布流帧", async () => {
   const session = new Session({ sessionId: "sync-throw", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   class ThrowRuntime extends LlmRuntime {
     override prepare(...args: Parameters<LlmRuntime["prepare"]>) {
       const prepared = super.prepare(...args);
@@ -978,8 +978,7 @@ test("同步生成异常不发布流帧", async () => {
 test("不可持久化的工具索引以协议失败安全结算", async () => {
   for (const [i, index] of [NaN, Infinity, -Infinity, -0].entries()) {
     const session = new Session({ sessionId: `non-json-index-${i}`, createdAt: 0 });
-    session.bindCheckpoint(async () => {});
-    const first: StreamChunk = { type: "text-delta", index: 0, text: "前缀" };
+      const first: StreamChunk = { type: "text-delta", index: 0, text: "前缀" };
     const bad: StreamChunk = { type: "block-start", index, blockType: "tool-call" };
     const { valid, delivered } = await observeInvalidStream(session, [
       { type: "block-start", index: 0, blockType: "text" }, first, bad,
@@ -995,7 +994,6 @@ test("不可持久化的工具索引以协议失败安全结算", async () => {
 });
 test("同步取消时迭代器清理抛错仍唯一结算取消", async () => {
   const session = new Session({ sessionId: "abort-return-error", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const controller = new AbortController();
   let attempts = 0;
   let cleanupAttempts = 0;
@@ -1036,7 +1034,6 @@ test("同步取消时迭代器清理抛错仍唯一结算取消", async () => {
 
 test("pre-step 完成前不打开 Step，取消后仅结束 Turn", async () => {
   const session = new Session({ sessionId: "gate", createdAt: 0 });
-  session.bindCheckpoint(async () => {});
   const controller = new AbortController();
   let release!: () => void;
   let entered!: () => void;
@@ -1060,8 +1057,7 @@ test("pre-step 完成前不打开 Step，取消后仅结束 Turn", async () => {
 test("pre-step 普通拒绝与 CompactionCheckpointError 均结算 Turn 且阻止模型调用", async () => {
   for (const checkpoint of [false, true]) {
     const session = new Session({ sessionId: "s", createdAt: 0 });
-    session.bindCheckpoint(async () => {});
-    session.append({ type: "turn/start", data: { turn: 1 } });
+      session.append({ type: "turn/start", data: { turn: 1 } });
     const controller = new AbortController();
     let modelCalls = 0;
     const notices: ExecutionNotice[] = [];
@@ -1092,7 +1088,6 @@ test("pre-step 普通拒绝与 CompactionCheckpointError 均结算 Turn 且阻�
 test("同一步超限结算后重建消息并沿用配置", async () => {
   const session = new Session({ sessionId: "retry", createdAt: 0 });
   session.append({ type: "user/message", surfaceOp: "append", data: { turn: 1, requestId: "r", id: "u", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "原文" }] } });
-  session.bindCheckpoint(async () => {});
   let model = "old";
   let hooks = 0;
   const requests: ModelRequest[] = [];
@@ -1147,17 +1142,14 @@ test("首次超限 Attempt 的普通检查点失败保留实时结算和安全 T
   let calls = 0;
   let recoveries = 0;
   const notices: ExecutionNotice[] = [];
-  session.bindCheckpoint(async () => {
-    checkpoints++;
-    if (checkpoints === 2) {
-      const attempt = session.snapshot().events.at(-1);
-      assert.equal(attempt?.type, "assistant/attempt");
-      const end = notices.at(-1);
-      assert.ok(end?.type === "assistant/end" && end.outcome.kind === "committed");
-      assert.equal(end.outcome.seq, attempt.seq);
-      controller.abort();
-      throw failure;
-    }
+  session.bindCommitter({
+    async commit(events) {
+      checkpoints++;
+      if (events.some((e) => e.type === "assistant/attempt")) {
+        controller.abort();
+        throw failure;
+      }
+    },
   });
   const runtime = new LlmRuntime({ mock: createMockAdapter(() => {
     calls++;
@@ -1170,17 +1162,18 @@ test("首次超限 Attempt 的普通检查点失败保留实时结算和安全 T
     session, turn: 1, step: 1, signal: controller.signal,
     publish: notice => notices.push(notice),
   });
-  assert.deepEqual([calls, recoveries, checkpoints], [1, 0, 2]);
+  assert.deepEqual([calls, recoveries], [1, 0]);
   const records = session.snapshot().events;
-  assert.deepEqual(records.map(record => record.type), ["step/start", "request/header", "assistant/attempt", "step/end", "turn/end"]);
+  assert.deepEqual(records.map(record => record.type), ["step/start", "request/header", "step/end", "turn/end"]);
   assert.deepEqual(records.at(-1)?.data, { turn: 1, reason: { kind: "error", error: { code: "SQLITE_IOERR", message: "本轮执行失败" } } });
-  assert.deepEqual(notices.filter(notice => notice.type !== "assistant/chunk").map(notice => notice.type), ["assistant/start", "assistant/end", "agent/error"]);
-  assert.deepEqual(notices.at(-1), { type: "agent/error", turn: 1, message: "本轮执行失败" });
+  const endNotice = notices.find((notice) => notice.type === "assistant/end");
+  assert.ok(endNotice?.type === "assistant/end" && endNotice.outcome.kind === "abandoned");
+  assert.deepEqual(notices.filter(notice => notice.type !== "assistant/chunk").map(notice => notice.type), ["assistant/start", "agent/error", "assistant/end"]);
 });
 
 test("恢复等待取消或拒绝 AbortError 保留首次结算并以 aborted 结束", async () => {
   for (const mode of ["signal", "reject"] as const) {
-    const session = new Session({ sessionId: mode, createdAt: 0 }); session.bindCheckpoint(async () => {});
+    const session = new Session({ sessionId: mode, createdAt: 0 });
     const controller = new AbortController(); let calls = 0; const notices: ExecutionNotice[] = [];
     await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
@@ -1196,7 +1189,6 @@ test("恢复等待取消或拒绝 AbortError 保留首次结算并以 aborted �
 test("pre-step 固定配置但请求使用等待期间替换后的消息", async () => {
   const session = new Session({ sessionId: "snapshot", createdAt: 0 });
   session.append({ type: "user/message", surfaceOp: "append", data: { turn: 1, requestId: "r", id: "u", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "原文" }] } });
-  session.bindCheckpoint(async () => {});
   let release!: () => void; let entered!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; }); const waiting = new Promise<void>((resolve) => { entered = resolve; });
   let model = "old"; let system = "旧系统"; const schema = { properties: { x: { type: "string" } } }; const requests: ModelRequest[] = [];
@@ -1215,7 +1207,7 @@ test("pre-step 固定配置但请求使用等待期间替换后的消息", async
 test("后续 pre-step 期间取消不会打开下一步", async () => {
   for (const mode of ["return", "reject"] as const) {
     const session = new Session({ sessionId: mode, createdAt: 0 }); let checkpoints = 0; let checkpointEvents: string[] = [];
-    session.bindCheckpoint(async () => { checkpoints++; checkpointEvents = session.snapshot().events.map((e) => e.type); });
+    session.bindCommitter({ async commit(events) { checkpoints++; checkpointEvents.push(...events.map((e) => e.type)); } });
     const controller = new AbortController(); let calls = 0; let entered!: () => void; let release!: () => void;
     const waiting = new Promise<void>((resolve) => { entered = resolve; }); const gate = new Promise<void>((resolve) => { release = resolve; });
     const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return [{ chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } }, { chunk: { type: "finish", reason: { kind: "tool_calls" } } }]; }) }),
@@ -1231,7 +1223,7 @@ test("后续 pre-step 期间取消不会打开下一步", async () => {
 });
 
 test("每个工具续答 Step 各有一次超限恢复机会", async () => {
-  const session = new Session({ sessionId: "two", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "two", createdAt: 0 });
   let calls = 0; const hooks: number[] = []; const recoveries: number[] = [];
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => {
     calls++; if (calls === 1 || calls === 3) throw new LlmError("CONTEXT_WINDOW_EXCEEDED");
@@ -1249,7 +1241,15 @@ test("检查点等待取消后失败仍以存储故障结算", async () => {
     const session = new Session({ sessionId: code, createdAt: 0 }); const controller = new AbortController();
     let entered!: () => void; let reject!: (error: Error) => void;
     const waiting = new Promise<void>((resolve) => { entered = resolve; });
-    session.bindCheckpoint(() => { entered(); return new Promise<void>((_resolve, fail) => { reject = fail; }); });
+    session.bindCommitter({
+      commit(events) {
+        if (events.some((e) => e.type === "step/start")) {
+          entered();
+          return new Promise<void>((_resolve, fail) => { reject = fail; });
+        }
+        return Promise.resolve();
+      },
+    });
     let calls = 0; const notices: ExecutionNotice[] = [];
     const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
     await waiting; controller.abort(); reject(error); await running;
@@ -1270,7 +1270,7 @@ test("驱动入口信号已取消不调用 pre-step 或准备配置", async () =
 });
 
 test("pre-step 无法污染恢复回调的步上下文", async () => {
-  const session = new Session({ sessionId: "hook", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "hook", createdAt: 0 });
   const other = new Session({ sessionId: "other", createdAt: 0 }); let observed: { session: Session; turn: number; step: number; model: string | undefined } | undefined;
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     preStep: async (context) => { Reflect.set(context, "session", other); Reflect.set(context, "turn", 42); Reflect.set(context, "step", 99); Reflect.set(context, "header", {}); },
@@ -1280,7 +1280,7 @@ test("pre-step 无法污染恢复回调的步上下文", async () => {
 });
 
 test("恢复回调不能修改原始业务失败终态", async () => {
-  const session = new Session({ sessionId: "failure", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "failure", createdAt: 0 });
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     recoverOverflow: async ({ failure }) => { Reflect.set(failure, "code", "AUTH"); Reflect.set(failure, "message", "篡改"); return false; },
   })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
@@ -1290,7 +1290,7 @@ test("恢复回调不能修改原始业务失败终态", async () => {
 });
 
 test("恢复回调异常时保留已结算超限错误", async () => {
-  const session = new Session({ sessionId: "recover-error", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "recover-error", createdAt: 0 });
   let calls = 0; const notices: ExecutionNotice[] = [];
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new Error("private"); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
   const events = session.snapshot().events; const attempt = events.find((event) => event.type === "assistant/attempt"); const end = events.at(-1);
@@ -1301,7 +1301,7 @@ test("恢复回调异常时保留已结算超限错误", async () => {
 
 test("审批渠道独立 AbortError 不冒充用户取消", async () => {
   const { ApprovalService } = await import("../approval/service.ts");
-  const session = new Session({ sessionId: "approval-abort", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "approval-abort", createdAt: 0 });
   const registry = new ToolRegistry(); let executed = 0;
   registry.register(defineLocalTool({ name: "lookup", version: "1", description: "lookup", input: z.strictObject({}), timeoutMs: 100, sideEffect: "read-only", approvalPolicy: "ask", output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }), handler: () => { executed++; return "ok"; } }));
   const notices: ExecutionNotice[] = [];
@@ -1326,9 +1326,58 @@ test("hook 明确 AbortError 即使信号未触发也视为取消", async () => 
 });
 
 test("恢复回调抛出 CompactionCheckpointError 时安全失败并阻止重试", async () => {
-  const session = new Session({ sessionId: "recovery-blocked", createdAt: 0 }); session.bindCheckpoint(async () => {});
+  const session = new Session({ sessionId: "recovery-blocked", createdAt: 0 });
   let calls = 0; const notices: ExecutionNotice[] = [];
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new CompactionCheckpointError(Object.assign(new Error("private"), { code: "SQLITE_FULL" })); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
   assert.equal(calls, 1); assert.ok(notices.some((notice) => notice.type === "agent/error"));
   const end = session.snapshot().events.at(-1); assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_FULL");
+});
+
+test("!canDispatch 下 appendToolResult 存储失败优先于同时取消", async () => {
+  const session = new Session({ sessionId: "no-dispatch-storage-fail", createdAt: 0 });
+  const controller = new AbortController();
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "tool/result")) {
+        controller.abort();
+        throw Object.assign(new Error("disk full"), { code: "SQLITE_FULL" });
+      }
+    },
+  });
+  const notices: ExecutionNotice[] = [];
+  await createModelTurnDriver({
+    runtime: new LlmRuntime({ mock: createMockAdapter(() => [
+      { chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } },
+      { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
+    ]) }),
+    config: () => ({ provider: "mock", model: "m" }),
+    systemPrompt: () => "",
+    // 未提供 toolRegistry -> 进入 !canDispatch 分支
+  })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+
+  const end = session.snapshot().events.at(-1);
+  assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_FULL");
+  assert.equal(notices.filter((n) => n.type === "agent/error").length, 1);
+});
+
+test("step 失败后 step/end 再次提交失败不重复发布 agent/error", async () => {
+  const session = new Session({ sessionId: "double-fail-step-end", createdAt: 0 });
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "request/header" || e.type === "step/end")) {
+        throw Object.assign(new Error("ioerr"), { code: "SQLITE_IOERR" });
+      }
+    },
+  });
+  const notices: ExecutionNotice[] = [];
+  await createModelTurnDriver({
+    runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }),
+    config: () => ({ provider: "mock", model: "m" }),
+    systemPrompt: () => "",
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+
+  assert.equal(notices.filter((n) => n.type === "agent/error").length, 1);
+  assert.equal(session.snapshot().events.some((e) => e.type === "step/end"), false);
+  const end = session.snapshot().events.at(-1);
+  assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_IOERR");
 });

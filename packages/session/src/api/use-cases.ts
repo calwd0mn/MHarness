@@ -87,7 +87,7 @@ export async function createPersistedSession(
 }
 
 /**
- * 读取指定会话的一致已提交历史，不排空在线写入缓冲。
+ * 读取指定会话的一致已提交历史，不触发额外写入。
  * @param persistence - 拥有会话存储的服务。
  * @param sessionId - 会话标识。
  * @returns 已提交完整前缀，不存在时为 undefined；读取结束后关闭句柄。
