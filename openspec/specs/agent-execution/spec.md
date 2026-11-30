@@ -68,34 +68,34 @@ Session 核心包 SHALL 保持零数据库驱动依赖，独立定义异步 `Ses
 - **THEN** 返回该区间内的稳定有序事件，快照对应的完整前缀 `cursor` 为 `N - 1`，`session.seq` 为 `N`。例如 `[0,1,2]` 的 cursor 为 2，下一事件位置为 3。空日志的 cursor 为 -1，下一事件位置为 0
 
 ### Requirement: 通知与持久化分离
-系统 SHALL 在内存接受事件后向已注册监听器发布同步通知，不依赖监听器返回值决定业务流程。监听器 SHALL 可解除，单个监听器失败 SHALL 被报告且不撤销已接受事件或阻断其他监听器。内存通知 SHALL 不作为持久化成功证据。
+已绑定写句柄的在线会话 SHALL 在事件经持久化提交确认并安装进内存后，向已注册监听器发布同步通知，不依赖监听器返回值决定业务流程。监听器 SHALL 可解除，单个监听器失败 SHALL 被报告且不撤销已提交事件或阻断其他监听器。未绑定写句柄的纯内存会话仅在本地接受事件后发布通知。
 
 #### Scenario: 一个监听器抛出错误
-- **WHEN** 已接受事件的一个监听器抛出错误
-- **THEN** 其余本次已选定监听器仍收到通知，错误可被观察，日志不回滚
+- **WHEN** 已提交事件的一个监听器抛出错误
+- **THEN** 其余本次已选定监听器仍收到通知，错误可被观察，已提交日志与内存状态不回滚
 
 #### Scenario: 解除监听
-- **WHEN** 模块解除注册后系统接受后续事件
+- **WHEN** 模块解除注册后系统提交后续事件
 - **THEN** 已解除的监听器不再接收后续通知
 
 ### Requirement: 会话存储访问
-系统 SHALL 提供会话创建、打开及元数据查询。`SessionHandle.read()` SHALL 读取同一次截点的已提交事件数组，且读取 SHALL 不触发 flush。HTTP 持久历史、未加载会话的 fork 和恢复核对 SHALL 使用该入口。实时 follow 和已加载会话的 fork SHALL 使用内存 Session 的已接受前缀。只读句柄不得修改日志。关闭 SHALL 幂等，写句柄关闭时 SHALL 先处理待写事件，失败时也 SHALL 释放写入所有权并报告错误。
+系统 SHALL 提供会话创建、打开及元数据查询。`SessionHandle.read()` SHALL 读取同一次截点的已提交事件数组，且读取 SHALL 不触发额外提交。在线会话的内存前缀与已提交前缀保持一致；HTTP 持久历史、未加载会话的 fork 和恢复核对 SHALL 使用 `handle.read()`，实时 follow 和已加载会话的 fork SHALL 使用在线内存 Session。只读句柄不得修改日志。关闭 SHALL 幂等，写句柄关闭时 SHALL 拒绝新提交并等待在途提交完成，失败时也 SHALL 释放写入所有权并报告错误。
 
 #### Scenario: 创建空会话后确认持久化
 - **WHEN** 新建空会话完成持久化确认
 - **THEN** 其他进程能查询并打开该空会话，其历史为空
 
 #### Scenario: 区分已接受和已提交的前缀
-- **WHEN** 已提交 `seq` 为 0 至 9，当前后端已接受 `seq` 为 10 和 11，但尚未确认提交
-- **THEN** `handle.read()` 返回已提交的 `0..9`，live Session 快照返回已接受的 `0..11`，读取均不排空缓冲。确认提交后，`handle.read()` 返回 `0..11`。
+- **WHEN** 在线会话已完成 `seq` 为 0 至 9 的提交，随后 `seq=10` 与 `seq=11` 的批次在落盘前发生失败回滚
+- **THEN** `handle.read()` 与在线 Session 快照均只返回已提交的 `0..9`，不暴露未提交尾部；成功提交新批次后两者同步返回 `0..11`
 
 #### Scenario: 批次写入失败
 - **WHEN** 连续批次在提交前发生错误
-- **THEN** 数据库不暴露半个批次，不推进持久游标，后续重试不产生序号缺口或重复事件
+- **THEN** 数据库与内存均不暴露半个批次，不推进游标，后续重试不产生序号缺口或重复事件
 
 #### Scenario: 只读访问与关闭
 - **WHEN** 调用方尝试通过只读句柄追加事件，或通过已关闭句柄执行操作
-- **THEN** 只读句柄的写操作和已关闭句柄的读写操作被拒绝。重复 `close()` 幂等，写句柄关闭前处理待持久化记录
+- **THEN** 只读句柄的写操作和已关闭句柄的读写操作被拒绝。重复 `close()` 幂等，写句柄关闭前等待在途提交结束并释放所有权
 
 ### Requirement: 写句柄的首次提交
 `persistence.create(header, options?)` SHALL 校验 ID、取得写入所有权并延迟暂存 header 与继承数量，在首次提交前不向数据库写入可见记录。首次 `handle.append(events)` 或空会话 `handle.flush()` SHALL 在单个确定性事务内原子提交 header、继承数量和初始事件批次（空会话为 0 条），失败时完整回滚。后续 `append` SHALL 在单事务内原子追加连续批次。成功返回即确认整批已持久化。`open(id, access)` SHALL 显式区分 `read`、`write`，查不到已提交会话时返回 `undefined`，已有写入者时写打开 SHALL 报可区分的所有权冲突。`stat`、`list` SHALL 返回已提交的 header、继承数量、事件数 `eventCount`（含继承事件及标记）以及随每次已提交写入单调更新的确定性字符串 `revision`；`SessionPersistence` SHALL 不内嵌目录元数据检查点字段。
@@ -118,50 +118,6 @@ Session 核心包 SHALL 保持零数据库驱动依赖，独立定义异步 `Ses
 #### Scenario: 已提交前缀尚未到达指定切点
 - **WHEN** 已提交事件为 `0..7`，调用方执行 `read(0, 10)`
 - **THEN** 报范围未覆盖。`read()` 返回 8 条事件，`read(8, 0)` 返回空数组
-
-### Requirement: 显式持久化检查点
-检查点成功 SHALL 保证调用开始时已接受的事件已落盘且持久前缀覆盖目标位置。创建成功响应、模型请求、工具正文执行及手动压缩完成响应 SHALL 等待各自所需的持久化检查点。写入失败时原批次 SHALL 保序保留在缓冲队首并暂停自动定时排空，检查点直接向调用方抛出错误以 fail-closed 阻止下游操作，不维护未知事务结局在线对账状态。仅当底层存储确认原失败事务已完整回滚时，后续显式检查点、新请求或句柄关闭才 SHALL 从队首按原序号顺序重试待写批次；若回滚无法确认导致写连接退役，后续检查点直接报错拒绝重放。
-
-#### Scenario: 模型请求前检查点失败
-- **WHEN** 模型请求使用的消息前缀及生效配置未通过持久化检查点
-- **THEN** Adapter 的模型生成调用次数为 0
-
-#### Scenario: 已接受尾部尚未落盘
-- **WHEN** 事件已被内存接受但尚未完成检查点
-- **THEN** 实时 follow 可以展示该尾部，HTTP 持久历史、诊断导出和重启恢复只读取已确认前缀。依赖该尾部的模型请求或工具正文仍须通过各自的检查点
-
-#### Scenario: 并发排空与关闭
-- **WHEN** 后台排空、显式检查点和关闭发生重叠
-- **THEN** 同会话写入保持顺序，不重复提交或丢弃批次，关闭处理剩余记录并释放所有权；失败可被调用方观察
-
-#### Scenario: 持久化连接缺失或事件未入队
-- **WHEN** 内存接受了事件，但写句柄未绑定或持久前缀未覆盖检查点要求的位置
-- **THEN** 检查点失败，不能因缓冲为空而返回持久化成功
-
-#### Scenario: 瞬时存储故障恢复后按序自愈
-- **WHEN** 某批次因底层锁忙或磁盘瞬时错误回滚并使当次检查点失败，随后底层故障解除并再次触发 `session.flush()` 或后续写入排空
-- **THEN** 保留在队首的原批次及排在其后的收尾事件按原 `seq` 顺序完整落盘，无缺号或重复记录
-
-### Requirement: 会话写入缓冲与排空
-Session 核心层 SHALL 在写句柄绑定（`handle.bind(session, options?)`）内部内聚 200ms 固定窗口写缓冲，不要求调用方或具体数据库驱动暴露外置写入器类型。`Session.append()` 同步接受和发布单条事件，`Session.appendBatch()` SHALL 在发布第一条通知前把完整批次（含成对的工具结果修剪或压缩替换批次）交给已绑定的句柄缓冲。首个待写事件启动固定窗口，后续事件不重置期限。在途写入期间新接受的事件进入后续批次。定时排空、显式 `session.flush()` 和写句柄关闭 SHALL 保持批量追加的边界，原子提交该批。`session.flush()` 排空会话缓冲并调用底层 `handle.flush()`，确认持久位置覆盖目标。句柄级 `flush()` 是存储屏障，也用于显式提交空 header。构造种子事件 SHALL 不发布追加通知。
-
-后端统一 `flush()` SHALL 捕获调用时的活跃已绑定写句柄，逐个排空缓冲并执行持久性屏障。某个会话失败后 SHALL 继续处理其余会话，最后以一个 `AggregateError` 汇总各 `sessionId` 和错误。
-
-#### Scenario: 写入窗口内追加及写入期间追加
-- **WHEN** 后续事件在固定窗口内到达，另有事件在当前批次写入时到达
-- **THEN** 前者加入当前待写批次且不延长窗口，后者留到下一批。所有事件按原序号写入。受理的 Turn 和用户消息可分属不同批次，Step 开始记录在 pre-step 后另行追加
-
-#### Scenario: 后台写入失败后显式排空
-- **WHEN** 后台写入失败后调用 flush、关闭写句柄或关闭后端
-- **THEN** 保留原批次并暂停自动定时排空，显式操作立即按序重试。仍失败时向调用方报告
-
-#### Scenario: 发布 Session 前写入种子
-- **WHEN** 发布 Session 前已将种子写入 handle，并用它构造内存日志
-- **THEN** 种子加载不触发追加通知，也不重复进入写入缓冲
-
-#### Scenario: 统一 flush 遇到多个写入失败
-- **WHEN** 调用后端统一 flush，其中两个活跃写句柄分别失败，另一个可正常提交
-- **THEN** 可提交的会话照常提交，末尾抛出包含两个失败会话标识及原错误的 `AggregateError`
 
 ### Requirement: 会话单写入所有权
 系统 SHALL 在写访问生命周期内通过实例锁与进程内活跃写者注册表为每个会话保持唯一写入所有权，不创建逐会话锁文件或后台锁清理定时器。修复历史前 SHALL 先取得该写入权。只读访问 SHALL 不争夺写入权，超长历史读取按批让出事件循环。单次数据库事务 SHALL 不被视为生命周期所有权；活跃所有者 SHALL 不因等待超时而被另一运行者夺取，进程退出后所有权随实例锁释放可由后继实例重新取得。
@@ -186,19 +142,19 @@ Session 核心层 SHALL 在写句柄绑定（`handle.bind(session, options?)`）
 - **THEN** 后继实例取得该会话写入权，将遗留 Turn 确定性结算为 `interrupted`，模型调用次数不增加
 
 ### Requirement: SQLite 写事务异常的回滚确认与写连接退役
-SQLite 写路径按原序号重试失败批次前 SHALL 先依据连接事务状态（`isTransaction`）确认原事务已完整回滚：异常后事务仍活动时执行显式 `ROLLBACK` 并验证退出事务；异常后连接已不在事务中则按 SQLite 自动回滚确认，不重复执行 `ROLLBACK`。若显式 `ROLLBACK` 失败或仍无法确认事务结束，存储层 SHALL 立即关闭并永久退役该写连接退出写路径，禁止将回滚未确认的批次当作普通失败重放。
+SQLite 写路径发生事务异常时 SHALL 先依据连接事务状态（`isTransaction`）确认原事务已完整回滚：异常后事务仍活动时执行显式 `ROLLBACK` 并验证退出事务；异常后连接已不在事务中则按 SQLite 自动回滚确认，不重复执行 `ROLLBACK`。确认回滚后失败批次不进入内存且不滞留写队列，写连接保持可用，允许后续提交从原序号继续。若显式 `ROLLBACK` 失败或仍无法确认事务结束，存储层 SHALL 立即关闭并永久退役该写连接退出写路径，禁止后续写入。
 
 #### Scenario: COMMIT 异常后事务仍活动
 - **WHEN** 写事务在语句执行或 `COMMIT` 时抛出异常，且连接仍处于活动事务状态（`isTransaction === true`）
-- **THEN** 存储层立即执行显式 `ROLLBACK`；确认事务结束后（`isTransaction === false`）保留写连接可用，失败批次保序留在队首，允许后续显式排空按原序号重试
+- **THEN** 存储层立即执行显式 `ROLLBACK`；确认事务结束后（`isTransaction === false`）保留写连接可用，失败批次不进入内存，允许后续请求从原序号继续提交
 
 #### Scenario: 异常发生时 SQLite 已自动回滚
 - **WHEN** 写事务在语句执行或 `COMMIT` 时因 `SQLITE_FULL`、`SQLITE_IOERR` 等错误抛出异常，且 SQLite 已自动回滚使连接不在事务中（`isTransaction === false`）
-- **THEN** 存储层识别事务已自动回滚，不再重复执行 `ROLLBACK`，写连接保持可用，失败批次保序留在队首，允许后续显式排空按原序号重试
+- **THEN** 存储层识别事务已自动回滚，不再重复执行 `ROLLBACK`，写连接保持可用，失败批次不进入内存，允许后续请求从原序号继续提交
 
 #### Scenario: 显式回滚无法确认时写连接退出写路径
 - **WHEN** 写事务异常后连接仍处于活动事务状态，且显式 `ROLLBACK` 抛出异常或执行后仍无法确认事务结束（`isTransaction` 仍为 `true`）
-- **THEN** 存储层立即关闭并永久退役该写连接使其退出写路径，后续任何写入或队首排空尝试均以写连接已退役错误直接拒绝，绝不把回滚未确认的批次当作已回滚失败重放；独立只读连接仍可读取已提交前缀
+- **THEN** 存储层立即关闭并永久退役该写连接使其退出写路径，后续任何写入尝试均以写连接已退役错误直接拒绝；独立只读连接仍可读取已提交前缀
 
 ### Requirement: 会话逻辑日志 JSONL 无损导入导出
 Session 核心包 SHALL 提供与存储后端无关的 JSONL 逻辑日志导出与导入能力。第 1 行 SHALL 为 `{ type: "session/header", version: 1, header, inheritedEventCount }`，后续每行按 `seq` 从 0 连续递增输出一条原始 `SessionEvent` JSON，并以换行符结尾。导入 SHALL 执行完整的会话头、继承边界、序号连续性及 surface 重放校验，保证与导出结果无损往返。
@@ -254,13 +210,13 @@ Session 内的 `surface` SHALL 维护当前模型消息对应的事件序号及�
 - **THEN** 两个前缀派生出各自截点的模型消息。包含替换的前缀恢复替换后的顺序，调用方修改返回数组不改变后续派生结果
 
 ### Requirement: 稳定前缀分支
-fork SHALL 接收 `{ sessionId, atSeq? }`。父会话已加载时用内存快照，否则读已提交前缀。锚点在 Turn 内选其 `turn/end`，轮间归到上一轮。缺省或超过已观察末尾时选最近闭合 Turn。候选尾部延伸至下一 `turn/start` 前。遇到未闭合 Turn、Step 或独立压缩 SHALL 回退到最近稳定前缀。缺少 `command/done` 不影响截点。无稳定闭合 Turn 或锚点位于未闭合 Turn 时 SHALL 返回 `session/fork-unavailable`。
+fork SHALL 接收 `{ sessionId, atSeq? }`。父会话已加载时用在线内存快照（即已提交前缀），否则读存储已提交前缀。锚点在 Turn 内选其 `turn/end`，轮间归到上一轮。缺省或超过已观察末尾时选最近闭合 Turn。候选尾部延伸至下一 `turn/start` 前。遇到未闭合 Turn、Step 或独立压缩 SHALL 回退到最近稳定前缀。缺少 `command/done` 不影响截点。无稳定闭合 Turn 或锚点位于未闭合 Turn 时 SHALL 返回 `session/fork-unavailable`。
 
 `cut` SHALL 为排他的结束位置和 `inheritedEventCount`。子会话 SHALL 保留原事件的序号及标识，header 保存 `parentSession` 和 `isSeeded: true`。本次 fork 的 `session/end-seed { inherited: true }` SHALL 位于 `seq=cut`。嵌套分支按当前会话的继承数划界。
 
 #### Scenario: 父会话的结算尚未落盘
-- **WHEN** 父内存日志已接受 `seq=7` 的 `turn/end`，父数据库只确认到 `seq=6`，子会话初始化提交后进程重启
-- **THEN** 子会话独立恢复继承事件 `0..7`、结束标记 `seq=8` 和谱系。下一条执行事件的序号为 9，父会话的恢复结果不改变子日志
+- **WHEN** 父在线日志的 `seq=7` 的 `turn/end` 尚未完成落盘提交（处于在途或失败回滚），此时发起 fork
+- **THEN** 父在线日志仅包含已提交前缀 `0..6`，不将未落盘的 `seq=7` 纳入分支截点；待 `seq=7` 提交落盘后再发起 fork，子会话独立继承 `0..7`、结束标记 `seq=8` 和谱系
 
 #### Scenario: 独立压缩后分支
 - **WHEN** 稳定候选前缀包含独立压缩已提交的 `compaction/end`，且该压缩没有命令关联或关联命令尚无 `command/done`
@@ -296,14 +252,14 @@ fork SHALL 接收 `{ sessionId, atSeq? }`。父会话已加载时用内存快照
 ### Requirement: 会话创建与单个活动 Turn
 系统 SHALL 在创建会话时仅保存会话元数据，不调用模型。同一会话最多有一个活动 Turn，等待审批的 Turn 也计入。
 
-受理 prompt SHALL 依次追加 `turn/start` 和 `user/message`，首个 `step/start` SHALL 由驱动在 pre-step 完成后追加。`turn/start.data` 为 `{ turn }`，Step 边界为 `{ turn, step }`。真实用户消息 SHALL 在 `data` 保存同一 `turn`、`requestId`、稳定 UUID、`role: "user"`、`source.kind: "user"` 及校验后的文本块，事件外层使用 `surfaceOp: "append"`。`turn/end.data` SHALL 为 `{ turn, reason }`，以 `reason.kind` 表达结算。
+受理 prompt SHALL 通过单次原子批次提交 `turn/start` 和 `user/message`，首个 `step/start` SHALL 由驱动在 pre-step 完成后提交。`turn/start.data` 为 `{ turn }`，Step 边界为 `{ turn, step }`。真实用户消息 SHALL 在 `data` 保存同一 `turn`、`requestId`、稳定 UUID、`role: "user"`、`source.kind: "user"` 及校验后的文本块，事件外层使用 `surfaceOp: "append"`。`turn/end.data` SHALL 为 `{ turn, reason }`，以 `reason.kind` 表达结算。
 
 #### Scenario: 创建空会话
 - **WHEN** 用户创建会话
 - **THEN** 返回会话标识，历史为空，未发起模型请求
 
 #### Scenario: 并发提交消息
-- **WHEN** 同一会话已有活动 Turn 时使用尚未接受的 `requestId` 提交消息
+- **WHEN** 同一会话已有活动 Turn（含首个原子提交在途期间）时使用尚未接受的 `requestId` 提交消息
 - **THEN** 系统拒绝新提交，不将其保存为已接受的用户消息，也不启动第二个 Turn
 
 #### Scenario: 等待审批或取消尚未结算
@@ -326,22 +282,22 @@ fork SHALL 接收 `{ sessionId, atSeq? }`。父会话已加载时用内存快照
 - **THEN** 新任务不再被接受，活动取消并等待退出，待写记录被处理，写入权和内存注册被释放，持久历史保留
 
 ### Requirement: 独立压缩的执行占用
-Agent 运行状态 SHALL 为 `idle`、`running` 或 `maintenance`。`running` 表示活动 Turn 占用，包含 Turn 内压缩、审批等待及取消收尾。独立压缩 SHALL 在串行区内确认会话可接收任务，并在异步工作开始前从 `idle` 切换到 `maintenance`。新 Turn 与独立压缩 SHALL 共用准入检查，不再维护独立于运行占用的永久存储封锁标志；持久化失败由各操作内的显式检查点按序排空重试并 fail-closed 拦截。生成摘要期间释放 Session 串行区，Agent 继续保持占用。
+Agent 运行状态 SHALL 为 `idle`、`running` 或 `maintenance`。`running` 表示活动 Turn 占用，包含 Turn 内压缩、审批等待及取消收尾。独立压缩 SHALL 在串行区内确认会话可接收任务，并在异步工作开始前从 `idle` 切换到 `maintenance`。新 Turn 与独立压缩 SHALL 共用准入检查，不再维护独立于运行占用的永久存储封锁标志；持久化失败由每次原子提交直接 fail-closed 拦截。生成摘要期间释放 Session 提交串行区，Agent 继续保持占用。
 
 #### Scenario: 独立压缩与新 Turn 竞争
 - **WHEN** 独立压缩先取得空闲会话的执行权，随后收到使用新 `requestId` 的消息或另一项独立压缩
-- **THEN** 后到的任务不进入执行。新编号消息返回 `409 { code: "agent_busy" }`，不接受或排队。HTTP 历史可读取已提交前缀，follow 可读取 live Session
+- **THEN** 后到的任务不进入执行。新编号消息返回 `409 { code: "agent_busy" }`，不接受或排队。HTTP 历史与 follow 读取一致的已提交前缀
 
 #### Scenario: 独立压缩期间重发已受理消息
 - **WHEN** 独立压缩正在执行，客户端重发已受理的 `requestId`
 - **THEN** 返回 `{ accepted: true }`，不重新调度
 
 ### Requirement: Step 配置快照与非持久化 pre-step
-系统 SHALL 在每个 Step 开始前固定本步实际路由、system、tools 和生效生成参数，等待可取消的 pre-step 运行 hook 完成后才追加 `step/start`。pre-step SHALL 不作为持久化事件，不以同步事件通知代替等待。本 Step 的业务请求及同 Step 超限重试 SHALL 使用同一配置快照，消息 SHALL 从更新后的 surface 重新派生；中途配置变化 SHALL 在下一 Step 生效。
+系统 SHALL 在每个 Step 开始前固定本步实际路由、system、tools 和生效生成参数，等待可取消的 pre-step 运行 hook 完成后才提交 `step/start`。pre-step SHALL 不作为持久化事件，不以同步事件通知代替等待。本 Step 的业务请求及同 Step 超限重试 SHALL 使用同一配置快照，消息 SHALL 从更新后的 surface 重新派生；中途配置变化 SHALL 在下一 Step 生效。
 
 #### Scenario: 首次受理后等待 pre-step
-- **WHEN** 新用户消息已受理而 pre-step 仍在等待摘要
-- **THEN** live Session 已包含依次追加的 `turn/start` 和用户消息，受理可返回，首个 `step/start` 尚未追加，也没有 pre-step 持久事件；新编号仍被拒绝
+- **WHEN** 新用户消息已原子提交而 pre-step 仍在等待摘要
+- **THEN** 已提交日志与在线 Session 均已包含 `turn/start` 和用户消息，受理可返回，首个 `step/start` 尚未提交，也没有 pre-step 持久事件；新编号仍被拒绝
 
 #### Scenario: Step 打开前取消或失败
 - **WHEN** 当前 Turn 在 pre-step 期间取消，或后续无法打开本 Step
@@ -478,27 +434,27 @@ system 存在时 SHALL 计 `ceil(length / 4) + 4`，不存在为 0；tools 非�
 
 #### Scenario: 无范围命令成功结算
 - **WHEN** 识别 `/compact` 且确认没有安全可压缩范围
-- **THEN** 记录同一命令的 `run` 和 `done`，后者为 `success` 和 `No compactable history yet.`；不记录摘要引用，也不调用摘要模型
+- **THEN** 提交同一命令的 `run` 和 `done`，后者为 `success` 和 `No compactable history yet.`；不记录摘要引用，也不调用摘要模型
 
 #### Scenario: 重复命令 ID 或无效摘要引用
-- **WHEN** 追加、批量追加或重放包含重复 `command/run`，或成功 done 引用发生在对应 run 之前、位于 done 及之后或属于其他命令的摘要
+- **WHEN** 追加、批量提交或重放包含重复 `command/run`，或成功 done 引用发生在对应 run 之前、位于 done 及之后或属于其他命令的摘要
 - **THEN** 拒绝该不合法记录或批次，不合并两次命令，不让无效关联进入会话卡片
 
 #### Scenario: 忙碌命令在共享日志结算
-- **WHEN** 命令执行器识别 `/compact` 后发现会话有活动任务，且日志检查点可写入
-- **THEN** 将同一命令的 `run` 和带 busy 文本的 `done(error)` 作为一个连续批次提交并通过 `session.flush()` 确认，向发起请求返回 `409` 及 `{ commandId, result: { kind: "error", text } }`。原活动继续，后到压缩不排队、不执行
+- **WHEN** 命令执行器识别 `/compact` 后发现会话有活动任务，且存储可写入
+- **THEN** 将同一命令的 `run` 和带 busy 文本的 `done(error)` 作为一个连续批次经 `commitBatch()` 原子落盘确认，向发起请求返回 `409` 及 `{ commandId, result: { kind: "error", text } }`。原活动继续，后到压缩不排队、不执行
 
 #### Scenario: 异常结算事件追加失败
-- **WHEN** 已识别命令的处理器抛错或取消，且追加或持久化错误 `command/done` 失败
-- **THEN** 保留并向上传递原错误，不将追加错误替换为原错误，不声称错误终态已经持久化；不保证该异常调用留下已落盘 `done`
+- **WHEN** 已识别命令的处理器抛错或取消，且提交错误 `command/done` 失败
+- **THEN** 保留并向上传递原错误，不将提交错误替换为原错误，不声称错误终态已经持久化；不保证该异常调用留下已落盘 `done`
 
 #### Scenario: 原活动接纳或排空事件批次时收到 busy 命令
-- **WHEN** 原活动正在追加或排空事件批次，另一个已识别命令发现 busy
-- **THEN** 只协调拒绝记录的顺序入队与检查点确认，不重新判断并执行后到压缩，不破坏原活动及其原子批次；`flush()` 失败时不伪称记录已持久化
+- **WHEN** 原活动正在提交事件批次，另一个已识别命令发现 busy
+- **THEN** 协调拒绝记录在活动退出交接后经同一会话串行提交队列原子落盘，不重新判断并执行后到压缩，不破坏原活动及其原子批次；落盘失败时不伪称记录已持久化
 
 #### Scenario: 活动任务在 busy 记录写入期间准备继续追加
-- **WHEN** busy 记录正在排空提交，原活动准备追加下一条事件或完整批次
-- **THEN** 两方按同会话单轨写入队列顺序协调，原活动不因 busy 记录入队而报写入竞争。正常提交时两条 busy 记录连续可见，原活动可继续结算；持久化失败时由检查点按序报错拦截
+- **WHEN** busy 记录正在经会话串行队列提交，后续活动准备提交下一条事件或完整批次
+- **THEN** 两方按同会话异步串行提交队列顺序协调，不发生序号或写入竞争；正常提交时两条 busy 记录连续可见，落盘失败则不进入内存且直接向对应调用方报错
 
 ### Requirement: 压缩的开始与选区校验
 `compaction/start` SHALL 保存 `compactionId` 与 `turn`，独立压缩使用 `turn: null`，Turn 内压缩使用所属数字轮次。由手动命令产生的开始、摘要、终态及 checkpoint SHALL 关联原 `sourceCommandId`；自动压缩和既有历史不要求该字段。系统 SHALL 追加开始记录并通过 `session.flush()` 确认后才调用摘要模型。系统 SHALL 在生成前记录待替换节点序列，并在同步批量追加前回到串行区，检查取消、重新定位选区、比较完整节点序列及校验工具调用配对。
@@ -512,17 +468,17 @@ system 存在时 SHALL 计 `ceil(length / 4) + 4`，不存在为 0；tools 非�
 - **THEN** 系统可以提交选区的摘要替换，保留选区之外的新节点
 
 ### Requirement: 压缩摘要与替换的原子提交
-成功批次 SHALL 按 `compaction/summary`、替换 `user/message`、成功的 `compaction/end` 顺序整体校验、同步接受并在一次 SQLite 事务中提交。摘要事件 SHALL 保存 `compactionId`、`summary`、`shadowedRange: { start, end }`、按 surface 排列的 `shadowedSeqs`、摘要模型 `route` 及可用的 `usage`。摘要事件只记录事实。
+成功批次 SHALL 按 `compaction/summary`、替换 `user/message`、成功的 `compaction/end` 顺序整体校验，并通过 `commitBatch()` 在一次底层存储事务中原子提交。摘要事件 SHALL 保存 `compactionId`、`summary`、`shadowedRange: { start, end }`、按 surface 排列的 `shadowedSeqs`、摘要模型 `route` 及可用的 `usage`。摘要事件只记录事实。
 
-只有替换消息改变 surface。整批接受时 SHALL 立即更新内存 surface、推进一次替换代数并按 seq 发布事件。压缩持久化确认、使用替换的模型请求及 HTTP 成功响应 SHALL 等待覆盖该批次的会话检查点。
+只有替换消息改变 surface。整批落盘确认后 SHALL 立即安装进内存日志、更新内存 surface、推进一次替换代数并按 `seq` 发布事件；落盘失败时内存 surface 与日志均不变化。
 
 #### Scenario: 成功批次先在内存接受
-- **WHEN** 摘要生成成功且整批校验通过，写入器尚未确认落盘
-- **THEN** live Session 可读完整三条及替换后的 surface，follow 按 seq 交付。HTTP 持久历史仍读取旧前缀，依赖模型和 HTTP 成功响应等待检查点
+- **WHEN** 摘要生成成功且整批校验通过，正在等待 `commitBatch()` 的底层事务提交
+- **THEN** 事务提交完成前不提前修改内存 surface 或向 follow 发布事件；若事务失败回滚则数据库与内存均保持原状
 
 #### Scenario: 成功批次落盘
-- **WHEN** 显式 Session flush、定时排空或写句柄关闭提交已接受的成功批次
-- **THEN** 持久历史同时包含摘要、替换和成功终态，各路径只提交一次。重放只从替换消息派生摘要节点，原始事件保留
+- **WHEN** `commitBatch()` 完成底层事务提交确认
+- **THEN** 持久历史与在线 Session 同时包含摘要、替换和成功终态，替换后的 surface 立即生效并按 `seq` 交付 follow，各路径只提交一次。重放只从替换消息派生摘要节点，原始事件保留
 
 ### Requirement: 合成 user 检查点的包装与尾部保留
 摘要替换 SHALL 携带新消息 ID、`role: "user"`、`data.source: { kind: "compact", compactionId }` 和 `surfaceOp: { op: "replace", start, end }`，`sourceEventSeqs` 引用摘要及全部被覆盖节点。内容 SHALL 按顺序包含自动检查点说明及 `<compacted-summary>` 开标记、摘要正文、`</compacted-summary>` 闭标记，正文可有多个文本块，适配器可转换最终格式。说明 SHALL 要求将摘要当作既有背景、从后续消息直接继续而不确认该检查点。system、tools、保留消息的角色、内容和顺序 SHALL 不被改写。
@@ -532,44 +488,37 @@ system 存在时 SHALL 计 `ceil(length / 4) + 4`，不存在为 0；tools 非�
 - **THEN** 后续业务 messages 为合成 user S、原 D、原 E，不同时发送 A、B、C 原文；system 和 tools 保持本 Step 的固定值，原交互仍保留在日志中
 
 ### Requirement: 摘要结算与单轨检查点确认
-`compaction/end` SHALL 保存 `compactionId`、与开始一致的 `turn`、`status`（`succeeded`、`failed`、`cancelled` 或 `interrupted`）及非成功时的 `reason`，同一会话每个 `compactionId` 至多接受一条终态。已接受的压缩开始、成功替换批次及失败/取消终态均 SHALL 走统一单轨写入缓冲及 `session.flush()` 检查点；写入失败时批次原序留在缓冲队首并使当次检查点报错以阻止下游模型调用和 HTTP 成功响应，仅在确认原事务已完整回滚后后续 `flush()` 才按原序号重试，回滚无法确认则写连接退役拒绝重放。
+`compaction/end` SHALL 保存 `compactionId`、与开始一致的 `turn`、`status`（`succeeded`、`failed`、`cancelled` 或 `interrupted`）及非成功时的 `reason`，同一会话每个 `compactionId` 至多接受一条终态。压缩开始、成功替换批次及失败/取消终态均 SHALL 经会话单轨异步串行提交先落盘再发布；提交失败直接向调用方抛错以阻止下游模型调用和 HTTP 成功响应，内存不残留未落盘记录。
 
 #### Scenario: 开始记录的检查点失败
-- **WHEN** `compaction/start` 已在内存接受，但 `session.flush()` 回滚报错
-- **THEN** 系统为该已打开的压缩追加失败收尾 `compaction/end` 入队保持内存闭合，并向上抛出检查点错误，摘要 Adapter 调用次数为 0；若进程在落盘前退出，重启后从真实已提交前缀恢复时无孤立未闭合压缩
+- **WHEN** 提交 `compaction/start` 时底层事务回滚报错
+- **THEN** `compaction/start` 未进入内存或数据库，直接向上抛出存储错误，摘要 Adapter 调用次数为 0，不产生孤立未闭合压缩
 
 #### Scenario: 摘要失败或成功批次接受前取消
-- **WHEN** 生成或校验失败，或取消在成功批次接受前生效
-- **THEN** 以原 ID 和 turn 追加对应失败或取消终态并等待检查点。此次摘要无替换，先前已提交的修剪或摘要保留。独立维护完成结算后释放占用，Turn 内由驱动继续或结算
+- **WHEN** 生成或校验失败，或取消在成功批次提交前生效
+- **THEN** 以原 ID 和 turn 提交对应失败或取消终态。此次摘要无替换，先前已提交的修剪或摘要保留。独立维护完成结算后释放占用，Turn 内由驱动继续或结算
 
 #### Scenario: 已接受的成功批次事务回滚
-- **WHEN** 成功压缩批次已在内存接受，但底层 SQLite 事务失败且已确认完整回滚导致 `session.flush()` 报错
-- **THEN** 数据库不出现部分成功效果，同进程保留已接受的完整批次和 surface 且批次留在写缓冲队首。持久化确认前，不调用依赖替换的模型、不返回 HTTP 压缩成功、不补写第二个压缩终态；底层故障恢复后后续 `flush()` 按原 `seq` 完整提交该批
-
-### Requirement: 工具修剪的暂存隔离
-工具修剪继续使用先提交再发布的暂存批次。普通 flush、关闭排空或在线恢复 SHALL 先核对待定的修剪批次，采用已提交结果一次。确认回滚的修剪批次 SHALL 保持在普通已接受队列之外；未核对时不开放准入或发布修剪替换。
-
-#### Scenario: 在线恢复遇到尚未安装的已提交修剪
-- **WHEN** 修剪实际已提交但 live 尚未安装，开始在线恢复
-- **THEN** 先安装并发布原结果，再比较 live 和持久前缀。普通已接受的摘要批次沿原队列处理，确认回滚的修剪不因排空而重提
+- **WHEN** 提交成功压缩批次时底层 SQLite 事务失败并确认完整回滚
+- **THEN** 数据库与内存均不出现部分或完整成功效果，不更新 surface 或发布事件，不调用依赖替换的模型，不返回 HTTP 压缩成功；若后续失败/取消终态提交也失败，则按终态提交失败规则自动卸载运行对象
 
 ### Requirement: live Session 受理 prompt
-Session 命令入口 SHALL 明确各命令是否需要激活 Agent。`prompt` SHALL 在完成必要的恢复校验并取得写入权后，受理空闲 Agent 的输入。Turn 开始事件及用户消息依次进入内存日志且执行循环接管后，接口 SHALL 返回 `202 { accepted: true }`，不等待 pre-step 或 Step 开始。响应只确认受理，首次模型请求 SHALL 等待相应的持久化检查点。
+Session 命令入口 SHALL 明确各命令是否需要激活 Agent。`prompt` SHALL 在完成必要的恢复校验并取得写入权后，受理空闲 Agent 的输入，通过单次原子批次提交 `turn/start` 和 `user/message`。该原子批次落盘确认且执行循环接管后，接口 SHALL 返回 `202 { accepted: true }`，不等待 pre-step 或 Step 开始。提交失败时 SHALL 返回错误，不进入内存、不启动 Turn、不占用该请求编号。
 
 #### Scenario: 内存已受理但尚未调用模型
-- **WHEN** Turn 开始事件及用户消息已进入 live Session，执行循环已接管
-- **THEN** 接口可立即确认受理，连接断开不取消该 Turn。若首次请求前的检查点失败，Provider 调用次数为 0
+- **WHEN** `turn/start` 与 `user/message` 原子提交落盘确认，执行循环已接管而首次模型请求尚未开始
+- **THEN** 接口立即确认受理，连接断开不取消该 Turn；若后续 `step/start` 或 `request/header` 提交失败，Provider 调用次数为 0
 
 #### Scenario: 受理前加载或取得写入权失败
-- **WHEN** 新请求尚未被受理，Agent 加载、恢复校验或写入权取得失败
-- **THEN** 返回受理错误，不登记请求编号，不产生用户消息或新 Turn
+- **WHEN** 新请求尚未落盘，Agent 加载、恢复校验、写入权取得或 `[turn/start, user/message]` 原子提交失败
+- **THEN** 返回受理错误，不登记请求编号，内存和数据库均不产生用户消息或新 Turn，Provider 调用次数为 0
 
 ### Requirement: 重发已受理的 prompt
-系统 SHALL 在同一 Session 的串行区内先按 `requestId` 查重，再检查 Agent 是否空闲并受理新编号。命中时 SHALL 返回 `202 { accepted: true }`，保留首次受理的内容。去重 SHALL 基于会话自身已接受的消息，重启时从已提交前缀重建。fork 继承消息 SHALL 不占用子会话的提交编号。
+系统 SHALL 在同一 Session 的串行区内先按 `requestId` 查重（含检查正在落盘的同编号在途受理），再检查 Agent 是否空闲并受理新编号。命中已落盘记录时 SHALL 返回 `202 { accepted: true }`，保留首次受理的内容；命中同编号在途提交时 SHALL 共享该次提交结果（成功同返 `202 { accepted: true }`，失败同拒绝且不占用编号）。去重 SHALL 基于会话自身已提交的用户消息，重启时从已提交前缀重建。fork 继承消息 SHALL 不占用子会话的提交编号。
 
 #### Scenario: 并发重发同编号
-- **WHEN** 同一会话并发收到相同编号的请求，第一份已受理，其他请求的内容可相同或不同
-- **THEN** 均确认原受理，只追加一份消息和一个 Turn，只调度一次
+- **WHEN** 同一会话并发收到相同编号的请求，首个请求正在落盘或已完成受理，其他请求的内容可相同或不同
+- **THEN** 并发请求共享首个受理结果，成功时均确认原受理，只提交一份消息和一个 Turn，只调度一次；若首个提交落盘失败，则两者均失败且该编号未被占用
 
 #### Scenario: 重试时 Agent 正忙
 - **WHEN** 客户端因响应丢失重发原编号，Agent 当前处于非 idle 状态
@@ -685,11 +634,11 @@ Adapter SHALL 将厂商协议或传输失败表示为带稳定代码的 `LlmErro
 - **THEN** 接入层取消底层请求并完成流清理，不留下后台持续读取或未处理异常
 
 ### Requirement: 持久化检查点失败的 Turn 结算
-后台排空写入失败时，系统 SHALL 记录服务端警告并保留原缓冲批次。执行检查点的 `flush()` 失败并传播到 Agent 时，Agent SHALL 将其归一为 `AgentError`，发出 `agent/error`，并在 Turn 的 `finally` 追加一个失败的 `turn/end`。失败记录 SHALL 保存 `reason: { kind: "error", error: { code, message } }`，无稳定分类时使用 `UNKNOWN`。
+执行期间任意结构化事件提交失败并传播到 Agent 时，Agent SHALL 将其归一为安全错误，发出 `agent/error`，并在 Turn 的 `finally` 尝试提交失败的 `turn/end`。失败记录 SHALL 保存 `reason: { kind: "error", error: { code, message } }`，无稳定分类时使用 `UNKNOWN`。若提交 `turn/end` 本身也失败，系统 SHALL 按终态提交失败规则自动驱逐该运行对象。
 
 #### Scenario: 首次模型请求前检查点失败
-- **WHEN** 当前 Turn 的 `flush()` 失败
-- **THEN** Agent 阻止模型请求，发出错误事件并追加失败终态。终态进入普通持久化缓冲，存储仍不可用时保留供后续排空
+- **WHEN** 首次模型请求前提交 `step/start` 或 `request/header` 失败并回滚
+- **THEN** Agent 阻止模型请求（Provider 调用次数为 0），发出 `agent/error` 并尝试提交失败 `turn/end`；若 `turn/end` 也提交失败则不伪造未落盘终态，自动卸载运行对象
 
 ### Requirement: Turn 驱动按原因结算
 Turn 驱动 SHALL 根据模型尝试与 Step 批次结果决定续答或终结。Turn 的持久终态由 `reason.kind` 表达。
@@ -961,3 +910,33 @@ Attempt 结算 SHALL 区分 completed、cancelled、failed、truncated。持久�
 #### Scenario: 取消或截断后提交新一轮输入
 - **WHEN** 系统为取消或截断后的下一轮构建模型上下文
 - **THEN** 排除该 Attempt 的部分输出，保留此前正式提交的 assistant 消息及与其工具调用配对的结算结果
+
+### Requirement: 在线会话提交先于发布
+已绑定写句柄的 `Session` SHALL 通过会话级异步串行 `commit()` 与 `commitBatch()` 写入事件，禁止绕过存储直接同步追加。每次提交 SHALL 先在串行边界内校验并构建不可变批次，再经写句柄原子落盘；落盘确认后 SHALL 安装进内存日志、更新 surface 与目录投影，并按 `seq` 同步发布 `session/event` 通知。落盘失败 SHALL 直接向调用方抛错，内存日志、序号、surface 与通知保持不变。未绑定写句柄的纯内存会话 SHALL 允许本地追加用于只读配平、分支准备与隔离测试。
+
+#### Scenario: 原子批次落盘成功后安装并发布
+- **WHEN** 已绑定写句柄的在线会话调用 `commitBatch()` 提交一批有效连续事件且底层事务提交成功
+- **THEN** 批次在数据库中原子落盘后才安装进内存日志、更新 surface 并按 `seq` 同步通知监听器，调用方收到已提交的不可变事件批次
+
+#### Scenario: 底层事务失败回滚后内存零污染
+- **WHEN** 已绑定写句柄的在线会话调用 `commit()` 或 `commitBatch()`，底层存储抛出瞬时错误并确认事务回滚
+- **THEN** 调用拒绝并抛出存储错误，内存日志、`seq`、surface 与目录投影均保持原状，不发布任何 `session/event` 通知；后续提交可从原 `seq` 正常继续
+
+#### Scenario: 已绑定写句柄后禁止同步追加
+- **WHEN** 调用方对已绑定写句柄的在线会话调用同步 `append()` 或 `appendBatch()`
+- **THEN** 立即抛出错误拒绝，不修改内存日志或触发持久化
+
+#### Scenario: 句柄与后端存储屏障等待在途提交
+- **WHEN** 调用已绑定写句柄的 `flush()` 或后端统一 `persistence.flush()`，且当前存在在途提交
+- **THEN** 先等待当前在途提交完成再执行底层存储屏障；后端统一 `flush()` 遇到单个会话失败时继续处理其余会话并以 `AggregateError` 汇总
+
+### Requirement: 终态提交失败的自动驱逐
+当活动 Turn 或独立压缩在 `finally` 收尾阶段提交终态事件（`turn/end` 或 `compaction/end`）本身发生持久化失败时，系统 SHALL 不向内存伪造未落盘终态，活动 Turn 发出 `agent/error`（独立维护压缩释放维护占用）后自动停止并从 `AgentManager` 驱逐该运行对象、释放写句柄，使后续请求或冷观察通过确定性中断恢复收口未闭合范围。
+
+#### Scenario: Turn 终态写入失败后自动卸载并自愈
+- **WHEN** 某 Turn 准备提交 `turn/end` 时底层存储故障导致提交失败
+- **THEN** 内存不追加未落盘 `turn/end`，系统发出 `agent/error` 并自动从 `AgentManager` 卸载该运行对象及释放写句柄；存储恢复后下次请求按需加载并执行确定性中断恢复，将遗留 Turn 结算为 `interrupted`
+
+#### Scenario: 独立压缩终态写入失败后自动卸载
+- **WHEN** 独立维护压缩在收尾提交 `compaction/end` 时底层存储故障导致提交失败
+- **THEN** 内存不追加未落盘 `compaction/end`，运行对象释放维护占用并从 `AgentManager` 卸载及释放写句柄，后续加载走确定性中断恢复收口未闭合压缩

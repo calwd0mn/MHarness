@@ -106,15 +106,15 @@
 - **THEN** 不再次替换，不增加修剪记录或替换代数
 
 ### Requirement: 工具结果修剪的事实保留与单轨批次提交
-修剪 SHALL 只改变工具结果块中的模型可见 content，保留消息 ID、角色与工具来源、turn/step、callId、已有 operationId、isError、error 和 meta。系统 SHALL 记录 `compaction/prune` 所遮蔽的节点及修剪前估算 token 数，并紧邻追加完整替换 `tool/result`（来源引用原结果）。整组记录与替换 SHALL 通过 `Session.appendBatch()` 同步校验、安装到内存 surface、推进一次替换代数并保序入队，随后等待 `session.flush()` 检查点确认；原始结果保留在日志中，后续摘要失败不撤销已提交修剪。
+修剪 SHALL 只改变工具结果块中的模型可见 content，保留消息 ID、角色与工具来源、turn/step、callId、已有 operationId、isError、error 和 meta。系统 SHALL 记录 `compaction/prune` 所遮蔽的节点及修剪前估算 token 数，并紧邻追加完整替换 `tool/result`（来源引用原结果）。整组记录与替换 SHALL 通过 `Session.commitBatch()` 在单次底层事务中原子落盘后再安装进内存 surface、推进一次替换代数并按 `seq` 发布事件；原始结果保留在日志中，后续摘要失败不撤销已提交修剪。
 
 #### Scenario: 修剪后摘要失败
-- **WHEN** 修剪批次已通过 `session.flush()` 提交，后续历史摘要失败
+- **WHEN** 修剪批次已通过 `Session.commitBatch()` 原子提交，后续历史摘要失败
 - **THEN** 修剪后的模型内容继续生效，原始内容仍可从日志读取，工具执行事实及审批决定均保持不变
 
 #### Scenario: 修剪批次检查点失败或事务回滚
-- **WHEN** 修剪批次已在内存成对接受，但底层存储事务回滚导致 `session.flush()` 失败
-- **THEN** 数据库不暴露半个修剪批次，完整批次保序保留在会话写缓冲队首，当次检查点直接报错并 fail-closed 阻止本轮后续摘要、业务模型与工具调用（调用次数为 0）；仅在确认原事务已完整回滚且底层故障恢复后，后续排空才按原序号完整落盘，若回滚无法确认则写连接退役并持续拒绝重放
+- **WHEN** 修剪批次经 `Session.commitBatch()` 提交时底层存储事务失败并确认回滚
+- **THEN** 数据库与内存均不暴露半个修剪批次，不更新 surface 或发布事件，当次提交直接报错并 fail-closed 阻止本轮后续摘要、业务模型与工具调用（调用次数为 0）；若回滚无法确认则写连接退役并持续拒绝后续写入
 
 ### Requirement: 审批绑定确切操作
 参数通过校验后 SHALL 写入 `tool/operation`，保存调用键、`operationId`、`toolName`、`toolVersion` 与不可变的 `validatedArgs`。免审批的操作也 SHALL 写入此事件。审批 SHALL 绑定该操作的工具身份、定义版本和参数，执行时 SHALL 使用同一份绑定。
@@ -139,13 +139,13 @@
 - **THEN** 两种情况均不请求审批。允许仍需通过执行前检查点及取消检查，拒绝保存原调用的结果且工具正文调用次数为零
 
 ### Requirement: 请求审批与持久化决定
-当策略返回 `ask`，系统 SHALL 确认 `tool/operation` 和 `approval/asked` 已提交，再通过普通服务调用 `approval/request` 向审批渠道发起请求并等待答复。等待 SHALL 释放 Session 串行区，Turn 保持活动。系统 SHALL 提交 `approval/decided` 后才按决定继续。仅 `allowed-once` 可以进入执行前检查点，其余结局 SHALL 保存配对的错误或取消结果。用户明确拒绝 SHALL 结束本轮。
+当策略返回 `ask`，系统 SHALL 确认 `tool/operation` 和 `approval/asked` 均已通过 `Session.commit()` 落盘提交，再通过普通服务调用 `approval/request` 向审批渠道发起请求并等待答复。等待 SHALL 释放 Session 提交串行区，Turn 保持活动。系统 SHALL 经 `Session.commit()` 落盘 `approval/decided` 后才按决定继续。仅 `allowed-once` 可以进入工具派发，其余结局 SHALL 保存配对的错误或取消结果。用户明确拒绝 SHALL 结束本轮。
 
 `approval/asked.data` SHALL 保存 `id`、`operationId`、`toolName`、`reason`，以及可用时的 `callId`。`approval/decided.data` SHALL 保存同一 `id`、`outcome` 和适用时的 `reason`。`outcome` 取 `allowed-once`、`rejected`、`cancelled` 或 `unavailable`。同一会话中每个审批 `id` 最多提交一个决定。
 
 #### Scenario: 审批记录写入失败
-- **WHEN** `approval/asked` 或 `approval/decided` 未通过持久化检查点
-- **THEN** 前者不发起审批交互，后者不进入工具派发，两者的工具正文调用次数均为零
+- **WHEN** `approval/asked` 或 `approval/decided` 提交落盘失败并回滚
+- **THEN** 失败事件不进入内存，前者不发起审批交互，后者不进入工具派发，两者的工具正文调用次数均为零
 
 #### Scenario: 无可用审批渠道
 - **WHEN** 持久化审批请求后发现没有可用审批渠道
@@ -175,15 +175,15 @@
 - **THEN** 返回 `404`，不创建审批或派发工具
 
 ### Requirement: 工具执行前持久化检查点
-系统 SHALL 在工具正文执行前确认对应 assistant 调用、操作信息及调度调用记录已持久化。需审批时还 SHALL 确认对应的 `approval/decided` 已持久化且为 `allowed-once`。检查点失败 SHALL 阻止工具执行。检查点完成后 SHALL 再次检查取消，再通过原子状态门进入派发。
+系统 SHALL 在工具正文执行前确认对应 assistant 调用、`tool/call` 与 `tool/operation` 均已通过 `Session.commit()` 完成落盘提交。需审批时还 SHALL 确认对应的 `approval/decided` 已落盘提交且为 `allowed-once`。上述任一提交失败 SHALL 直接阻止工具执行。落盘确认完成后 SHALL 再次检查取消，再通过原子状态门进入派发。
 
 #### Scenario: 调度调用记录无法落盘
-- **WHEN** 调度调用已被内存接受，但持久化确认失败
-- **THEN** 工具效果次数为零，不报告工具已执行，不把内存记录当作外部效果的证据
+- **WHEN** 提交 `tool/call` 或 `tool/operation` 时底层存储失败回滚
+- **THEN** 失败事件不进入内存，工具效果次数为零，不报告工具已执行
 
 #### Scenario: 等待检查点时取消
-- **WHEN** 等待工具执行前检查点期间用户取消，检查点随后成功
-- **THEN** 工具仍不执行，系统保存对应调用的未执行取消结果；若在结果保存前崩溃，恢复根据持久调度记录补写 `TOOL_OUTCOME_UNKNOWN` 失败，不断定工具正文已执行
+- **WHEN** 等待 `tool/operation` 或 `approval/decided` 提交落盘期间用户取消，提交随后成功
+- **THEN** 工具仍不执行，系统提交对应调用的 `ABORTED_BEFORE_DISPATCH` 取消结果；若在结果提交前崩溃，恢复根据持久调度记录补写 `TOOL_OUTCOME_UNKNOWN` 失败，不断定工具正文已执行
 
 ### Requirement: 按工具调用结算取消
 系统 SHALL 原子协调取消与工具派发。取消成功阻止派发时，系统 SHALL 按原调用标识保存失败结果，错误码为 `ABORTED_BEFORE_DISPATCH`。调用已发出时 SHALL 发送取消请求，保留已确认的工具结果，取消等待且没有最终结果时保存 `ABORTED` 失败。多个调用 SHALL 分别结算，已确认结果保留并与原调用配对。
