@@ -162,6 +162,10 @@ export type ModelSummary = Readonly<{
 export type ResolvedModelDescriptor = ModelSummary & Readonly<{
   /** 判断助手历史推理块是否由该模型发送；缺省时回退到 Adapter 级钩子或默认发送。 */
   includesAssistantReasoning?(params: GenerationParams, tools: readonly ModelTool[]): boolean;
+  /** 使用本次解析冻结的快照校验有效生成参数；提供时优先于 Adapter 级 `validateParams`。 */
+  validateParams?(params: GenerationParams): void;
+  /** 使用本次解析冻结的快照发起生成；提供时 Runtime 将在 `PreparedModel` 与 `prepareForSameRoute` 间锁定该入口。 */
+  generate?(request: ModelRequest, signal: AbortSignal): AsyncIterable<StreamChunk>;
 }>;
 
 /** 模型接入边界。Adapter 持有厂商连接、鉴权和取消所需资源。 */

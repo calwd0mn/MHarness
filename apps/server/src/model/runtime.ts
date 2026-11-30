@@ -226,7 +226,11 @@ export class LlmRuntime {
       reasoningEffort,
       stop: config.params?.stop,
     });
-    adapter.validateParams?.(effectiveParams, route.model);
+    if (resolved?.validateParams) {
+      resolved.validateParams(effectiveParams);
+    } else {
+      adapter.validateParams?.(effectiveParams, route.model);
+    }
     const defaults = {
       ...(config.params?.maxOutputTokens === undefined && maxOutputTokens !== undefined ? { maxTokens: maxOutputTokens } : {}),
       ...(config.params?.reasoningEffort === undefined && reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -244,6 +248,25 @@ export class LlmRuntime {
       : adapterIncludes
         ? (tools: readonly ModelTool[]) => adapterIncludes(effectiveParams, tools)
         : undefined;
+    // 显式委派而非浅拷贝，防止 class 实现的 ModelAdapter 丢失原型方法与私有字段访问，同时在 prepare -> generate / prepareForSameRoute 间冻结同一 resolved 快照。
+    const boundAdapter: ModelAdapter = resolved && (resolved.generate || resolved.validateParams)
+      ? {
+          ...(adapter.defaultParams === undefined ? {} : { defaultParams: adapter.defaultParams }),
+          ...(adapter.modelBudgets === undefined ? {} : { modelBudgets: adapter.modelBudgets }),
+          ...(adapter.modelInfo === undefined ? {} : { modelInfo: adapter.modelInfo }),
+          ...(adapter.listModels ? { listModels: () => adapter.listModels!() } : {}),
+          ...(adapterIncludes ? { includesAssistantReasoning: adapterIncludes } : {}),
+          resolveModel: () => resolved,
+          validateParams: (params, model) => {
+            if (resolved.validateParams) {
+              resolved.validateParams(params);
+            } else {
+              adapter.validateParams?.(params, model);
+            }
+          },
+          generate: (req, sig) => (resolved.generate ? resolved.generate(req, sig) : adapter.generate(req, sig)),
+        }
+      : adapter;
     const snapshot: PreparedModel = Object.freeze({
       route,
       effectiveParams,
@@ -253,9 +276,9 @@ export class LlmRuntime {
       ...(includesAssistantReasoning ? { includesAssistantReasoning } : {}),
       ...(adapterDefaults ? { adapterDefaults } : {}),
       generate: (input: ModelInput, signal: AbortSignal, options?: { readonly onFailureTerminal?: (reason: Extract<LlmFinishReason, { kind: "error" | "aborted" }>, cancellation: { readonly present: boolean; readonly value: unknown }) => void; readonly onCancellationGuard?: (reason: unknown) => void; readonly onAdapterError?: (error: unknown) => void }) =>
-        generate(adapter, { ...input, route, effectiveParams, timeouts }, signal, options),
+        generate(boundAdapter, { ...input, route, effectiveParams, timeouts }, signal, options),
     });
-    this.#preparedAdapters.set(snapshot, adapter);
+    this.#preparedAdapters.set(snapshot, boundAdapter);
     return snapshot;
   }
 }

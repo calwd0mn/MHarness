@@ -382,3 +382,77 @@ test("回归：动态 resolveModel 非法 budget 拒绝，且省略 includesAssi
   assert.equal(prepared.includesAssistantReasoning?.([]), true);
   assert.equal(adapterHookCalls, 1);
 });
+
+test("ResolvedModelDescriptor 绑定快照的 validateParams 与 generate 在 prepare 到 generate 及 prepareForSameRoute 跨阶段保持冻结（含 class Adapter）", async () => {
+  class DynamicSnapshotAdapter implements ModelAdapter {
+    version = 1;
+    readonly defaultParams = { temperature: 0.5 };
+    readonly #tag = "class-proto";
+
+    includesAssistantReasoning() {
+      return this.#tag === "class-proto";
+    }
+
+    resolveModel(model: string) {
+      const capturedVersion = this.version;
+      if (capturedVersion === 2) {
+        throw new RangeError(`快照 v2 已移除模型: ${model}`);
+      }
+      return {
+        id: model,
+        name: `Model v${capturedVersion}`,
+        budget: { contextWindow: 64_000, defaultOutputTokens: 4_096 },
+        info: { supportedReasoningEfforts: ["none", "high"], defaultReasoningEffort: "high" },
+        validateParams(params: { stop?: readonly string[] }) {
+          if (params.stop !== undefined) {
+            throw new RangeError(`v${capturedVersion} 不支持 stop`);
+          }
+        },
+        async *generate() {
+          yield { type: "text-delta" as const, index: 0, text: `from-v${capturedVersion}` };
+          yield stopChunk;
+        },
+      };
+    }
+
+    async *generate() {
+      throw new Error("不应回退到未绑定快照的 adapter.generate");
+    }
+  }
+
+  const adapter = new DynamicSnapshotAdapter();
+  const runtime = new LlmRuntime({ dyn: adapter });
+
+  const prepared = runtime.prepare({ provider: "dyn", model: "m1" });
+  assert.equal(prepared.includesAssistantReasoning?.([]), true);
+
+  // 切换底层版本（v2 已移除 m1），已冻结的 prepared 与 prepareForSameRoute 必须继续使用 v1 快照
+  adapter.version = 2;
+
+  const chunks: StreamChunk[] = [];
+  for await (const chunk of prepared.generate(input, new AbortController().signal)) {
+    chunks.push(chunk);
+  }
+  assert.deepEqual(chunks, [{ type: "text-delta", index: 0, text: "from-v1" }, stopChunk]);
+
+  // prepareForSameRoute 沿用 v1 快照进行参数校验与生成，不触发 v2 的移除报错
+  assert.throws(
+    () => runtime.prepareForSameRoute(prepared, { provider: "dyn", model: "m1", params: { stop: ["END"] } }),
+    /v1 不支持 stop/,
+  );
+  const derived = runtime.prepareForSameRoute(prepared, {
+    provider: "dyn",
+    model: "m1",
+    params: { reasoningEffort: "none" },
+  });
+  assert.equal(derived.includesAssistantReasoning?.([]), true);
+
+  const derivedChunks: StreamChunk[] = [];
+  for await (const chunk of derived.generate(input, new AbortController().signal)) {
+    derivedChunks.push(chunk);
+  }
+  assert.deepEqual(derivedChunks, [{ type: "text-delta", index: 0, text: "from-v1" }, stopChunk]);
+
+  // 新的 prepare() 读取新快照 v2
+  assert.throws(() => runtime.prepare({ provider: "dyn", model: "m1" }), /快照 v2 已移除模型/);
+});

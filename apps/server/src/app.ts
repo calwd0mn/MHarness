@@ -5,6 +5,7 @@ import {
 } from "@mharness/session-sqlite";
 import Fastify, { type FastifyHttpOptions } from "fastify";
 import type { Server } from "node:http";
+import { fileURLToPath } from "node:url";
 import { healthPath, healthResponseSchema } from "../../../config/health.ts";
 import { localConfig } from "../../../config/local.ts";
 import { AgentManager } from "./agent/manager.ts";
@@ -16,6 +17,12 @@ import type { RunTurn } from "./agent/react-agent.ts";
 import { SessionCommandController } from "./commands.ts";
 import { createMockAdapter } from "./model/providers/mock.ts";
 import { createDeepSeekAdapter } from "./model/providers/deepseek.ts";
+import {
+  MODELS_CONFIG_ENV,
+  createPiAiAdapters,
+  loadModelsConfig,
+  type ResolvedModelsConfig,
+} from "./model/providers/pi-ai/index.ts";
 import type { ModelConfig } from "./model/runtime.ts";
 import { LlmRuntime } from "./model/runtime.ts";
 import { ColdFollowCache } from "./session/cold-follow-cache.ts";
@@ -26,9 +33,12 @@ import { ApprovalService } from "./approval/service.ts";
 import { registerApprovalRoutes } from "./approval/routes.ts";
 
 const sessionsPath = `${localConfig.apiPrefix}/sessions`;
+const defaultModelsConfigPath = fileURLToPath(new URL("../../../config/models.json", import.meta.url));
 
-function configuredDeepSeekModel(): string {
-  return process.env.MHARNESS_MODEL_NAME?.trim() || "deepseek-v4-pro";
+function configuredDeepSeekModel(modelsConfig: ResolvedModelsConfig): string {
+  return process.env.MHARNESS_MODEL_NAME?.trim()
+    || (modelsConfig.default?.provider === "deepseek" ? modelsConfig.default.model : undefined)
+    || "deepseek-v4-pro";
 }
 
 function requestPath(target: string): string {
@@ -65,23 +75,56 @@ function configuredBudget(name: string): number | undefined {
   return Number(value);
 }
 
-function configuredModel(): ModelConfig {
-  const provider = process.env.MHARNESS_MODEL_PROVIDER ?? "mock";
-  if (provider === "mock") return { provider, model: "test-model" };
-  if (provider !== "deepseek") throw new TypeError("不支持的模型 Provider");
-  const number = (name: string) => process.env[name] === undefined ? undefined : Number(process.env[name]);
+function configuredParams(): ModelConfig["params"] {
+  const number = (name: string) => {
+    const raw = process.env[name]?.trim();
+    return raw ? Number(raw) : undefined;
+  };
   const stopValue = process.env.MHARNESS_MODEL_STOP;
   const stop: unknown = stopValue === undefined ? undefined : JSON.parse(stopValue);
   if (stop !== undefined && (!Array.isArray(stop) || stop.some((value: unknown) => typeof value !== "string"))) throw new TypeError("MHARNESS_MODEL_STOP 需要 JSON 字符串数组");
   const maxOutputTokens = number("MHARNESS_MODEL_MAX_TOKENS");
   const temperature = number("MHARNESS_MODEL_TEMPERATURE");
-  const reasoningEffort = process.env.MHARNESS_MODEL_REASONING_EFFORT;
-  return { provider, model: configuredDeepSeekModel(), params: {
+  const reasoningEffort = process.env.MHARNESS_MODEL_REASONING_EFFORT?.trim() || undefined;
+  const params = {
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(temperature === undefined ? {} : { temperature }),
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(stop === undefined ? {} : { stop: stop as string[] }),
-  } };
+  };
+  return Object.keys(params).length ? params : undefined;
+}
+
+function configuredModel(modelsConfig: ResolvedModelsConfig): ModelConfig {
+  const envProvider = process.env.MHARNESS_MODEL_PROVIDER?.trim();
+  const envModel = process.env.MHARNESS_MODEL_NAME?.trim();
+  if (envProvider) {
+    if (envProvider === "mock") return { provider: "mock", model: "test-model" };
+    if (envProvider === "deepseek") {
+      const params = configuredParams();
+      return { provider: "deepseek", model: configuredDeepSeekModel(modelsConfig), ...(params ? { params } : {}) };
+    }
+    if (modelsConfig.providers.has(envProvider)) {
+      const model = envModel || (modelsConfig.default?.provider === envProvider ? modelsConfig.default.model : undefined);
+      if (!model) throw new TypeError(`使用模型 Provider "${envProvider}" 时必须设置 MHARNESS_MODEL_NAME`);
+      const params = configuredParams();
+      return { provider: envProvider, model, ...(params ? { params } : {}) };
+    }
+    throw new TypeError("不支持的模型 Provider");
+  }
+  if (modelsConfig.default) {
+    const model = envModel || modelsConfig.default.model;
+    if (modelsConfig.default.provider === "mock") {
+      return { provider: "mock", model };
+    }
+    const params = configuredParams();
+    return {
+      provider: modelsConfig.default.provider,
+      model,
+      ...(params ? { params } : {}),
+    };
+  }
+  return { provider: "mock", model: "test-model" };
 }
 
 function createHttpApp(logger: boolean) {
@@ -107,15 +150,20 @@ function createHttpApp(logger: boolean) {
 }
 
 /**
- * 打开新版 SQLite 数据库并组装会话创建和持久历史接口。启动阶段仅 O(1) 恢复目录投影，遗留会话按需加载时惰性修复。
+ * 加载静态多提供方模型配置、打开新版 SQLite 数据库并组装会话创建和持久历史接口。启动阶段仅 O(1) 恢复目录投影，遗留会话按需加载时惰性修复。
  * @param path - 新版库路径，父目录必须存在。
  * @param logger - 是否启用 HTTP 日志，默认关闭。
- * @param runTurn - 可替换的 Turn 驱动。缺省时按环境配置选择模型，未配置 Provider 时使用进程内模拟模型。
- * @param options - 可注入工具注册表、共享审批服务和模型 HTTP 传输；默认提供 HTTP 审批渠道。
+ * @param runTurn - 可替换的 Turn 驱动。缺省时按环境变量与静态模型配置选择模型，均未配置时使用进程内模拟模型。
+ * @param options - 可注入工具注册表、共享审批服务、直连 DeepSeek 的模型 HTTP 传输及自定义模型配置默认路径；默认提供 HTTP 审批渠道。
  * @returns 尚未开始监听的应用；完成 ready 或 listen 后，可通过 getDecorator("sessionCommands") 获取进程内命令；调用方须关闭应用以释放存储及实例锁。
- * @throws 实例锁冲突或存储格式不受支持时拒绝。
+ * @throws 模型配置非法或与保留路由冲突（在打开数据库前拒绝），或实例锁冲突、存储格式不受支持时拒绝。
  */
-export async function createEventSessionApp(path: string, logger = false, runTurn?: RunTurn, options: { approvalService?: ApprovalService; toolRegistry?: ToolRegistry; modelFetch?: typeof fetch } = {}) {
+export async function createEventSessionApp(path: string, logger = false, runTurn?: RunTurn, options: { approvalService?: ApprovalService; toolRegistry?: ToolRegistry; modelFetch?: typeof fetch; modelsConfigPath?: string } = {}) {
+  // 在打开 SQLite 数据库与获取实例锁之前加载并校验模型配置，确保非法配置 fail-fast 且不留下库文件或锁。
+  const modelsConfig = await loadModelsConfig({
+    defaultPath: options.modelsConfigPath ?? defaultModelsConfigPath,
+    envPath: process.env[MODELS_CONFIG_ENV],
+  });
   const database = await SqliteSessionDatabase.open(path);
   let persistence: SqliteSessionPersistence | undefined;
   try {
@@ -124,7 +172,8 @@ export async function createEventSessionApp(path: string, logger = false, runTur
     const projectionStore = new SqliteSessionProjectionStore(database);
     const app = createHttpApp(logger);
     const approvalService = options.approvalService ?? new ApprovalService();
-    const runtime = new LlmRuntime({ mock: { ...createMockAdapter((request) => {
+    const piAiAdapters = createPiAiAdapters({ profiles: () => modelsConfig.providers });
+    const runtime = new LlmRuntime({ ...piAiAdapters, mock: { ...createMockAdapter((request) => {
         const text = request.messages.findLast((message) => message.role === "user")?.text ?? "";
         return [
           { delayMs: 100, chunk: { type: "text", delta: "模拟回答：" } },
@@ -139,7 +188,7 @@ export async function createEventSessionApp(path: string, logger = false, runTur
         const defaultOutputTokens = configuredBudget("MHARNESS_MODEL_DEFAULT_OUTPUT_TOKENS");
         return { ...createDeepSeekAdapter({ apiKey, ...(baseUrl === undefined ? {} : { baseUrl }),
           ...(options.modelFetch ? { fetch: options.modelFetch } : {}) }),
-          modelBudgets: { [configuredDeepSeekModel()]: { ...(contextWindow === undefined ? {} : { contextWindow }),
+          modelBudgets: { [configuredDeepSeekModel(modelsConfig)]: { ...(contextWindow === undefined ? {} : { contextWindow }),
             ...(defaultOutputTokens === undefined ? {} : { defaultOutputTokens }) } } };
       } });
     const warnCompaction = (context: StepHookContext, entry: "pressure" | "context-overflow", reason: string) => {
@@ -148,7 +197,7 @@ export async function createEventSessionApp(path: string, logger = false, runTur
     };
     const driver = runTurn ?? createModelTurnDriver({
       toolRegistry: options.toolRegistry, approvalService, runtime,
-      config: configuredModel,
+      config: () => configuredModel(modelsConfig),
       systemPrompt: () => "你是一个中文助手。",
       preStep: (context, operations) => runPreStepPressure(context, operations,
         reason => warnCompaction(context, "pressure", reason), localConfig.compaction.compactionRetries),
@@ -163,10 +212,10 @@ export async function createEventSessionApp(path: string, logger = false, runTur
     agents.onLoaded((agent) => directory.observeAgent(agent));
     agents.onSessionCreated((session) => directory.register(session));
     const commands = new SessionCommandController(agents, () => {
-      const businessModel = runtime.prepare(configuredModel(), { recordable: true });
+      const businessModel = runtime.prepare(configuredModel(modelsConfig), { recordable: true });
       const businessTools = options.toolRegistry?.definitions() ?? [];
       return { runtime, businessModel, businessTools, retainTokens: 0,
-        ...(businessModel.route.provider === "deepseek" ? { disableReasoningEffort: "none" } : {}) };
+        ...(businessModel.disableReasoningEffort ? { disableReasoningEffort: businessModel.disableReasoningEffort } : {}) };
     });
     let recovered = false;
     app.decorate("sessionCommands", { getter: () => {
