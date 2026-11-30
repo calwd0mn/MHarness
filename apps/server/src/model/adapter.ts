@@ -146,6 +146,24 @@ export type ModelBudget = Readonly<{
   defaultOutputTokens?: number;
 }>;
 
+/** 模型可接受的输入模态。 */
+export type ModelModality = "text" | "image";
+
+/** 目录查询与模型准备共用的单个模型静态描述。 */
+export type ModelSummary = Readonly<{
+  id: string;
+  name: string;
+  budget?: ModelBudget;
+  info?: ModelInfo;
+  inputModalities?: readonly ModelModality[];
+}>;
+
+/** 按模型标识动态解析得到的能力快照。 */
+export type ResolvedModelDescriptor = ModelSummary & Readonly<{
+  /** 判断助手历史推理块是否由该模型发送；缺省时回退到 Adapter 级钩子或默认发送。 */
+  includesAssistantReasoning?(params: GenerationParams, tools: readonly ModelTool[]): boolean;
+}>;
+
 /** 模型接入边界。Adapter 持有厂商连接、鉴权和取消所需资源。 */
 export interface ModelAdapter {
   /** 按模型 ID 精确登记的本地容量，不影响生成参数。 */
@@ -162,11 +180,26 @@ export interface ModelAdapter {
   readonly modelInfo?: ModelInfo;
 
   /**
+   * 按模型标识动态解析单模型能力；实现此方法后 Runtime 以该方法返回值作为单模型能力的完整来源，不再跨字段回退静态 modelBudgets 或 modelInfo。
+   * @param model - 请求的模型标识。
+   * @returns 该模型的能力描述快照。
+   * @throws 模型未登记或不可服务时抛出错误。
+   */
+  resolveModel?(model: string): ResolvedModelDescriptor;
+
+  /**
+   * 返回当前 Adapter 可服务的只读模型目录清单，不含凭据信息。
+   * @returns 模型摘要列表。
+   */
+  listModels?(): readonly ModelSummary[];
+
+  /**
    * 检查合并默认值后的生成参数；准备阶段执行，失败时不得发起请求。
    * @param params - Runtime 已通用校验的有效参数。
+   * @param model - 本次准备的目标模型标识。
    * @throws 参数不受该模型支持时抛出错误。
    */
-  validateParams?(params: GenerationParams): void;
+  validateParams?(params: GenerationParams, model?: string): void;
 
   /**
    * 发起一次模型请求并交付统一流。正常结束时交付 finish，失败或取消时抛出 LlmError。

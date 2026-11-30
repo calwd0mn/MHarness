@@ -221,3 +221,164 @@ test("提前退出关闭 Adapter，正常 finish 交付前也关闭流且不读�
   }
   assert.deepEqual(chunks, [textChunk, stopChunk]);
 });
+
+test("多模型 Adapter 按模型动态解析容量、推理档位、模态且不跨字段回退静态 modelInfo", async () => {
+  const seenValidations: { model?: string; reasoningEffort?: string }[] = [];
+  const sourceModalities: ("text" | "image")[] = ["text", "image"];
+  const sourceEfforts = ["none", "low", "high"];
+  const multiAdapter: ModelAdapter = {
+    ...createMockAdapter(() => [{ chunk: stopChunk }]),
+    // 故意挂上静态 modelInfo，验证实现 resolveModel 时不会对非推理模型误回退静态 modelInfo
+    modelInfo: { supportedReasoningEfforts: ["none", "max"], defaultReasoningEffort: "max" },
+    resolveModel(model) {
+      if (model === "reasoner") {
+        return {
+          id: "reasoner",
+          name: "Reasoner",
+          budget: { contextWindow: 128_000, defaultOutputTokens: 8_192 },
+          info: { supportedReasoningEfforts: sourceEfforts, defaultReasoningEffort: "high" },
+          inputModalities: sourceModalities,
+          includesAssistantReasoning(params) {
+            return this.id === "reasoner" && params.reasoningEffort !== "none";
+          },
+        };
+      }
+      if (model === "fast") {
+        return {
+          id: "fast",
+          name: "Fast",
+          budget: { contextWindow: 32_000, defaultOutputTokens: 4_096 },
+          inputModalities: ["text"],
+        };
+      }
+      throw new RangeError(`未知模型: ${model}`);
+    },
+    listModels() {
+      return [
+        {
+          id: "reasoner",
+          name: "Reasoner",
+          budget: { contextWindow: 128_000, defaultOutputTokens: 8_192 },
+          info: { supportedReasoningEfforts: sourceEfforts, defaultReasoningEffort: "high" },
+          inputModalities: sourceModalities,
+        },
+        {
+          id: "fast",
+          name: "Fast",
+          budget: { contextWindow: 32_000, defaultOutputTokens: 4_096 },
+          inputModalities: ["text"],
+        },
+      ];
+    },
+    validateParams(params, model) {
+      seenValidations.push({ model, reasoningEffort: params.reasoningEffort });
+      if (model === "fast" && params.reasoningEffort !== undefined) {
+        throw new RangeError("fast 模型不支持推理参数");
+      }
+    },
+  };
+
+  let factoryCalls = 0;
+  const runtime = new LlmRuntime({
+    multi: multiAdapter,
+    lazyFactory: () => {
+      factoryCalls++;
+      throw new TypeError("未配置密钥，不应在 listModels 中被调用");
+    },
+    legacy: {
+      ...createMockAdapter(() => [{ chunk: stopChunk }]),
+      modelBudgets: { "legacy-1": { contextWindow: 64_000 } },
+      modelInfo: { supportedReasoningEfforts: ["none"] },
+    },
+  });
+
+  const r1 = runtime.prepare({ provider: "multi", model: "reasoner" });
+  assert.deepEqual(r1.modelBudget, { contextWindow: 128_000, defaultOutputTokens: 8_192 });
+  assert.equal(r1.effectiveParams.reasoningEffort, "high");
+  assert.equal(r1.disableReasoningEffort, "none");
+  assert.deepEqual(r1.inputModalities, ["text", "image"]);
+  assert.ok(Object.isFrozen(r1.inputModalities));
+  assert.equal(r1.includesAssistantReasoning?.([]), true);
+
+  const summary = runtime.prepareForSameRoute(r1, {
+    provider: "multi",
+    model: "reasoner",
+    params: { reasoningEffort: r1.disableReasoningEffort },
+  });
+  assert.equal(summary.effectiveParams.reasoningEffort, "none");
+  assert.equal(summary.includesAssistantReasoning?.([]), false);
+
+  // 非推理模型 resolveModel 返回无 info，不得误回退静态 modelInfo
+  const r2 = runtime.prepare({ provider: "multi", model: "fast" });
+  assert.deepEqual(r2.modelBudget, { contextWindow: 32_000, defaultOutputTokens: 4_096 });
+  assert.equal(r2.effectiveParams.reasoningEffort, undefined);
+  assert.equal(r2.disableReasoningEffort, undefined);
+  assert.deepEqual(r2.inputModalities, ["text"]);
+
+  assert.throws(() => runtime.prepare({ provider: "multi", model: "missing" }), /未知模型/);
+  assert.throws(() => runtime.prepare({ provider: "multi", model: "fast", params: { reasoningEffort: "high" } }), /不支持推理/);
+  assert.deepEqual(seenValidations.slice(0, 3), [
+    { model: "reasoner", reasoningEffort: "high" },
+    { model: "reasoner", reasoningEffort: "none" },
+    { model: "fast", reasoningEffort: undefined },
+  ]);
+
+  // 静态旧 Adapter 仍保持回退兼容，未声明 inputModalities 时省略属性
+  const legacyPrepared = runtime.prepare({ provider: "legacy", model: "legacy-1" });
+  assert.deepEqual(legacyPrepared.modelBudget, { contextWindow: 64_000 });
+  assert.equal(legacyPrepared.disableReasoningEffort, "none");
+  assert.equal("inputModalities" in legacyPrepared, false);
+
+  // 只读目录查询：跳过工厂函数不产生副作用，且返回深冻结副本
+  const listed = runtime.listModels();
+  assert.equal(factoryCalls, 0);
+  assert.deepEqual(
+    listed.map((item) => [item.provider, item.id, item.inputModalities]),
+    [["multi", "reasoner", ["text", "image"]], ["multi", "fast", ["text"]]],
+  );
+  assert.ok(Object.isFrozen(listed));
+  assert.ok(Object.isFrozen(listed[0]));
+  assert.ok(Object.isFrozen(listed[0].budget));
+  assert.ok(Object.isFrozen(listed[0].info));
+  assert.ok(Object.isFrozen(listed[0].info?.supportedReasoningEfforts));
+  assert.ok(Object.isFrozen(listed[0].inputModalities));
+  sourceModalities.push("text");
+  sourceEfforts.push("max");
+  assert.deepEqual(listed[0].inputModalities, ["text", "image"]);
+  assert.deepEqual(listed[0].info?.supportedReasoningEfforts, ["none", "low", "high"]);
+
+  assert.deepEqual(runtime.listModels("lazyFactory"), []);
+  assert.deepEqual(runtime.listModels("legacy"), []);
+  assert.throws(() => runtime.listModels("unknown"), /not registered/);
+  assert.throws(() => runtime.listModels(""), /provider/);
+  assert.throws(() => runtime.listModels("   "), /provider/);
+});
+
+test("回归：动态 resolveModel 非法 budget 拒绝，且省略 includesAssistantReasoning 时回退 Adapter 级钩子", () => {
+  let adapterHookCalls = 0;
+  const adapter: ModelAdapter = {
+    ...createMockAdapter(() => [{ chunk: stopChunk }]),
+    includesAssistantReasoning(params) {
+      adapterHookCalls++;
+      return params.reasoningEffort !== "none";
+    },
+    resolveModel(model) {
+      if (model === "bad-budget") {
+        return { id: "bad-budget", name: "Bad", budget: { contextWindow: 0 } };
+      }
+      return {
+        id: "fallback-hook",
+        name: "Fallback Hook",
+        budget: { contextWindow: 32_000 },
+        info: { supportedReasoningEfforts: ["none", "high"], defaultReasoningEffort: "high" },
+      };
+    },
+  };
+
+  const runtime = new LlmRuntime({ dyn: adapter });
+  assert.throws(() => runtime.prepare({ provider: "dyn", model: "bad-budget" }), /Invalid model budget/);
+
+  const prepared = runtime.prepare({ provider: "dyn", model: "fallback-hook" });
+  assert.equal(prepared.includesAssistantReasoning?.([]), true);
+  assert.equal(adapterHookCalls, 1);
+});

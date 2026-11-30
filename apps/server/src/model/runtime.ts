@@ -7,11 +7,16 @@ import type {
   ModelAdapter,
   ModelBudget,
   ModelInput,
+  ModelModality,
+  ModelSummary,
   ModelTool,
   ModelRequest,
   ModelRoute,
   RequestTimeouts,
 } from "./adapter.ts";
+
+/** 附带已注册 Provider 标识的只读模型目录项。 */
+export type ProviderModelSummary = ModelSummary & Readonly<{ provider: string }>;
 
 /** 一次模型调用的配置。请求参数优先于 Adapter 默认值。 */
 export type ModelConfig = ModelRoute & Readonly<{
@@ -23,6 +28,8 @@ export type ModelConfig = ModelRoute & Readonly<{
 export interface PreparedModel {
   /** 当前模型的本地容量快照，缺省表示没有声明。 */
   readonly modelBudget?: ModelBudget;
+  /** 当前模型可接受的输入模态快照，静态 Adapter 未声明时省略。 */
+  readonly inputModalities?: readonly ModelModality[];
   /** Adapter 明确支持关闭推理时，可作为摘要推理设置使用的值。 */
   readonly disableReasoningEffort?: "none";
   /** 按本次固定参数判断工具列表下是否发送助手推理；缺省表示发送。 */
@@ -85,6 +92,33 @@ function timeoutMs(value: number): number {
   return value;
 }
 
+function freezeModelSummary(provider: string, summary: ModelSummary): ProviderModelSummary {
+  const budget = summary.budget
+    ? Object.freeze({
+        ...(summary.budget.contextWindow === undefined ? {} : { contextWindow: summary.budget.contextWindow }),
+        ...(summary.budget.defaultOutputTokens === undefined ? {} : { defaultOutputTokens: summary.budget.defaultOutputTokens }),
+      })
+    : undefined;
+  const info = summary.info
+    ? Object.freeze({
+        ...(summary.info.defaultMaxTokens === undefined ? {} : { defaultMaxTokens: summary.info.defaultMaxTokens }),
+        ...(summary.info.supportedReasoningEfforts === undefined
+          ? {}
+          : { supportedReasoningEfforts: Object.freeze([...summary.info.supportedReasoningEfforts]) }),
+        ...(summary.info.defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort: summary.info.defaultReasoningEffort }),
+      })
+    : undefined;
+  const inputModalities = summary.inputModalities ? Object.freeze([...summary.inputModalities]) : undefined;
+  return Object.freeze({
+    provider,
+    id: summary.id,
+    name: summary.name,
+    ...(budget ? { budget } : {}),
+    ...(info ? { info } : {}),
+    ...(inputModalities ? { inputModalities } : {}),
+  });
+}
+
 /** 解析模型配置并统一流终态。每次生成只调用一次选定的 Adapter。 */
 export class LlmRuntime {
   readonly #adapters: ReadonlyMap<string, ModelAdapter | (() => ModelAdapter)>;
@@ -96,6 +130,31 @@ export class LlmRuntime {
    */
   constructor(adapters: Readonly<Record<string, ModelAdapter | (() => ModelAdapter)>>) {
     this.#adapters = new Map(Object.entries(adapters));
+  }
+
+  /**
+   * 查询已注册 Provider 的只读模型目录，不含凭据信息。
+   * 仅枚举静态注册的 Adapter 实例，跳过工厂函数以避免触发无密钥校验或外部副作用。
+   * @param provider - 可选的 Provider 标识；省略时汇总全部静态已注册 Provider。
+   * @returns 深冻结的模型摘要只读数组。
+   * @throws 指定了空字符串或未注册的 Provider 时抛出 TypeError。
+   */
+  listModels(provider?: string): readonly ProviderModelSummary[] {
+    if (provider !== undefined) {
+      const key = requiredId(provider, "provider");
+      const registration = this.#adapters.get(key);
+      if (!registration) throw new TypeError("Model provider is not registered");
+      if (typeof registration === "function") return Object.freeze([]);
+      return Object.freeze((registration.listModels?.() ?? []).map((item) => freezeModelSummary(key, item)));
+    }
+    const items: ProviderModelSummary[] = [];
+    for (const [key, registration] of this.#adapters.entries()) {
+      if (typeof registration === "function") continue;
+      for (const item of registration.listModels?.() ?? []) {
+        items.push(freezeModelSummary(key, item));
+      }
+    }
+    return Object.freeze(items);
   }
 
   /**
@@ -133,9 +192,13 @@ export class LlmRuntime {
       model: requiredId(config.model, "model"),
       ...(config.endpointId === undefined ? {} : { endpointId: requiredId(config.endpointId, "endpointId") }),
     });
-    const modelBudgets = adapter.modelBudgets;
-    const declaration = modelBudgets && Object.hasOwn(modelBudgets, route.model)
-      ? modelBudgets[route.model] : undefined;
+    // 以 resolveModel 是否存在作为动态/静态能力解析的整体分界，防止多模型 Adapter 下的非推理模型跨字段误继承静态 modelInfo。
+    const dynamic = adapter.resolveModel !== undefined;
+    const resolved = dynamic ? adapter.resolveModel!(route.model) : undefined;
+    const modelBudgets = dynamic ? undefined : adapter.modelBudgets;
+    const declaration = dynamic
+      ? resolved?.budget
+      : (modelBudgets && Object.hasOwn(modelBudgets, route.model) ? modelBudgets[route.model] : undefined);
     const contextWindow = declaration?.contextWindow;
     const defaultOutputTokens = declaration?.defaultOutputTokens;
     for (const value of [contextWindow, defaultOutputTokens]) {
@@ -145,10 +208,11 @@ export class LlmRuntime {
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(defaultOutputTokens === undefined ? {} : { defaultOutputTokens }),
     }) : undefined;
+    const inputModalities = resolved?.inputModalities ? Object.freeze([...resolved.inputModalities]) : undefined;
     if (options.recordable && config.params?.temperature === undefined && adapter.defaultParams?.temperature !== undefined) {
       throw new TypeError("当前日志不能记录未显式覆盖的模型默认温度");
     }
-    const info = adapter.modelInfo;
+    const info = dynamic ? resolved?.info : adapter.modelInfo;
     const reasoningEffort = config.params?.reasoningEffort ?? info?.defaultReasoningEffort ?? adapter.defaultParams?.reasoningEffort;
     if (reasoningEffort !== undefined && info?.supportedReasoningEfforts &&
         !info.supportedReasoningEfforts.includes(reasoningEffort)) {
@@ -162,7 +226,7 @@ export class LlmRuntime {
       reasoningEffort,
       stop: config.params?.stop,
     });
-    adapter.validateParams?.(effectiveParams);
+    adapter.validateParams?.(effectiveParams, route.model);
     const defaults = {
       ...(config.params?.maxOutputTokens === undefined && maxOutputTokens !== undefined ? { maxTokens: maxOutputTokens } : {}),
       ...(config.params?.reasoningEffort === undefined && reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -173,13 +237,20 @@ export class LlmRuntime {
       idleTimeoutMs: timeoutMs(config.timeouts?.idleTimeoutMs ?? localConfig.model.idleTimeoutMs),
     });
 
-    const includesAssistantReasoning = adapter.includesAssistantReasoning?.bind(adapter);
+    const resolvedIncludes = resolved?.includesAssistantReasoning;
+    const adapterIncludes = adapter.includesAssistantReasoning?.bind(adapter);
+    const includesAssistantReasoning = resolvedIncludes
+      ? (tools: readonly ModelTool[]) => resolvedIncludes.call(resolved, effectiveParams, tools)
+      : adapterIncludes
+        ? (tools: readonly ModelTool[]) => adapterIncludes(effectiveParams, tools)
+        : undefined;
     const snapshot: PreparedModel = Object.freeze({
       route,
       effectiveParams,
       ...(modelBudget ? { modelBudget } : {}),
+      ...(inputModalities ? { inputModalities } : {}),
       ...(info?.supportedReasoningEfforts?.includes("none") ? { disableReasoningEffort: "none" as const } : {}),
-      ...(includesAssistantReasoning ? { includesAssistantReasoning: (tools: readonly ModelTool[]) => includesAssistantReasoning(effectiveParams, tools) } : {}),
+      ...(includesAssistantReasoning ? { includesAssistantReasoning } : {}),
       ...(adapterDefaults ? { adapterDefaults } : {}),
       generate: (input: ModelInput, signal: AbortSignal, options?: { readonly onFailureTerminal?: (reason: Extract<LlmFinishReason, { kind: "error" | "aborted" }>, cancellation: { readonly present: boolean; readonly value: unknown }) => void; readonly onCancellationGuard?: (reason: unknown) => void; readonly onAdapterError?: (error: unknown) => void }) =>
         generate(adapter, { ...input, route, effectiveParams, timeouts }, signal, options),
