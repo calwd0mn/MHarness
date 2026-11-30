@@ -26,7 +26,7 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
     });
     assert.equal(agent.state, "maintenance");
     assert.deepEqual(await agent.prompt(request), { accepted: true });
-    await assert.rejects(agent.prompt({ ...request, requestId: "new" }), { code: "agent_busy" });
+    assert.deepEqual(await agent.prompt({ ...request, requestId: "new" }), { accepted: true });
     await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_busy" });
     let idle = false;
     const waiting = agent.waitForIdle().then(() => { idle = true; });
@@ -36,7 +36,7 @@ test("维护任务保留返回值并与 prompt 共用准入", async () => {
     assert.equal(await task, "result");
     await waiting;
     assert.equal(agent.state, "idle");
-    assert.equal(agent.session.snapshot().events.filter((event) => event.type === "user/message").length, 1);
+    assert.equal(agent.session.snapshot().events.filter((event) => event.type === "user/message").length, 2);
     const failure = new Error("maintenance");
     await assert.rejects(agent.runMaintenance(async () => { throw failure; }), (error) => error === failure);
     await agent.waitForIdle();
@@ -91,7 +91,7 @@ test("继承的用户编号不占用子会话的受理编号", async () => {
   }
 });
 
-test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
+test("并发受理去重、运行期排队和重启查重", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agent-test-"));
   const db = await openTestSqlite(join(dir, "db.sqlite"));
   const store = db.persistence;
@@ -105,7 +105,7 @@ test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
     await session.commit({ type: "step/start", data: { turn, step } });
     calls++;
     entered();
-    await new Promise<void>((resolve) => { release = resolve; });
+    if (calls === 1) await new Promise<void>((resolve) => { release = resolve; });
     await session.commit({ type: "step/end", data: { turn, step } });
     await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
   });
@@ -115,14 +115,14 @@ test("并发受理去重、忙碌拒绝、取消和重启查重", async () => {
     assert.deepEqual(await Promise.all([commands.prompt(request), commands.prompt({ ...request, content: [{ type: "text", text: "other" }] })]), [{ accepted: true }, { accepted: true }]);
     await started;
     assert.equal(calls, 1);
-    await assert.rejects(commands.prompt({ ...request, requestId: "new" }), { code: "agent_busy" });
+    assert.deepEqual(await commands.prompt({ ...request, requestId: "new" }), { accepted: true });
     const agent = manager.get("s"); assert.ok(agent);
     assert.equal(agent.session.snapshot().events.filter((event) => event.type === "user/message").length, 1);
     release?.(); await agent.waitForIdle();
     await manager.close();
     const reopened = new AgentManager(store, async () => { calls++; });
     assert.deepEqual(await new SessionCommandController(reopened).prompt(request), { accepted: true });
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
     await reopened.close();
   } finally { release?.(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
 });
@@ -176,7 +176,7 @@ test("加载通知同步连接观察，取消等待驱动退出并关闭释放�
     const agent = manager.get("s"); assert.ok(agent);
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(agent.snapshot().assistantStream.activeAttempt?.nextIndex, 1);
-    assert.deepEqual(observations.slice(0, 5), ["event", "event", "event", "start", "chunk"]);
+    assert.deepEqual(observations.slice(0, 7), ["event", "event", "event", "event", "event", "start", "chunk"]);
     await manager.close(); assert.equal(stopped, true);
     const next = await store.open("s", "write"); assert.ok(next); await next.close();
   } finally { await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
@@ -287,9 +287,9 @@ test("驱动异常后仅在修复并提交遗留范围后开放新 Turn", async 
     await persisted.close();
     const secondEntered = new Promise<void>((resolve) => { entered = resolve; });
     await commands.prompt({ ...request, requestId: "second" });
+    await secondEntered;
     const types = agent.session.snapshot().events.map((event) => event.type);
     assert.ok(types.indexOf("turn/end") < types.lastIndexOf("turn/start"));
-    await secondEntered;
     release?.();
     await agent.waitForIdle();
   } finally {

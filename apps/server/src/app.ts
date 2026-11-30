@@ -5,6 +5,7 @@ import {
 } from "@mharness/session-sqlite";
 import Fastify, { type FastifyHttpOptions } from "fastify";
 import type { Server } from "node:http";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { healthPath, healthResponseSchema } from "../../../config/health.ts";
 import { localConfig } from "../../../config/local.ts";
@@ -33,7 +34,8 @@ import { ApprovalService } from "./approval/service.ts";
 import { registerApprovalRoutes } from "./approval/routes.ts";
 
 const sessionsPath = `${localConfig.apiPrefix}/sessions`;
-const defaultModelsConfigPath = fileURLToPath(new URL("../../../config/models.json", import.meta.url));
+// 先转换当前模块路径再用 node:path 拼接，避免 Vitest/Vite 将 JSON 路径改写成非 file: 的浏览器资源 URL。
+const defaultModelsConfigPath = resolve(dirname(fileURLToPath(import.meta.url)), "../../../config/models.json");
 
 function configuredDeepSeekModel(modelsConfig: ResolvedModelsConfig): string {
   return process.env.MHARNESS_MODEL_NAME?.trim()

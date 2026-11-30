@@ -33,3 +33,5 @@ export { promptRequestSchema, promptResponseSchema } from "./prompt.ts";
 export type { PromptRequest, PromptResponse } from "./prompt.ts";
 export { approvalDecisionRequestSchema, approvalDecisionSchema } from "./approval.ts";
 export type { ApprovalReply, ApprovalOutcome } from "./approval.ts";
+export { inboxActionRequestSchema } from "./inbox.ts";
+export type { InboxActionRequest } from "./inbox.ts";

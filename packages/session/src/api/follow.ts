@@ -66,7 +66,7 @@ export const followFrameSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     type: z.literal("agent/error"),
-    turn: z.int().positive(),
+    turn: z.int().positive().nullable(),
     message: z.string(),
   }),
   z.strictObject({

@@ -1,5 +1,6 @@
 import { sessionSummarySchema, type SessionDirectorySnapshot, type SessionSummary, type SessionDirectoryFrame } from "@mharness/session/contracts";
 import {
+  isOwnInboxEnqueue,
   Session,
   type SessionPersistence,
   type SessionPersistenceSnapshot,
@@ -195,10 +196,12 @@ export class SessionDirectory implements SessionDirectorySubscription {
     const observationOff = agent.onObservation(notice => {
       if (notice.type === "event") {
         const event = notice.event;
-        if (event.type === "turn/start" && baseline.blank) {
+        const enqueue = isOwnInboxEnqueue(event, agent.session.inheritedEventCount);
+        if ((event.type === "turn/start" || enqueue) && baseline.blank) {
           update({ ...baseline, blank: false }, event.seq);
           this.#emit({ type: "api-session/updated", sessionId: id, blank: false, seq: event.seq, revision: ++this.#revision });
-        } else if (event.type === "user/message" && event.data.source.kind === "user" && event.time > baseline.updatedAt) {
+        }
+        if ((enqueue || (event.type === "user/message" && event.data.source.kind === "user")) && event.time > baseline.updatedAt) {
           update({ ...baseline, updatedAt: event.time }, event.seq);
           this.#emit({ type: "api-session/activity", sessionId: id, updatedAt: event.time, revision: ++this.#revision });
         }

@@ -428,7 +428,8 @@ test("冷 follow 观察未闭合审批崩溃会话后提交新消息，按需恢
       }
     }
     assert.equal(liveEvents[0]?.seq, 9);
-    assert.equal(liveEvents[0]?.type, "turn/start");
+    assert.equal(liveEvents[0]?.type, "agent/inbox/spliced");
+    assert.equal(liveEvents[1]?.type, "turn/start");
     for (let i = 1; i < liveEvents.length; i++) {
       assert.equal(liveEvents[i]?.seq, liveEvents[i - 1]!.seq + 1);
     }

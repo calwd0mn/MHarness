@@ -78,9 +78,9 @@ for (const scenario of ["timeout-cleanup", "cancel-cleanup", "late-resolve", "la
       if (cooperative) {
         assert.equal(receivedSignal?.aborted, true);
         assert.equal(session.snapshot().events.some((event) => event.type === "turn/end"), false);
-        const busy = await prompt("busy");
-        assert.equal(busy.statusCode, 409);
-        assert.deepEqual(busy.json(), { code: "agent_busy" });
+        const retry = await prompt("one");
+        assert.equal(retry.statusCode, 202);
+        assert.deepEqual(retry.json(), { accepted: true });
         work.resolve(7);
       }
       await finished[0]!.promise;
@@ -108,7 +108,7 @@ for (const scenario of ["timeout-cleanup", "cancel-cleanup", "late-resolve", "la
       if (scenario === "before-deadline") {
         assert.deepEqual(results.map((result) => result.data.message.content[0].content), [[{ type: "text", text: "7" }], [{ type: "text", text: "7" }]]);
       }
-      assert.equal(live.some((event) => event.type === "user/message" && "requestId" in event.data && event.data.requestId === "busy"), false);
+      assert.equal(live.filter((event) => event.type === "user/message" && "requestId" in event.data && event.data.requestId === "one").length, 1);
       const history = (await app.inject({ method: "GET", url })).json().records.map((record: { event: unknown }) => record.event);
       assert.deepEqual(history, live);
       if (scenario === "late-resolve") work.resolve(7);

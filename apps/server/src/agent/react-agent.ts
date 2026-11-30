@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { PromptRequest } from "@mharness/session/contracts";
+import type { InboxActionRequest, PromptRequest } from "@mharness/session/contracts";
 import type { Session, SessionHandle } from "@mharness/session/server";
 import { TerminalCommitError, type ExecutionNotice, type ModelTurnContext } from "./model-turn.ts";
 import { CompactionTerminalCommitError, type CompactionAttemptContext } from "./compaction-lifecycle.ts";
@@ -16,14 +16,14 @@ type StreamFrame =
   | (Omit<Extract<ExecutionNotice, { type: "assistant/end" }>, "type"> & { type: "end"; revision: number });
 /** 已接受事件与实时通知按同一同步观察顺序交付。 */
 export type AgentObservation = { type: "event"; event: Event } | { type: "assistant-stream"; frame: StreamFrame }
-  | Extract<ExecutionNotice, { type: "agent/error" }>;
+  | { type: "agent/error"; turn: number | null; message: string };
 type ActiveAttempt = { attemptId: string; turn: number; step: number; chunks: Chunk[]; nextIndex: number };
 /** 驱动一次已受理 Turn；驱动负责开启并结算执行范围。 */
 export type RunTurn = (context: ModelTurnContext) => Promise<void>;
 
 /** 可由 HTTP 层映射的命令失败代码。 */
 export class AgentError extends Error {
-  constructor(readonly code: "agent_busy" | "session/not-found" | "session/fork-unavailable" | "agent_closed", options?: ErrorOptions) { super(code, options); }
+  constructor(readonly code: "agent_busy" | "session/not-found" | "session/fork-unavailable" | "agent_closed" | "inbox/item-unavailable" | "inbox/steer-unavailable", options?: ErrorOptions) { super(code, options); }
 }
 
 /** 会话级执行占用和实时观察；运行对象跨 Turn 存活。 */
@@ -37,7 +37,11 @@ export class ReActAgent {
   #turn: number | null = null;
   #settling = false;
   #running: Promise<void> = Promise.resolve();
-  #pendingPrompt?: { readonly requestId: string; readonly promise: Promise<{ accepted: true }> };
+  #handoff: Promise<void> = Promise.resolve();
+  #pendingAdmission = 0;
+  #dispatching = false;
+  #wake = false;
+  #steerOpen = false;
   #busyWrites: Promise<void> = Promise.resolve();
   #pendingBusyWrites = 0;
   #revision = 0;
@@ -116,9 +120,9 @@ export class ReActAgent {
       for (const listener of [...this.#stateListeners]) { try { listener(state); } catch (error) { console.error("Agent 状态监听失败", error); } }
     } finally { this.#publishingIdle = false; }
   }
-  /** 活动任务、在途 prompt 提交、忙碌拒绝日志或空闲状态通知尚未交接完成时，保持新任务忙碌。 */
+  /** 活动任务、首批领取派发中、在途入队提交、忙碌拒绝日志或空闲状态通知尚未交接完成时，保持新任务忙碌。 */
   get busy(): boolean {
-    return this.#state !== "idle" || this.#publishingIdle || this.#pendingPrompt !== undefined || this.#pendingBusyWrites > 0;
+    return this.#state !== "idle" || this.#dispatching || this.#publishingIdle || this.#pendingAdmission > 0 || this.#pendingBusyWrites > 0;
   }
   /**
    * 在当前维护或 Turn 占用内执行摘要结算。调用方须在原占用内等待返回。
@@ -135,7 +139,10 @@ export class ReActAgent {
       return await settleCompactionSummary(context, options);
     } catch (error) {
       if (error instanceof CompactionTerminalCommitError) {
+        // 轮内压缩终态提交失败后立即封闭准入，避免错误通知观察者向未闭合前缀写入新请求。
+        this.#steerOpen = false;
         this.#pendingTerminalFault = true;
+        this.beginStop();
       }
       throw error;
     } finally { this.#settling = false; }
@@ -197,94 +204,198 @@ export class ReActAgent {
       this.#emit({ type: "assistant-stream", frame: { ...notice, type: "end", index, revision } });
     }
   }
+  #serialize<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.#handoff.then(work);
+    this.#handoff = result.then(() => {}, () => {});
+    return result;
+  }
+
   /**
-   * 查重并异步原子受理一次 prompt：先通过单次 `commitBatch` 落盘 `[turn/start, user/message]`，
-   * 落盘确认后再启动后台 Turn 并返回确认；并发到达的同 `requestId` 合并到同一次在途提交。
+   * 提交普通输入到会话队列；相同编号只确认首次受理，不再次唤醒执行。
    * @param request - 客户端编号和待受理文本。
-   * @returns 首次落盘受理或此前已受理均返回确认；不等待模型执行完成。
-   * @throws 新编号遇占用或关闭时拒绝 AgentError；底层提交失败时原样拒绝且不占用该编号。
+   * @returns 提交成功或已存在回执时确认，不等待模型执行。
+   * @throws 运行对象关闭或存储提交失败时拒绝。
    */
   prompt(request: PromptRequest): Promise<{ accepted: true }> {
-    const events = this.session.snapshot().events;
-    if (events.some((event) => event.seq >= this.session.inheritedEventCount && event.type === "user/message"
-      && event.data.source.kind === "user" && "requestId" in event.data && event.data.requestId === request.requestId)) {
-      return Promise.resolve({ accepted: true });
-    }
-    if (this.#pendingPrompt?.requestId === request.requestId) {
-      return this.#pendingPrompt.promise;
-    }
-    try {
-      this.#assertAdmission();
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    const turn = events.reduce((max, event) => event.type === "turn/start" ? Math.max(max, event.data.turn) : max, 0) + 1;
-    let entry!: { readonly requestId: string; readonly promise: Promise<{ accepted: true }> };
-    const promise = Promise.resolve().then(async (): Promise<{ accepted: true }> => {
-      try {
-        await this.session.commitBatch(() => [
-          { type: "turn/start", data: { turn } },
-          {
-            type: "user/message",
-            surfaceOp: "append",
-            data: {
-              turn,
-              requestId: request.requestId,
-              id: randomUUID(),
-              role: "user",
-              source: { kind: "user" },
-              content: request.content,
-            },
-          },
-        ]);
-      } catch (error) {
-        if (this.#pendingPrompt === entry) this.#pendingPrompt = undefined;
-        throw error;
+    this.#pendingAdmission++;
+    return this.#serialize(async (): Promise<{ accepted: true }> => {
+      if (this.#closing) throw new AgentError("agent_closed");
+      if (this.session.inbox.hasRequest(request.requestId)) return { accepted: true };
+      await this.session.commit({ type: "agent/inbox/spliced", data: { kind: "enqueue", item: {
+        id: randomUUID(), requestId: request.requestId, content: request.content,
+      } } });
+      if (this.#state === "idle" && !this.#dispatching) this.#startDispatch();
+      else if (this.#state === "maintenance" || this.#controller?.signal.aborted || (this.#state === "running" && !this.#steerOpen)) this.#wake = true;
+      return { accepted: true };
+    }).finally(() => { this.#pendingAdmission--; });
+  }
+
+  /**
+   * 在会话顺序内查重并提交待发条目的变更；重复操作只返回原受理确认。
+   * @param itemId - 当前会话内待变更条目。
+   * @param request - 已校验的操作编号及动作。
+   * @returns 变更提交或原回执存在时确认。
+   * @throws 条目不可用、引导不被当前 Turn 接纳、会话关闭或提交失败时拒绝。
+   */
+  inboxAction(itemId: string, request: InboxActionRequest): Promise<{ accepted: true }> {
+    return this.#serialize(async () => {
+      if (this.#closing) throw new AgentError("agent_closed");
+      if (this.session.inbox.hasOperation(request.operationId)) return { accepted: true };
+      const available = request.action === "steer" ? this.session.inbox.nextTurn : [...this.session.inbox.nextTurn, ...this.session.inbox.nextStep];
+      if (!available.some(item => item.id === itemId)) throw new AgentError("inbox/item-unavailable");
+      if (request.action === "steer" && (!this.#steerOpen || this.#state !== "running" || this.#turn === null || this.#controller?.signal.aborted)) {
+        throw new AgentError("inbox/steer-unavailable");
       }
-      this.#turn = turn;
-      this.#controller = new AbortController();
-      let finishRunning!: () => void;
-      this.#running = new Promise<void>((resolve) => { finishRunning = resolve; });
-      this.#setState("running");
-      // 先切入 running 再清除 pendingPrompt，避免 busy 出现短暂空窗。
-      if (this.#pendingPrompt === entry) this.#pendingPrompt = undefined;
-      if (this.#closing) this.#controller.abort();
-      const signal = this.#controller.signal;
-      this.#pendingTerminalFault = false;
-      void Promise.resolve().then(() => this.runTurn({
-        session: this.session, turn, step: 1, signal,
-        publish: (notice) => this.#publish(notice),
-        settleCompaction: (context, options) => this.settleCompaction(context, options),
-      }))
-        .catch((error: unknown) => {
-          if (error instanceof TerminalCommitError || error instanceof CompactionTerminalCommitError) {
-            this.#pendingTerminalFault = true;
-          }
-          console.error("Turn 驱动失败", error);
-          if (!signal.aborted && !(error instanceof Error && error.name === "AbortError")) this.#reportDirectoryError(turn);
-        })
-        .finally(() => {
-          if (this.#pendingTerminalFault) {
-            // 在切回 idle 前同步封闭准入，彻底消除微任务空窗并抑制后续任务写入故障前缀。
-            this.#fatalFault = true;
-            this.beginStop();
-          }
-          this.#controller = undefined;
-          this.#turn = null;
-          this.#setState("idle");
-        })
-        .then(() => {
-          const shouldEvict = this.#pendingTerminalFault;
-          this.#pendingTerminalFault = false;
-          finishRunning();
-          // 须在 finishRunning() 兑现 #running 后通知驱逐，避免 stop() -> waitForIdle() 死锁。
-          if (shouldEvict) this.#reportFatalFault();
-        });
+      const data = request.action === "edit"
+        ? { kind: "edit" as const, itemId, operationId: request.operationId, content: [{ type: "text" as const, text: request.text }] }
+        : { kind: request.action, itemId, operationId: request.operationId };
+      await this.session.commit({ type: "agent/inbox/spliced", data });
       return { accepted: true };
     });
-    entry = { requestId: request.requestId, promise };
-    this.#pendingPrompt = entry;
-    return promise;
+  }
+
+  #startDispatch(): void {
+    if (this.#state !== "idle" || this.#dispatching || this.#closing) return;
+    this.#dispatching = true;
+    this.#controller = new AbortController();
+    const signal = this.#controller.signal;
+    let finish!: () => void;
+    this.#running = new Promise<void>(resolve => { finish = resolve; });
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const fatal = this.#pendingTerminalFault;
+      this.#dispatching = false;
+      this.#steerOpen = false;
+      if (fatal) { this.#fatalFault = true; this.beginStop(); }
+      this.#controller = undefined;
+      this.#turn = null;
+      this.#setState("idle");
+      this.#pendingTerminalFault = false;
+      finish();
+      if (fatal) this.#reportFatalFault();
+      else if (this.#wake && (this.session.inbox.nextTurn.length || this.session.inbox.nextStep.length)) { this.#wake = false; this.#startDispatch(); }
+      else this.#wake = false;
+    };
+    void this.#serialize(async () => {
+      if (signal.aborted) { release(); return; }
+      const item = this.session.inbox.nextTurn[0];
+      const steering = this.session.inbox.nextStep;
+      if (!item && !steering.length) { release(); return; }
+      const turn = this.session.snapshot().events.reduce((max, event) => event.type === "turn/start" ? Math.max(max, event.data.turn) : max, 0) + 1;
+      try {
+        await this.session.commitBatch(() => {
+          // 真正构建提交批次时复核取消，避免取消先到仍出队并写入 turn/start。
+          if (signal.aborted) throw new DOMException("已取消", "AbortError");
+          const currentItem = this.session.inbox.nextTurn[0];
+          const currentSteering = this.session.inbox.nextStep;
+          if (!currentItem && !currentSteering.length) throw new DOMException("队列已空", "AbortError");
+          return [
+            { type: "turn/start", data: { turn } },
+            ...(currentSteering.length ? [
+              { type: "agent/inbox/spliced" as const, data: { kind: "claim" as const, queue: "next-step" as const, itemIds: currentSteering.map(entry => entry.id) } },
+              ...currentSteering.map(entry => ({ type: "user/message" as const, surfaceOp: "append" as const,
+                data: { turn, requestId: entry.requestId, id: entry.id, role: "user" as const,
+                  source: { kind: "user" as const }, content: entry.content } })),
+            ] : []),
+            ...(currentItem ? [
+              { type: "agent/inbox/spliced" as const, data: { kind: "claim" as const, queue: "next-turn" as const, itemIds: [currentItem.id] } },
+              { type: "user/message" as const, surfaceOp: "append" as const, data: { turn, requestId: currentItem.requestId, id: currentItem.id,
+                role: "user" as const, source: { kind: "user" as const }, content: currentItem.content } },
+            ] : []),
+          ];
+        });
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          release();
+          return;
+        }
+        if (error instanceof Error && error.name === "WriteConnectionRetiredError") {
+          // 写连接退役时先封闭准入再发布错误，避免错误观察者在卸载前继续写入。
+          this.#pendingTerminalFault = true;
+          this.beginStop();
+        }
+        this.#emit({ type: "agent/error", turn: null, message: "消息已排队，但启动执行失败" });
+        release();
+        return;
+      }
+      this.#turn = turn;
+      this.#steerOpen = true;
+      // 首批领取提交确认后再宣布进入 running，避免领取取消或失败时目录出现假运行抖动。
+      this.#setState("running");
+      return turn;
+    }).then(async turn => {
+      if (turn === undefined) return;
+      const claimNextStep = async (): Promise<boolean> => {
+        if (signal.aborted) return false;
+        if (!this.session.inbox.nextStep.length) return false;
+        try {
+          await this.session.commitBatch(() => {
+            if (signal.aborted) throw new DOMException("已取消", "AbortError");
+            const current = this.session.inbox.nextStep;
+            if (!current.length) throw new DOMException("引导已不可用", "AbortError");
+            return [
+              { type: "agent/inbox/spliced", data: { kind: "claim", queue: "next-step", itemIds: current.map(item => item.id) } },
+              ...current.map(item => ({ type: "user/message" as const, surfaceOp: "append" as const,
+                data: { turn, requestId: item.requestId, id: item.id, role: "user" as const,
+                  source: { kind: "user" as const }, content: item.content } })),
+            ];
+          });
+          return true;
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") return false;
+          throw error;
+        }
+      };
+      try {
+        await this.runTurn({ session: this.session, turn, step: 1, signal,
+          publish: notice => this.#publish(notice),
+          settleCompaction: (context, options) => this.settleCompaction(context, options),
+          claimSteering: () => this.#serialize(async () => {
+            await claimNextStep();
+          }),
+          continueForSteering: canContinue => this.#serialize(async () => {
+            if (!canContinue || signal.aborted) {
+              this.#steerOpen = false;
+              return false;
+            }
+            try {
+              const claimed = await claimNextStep();
+              if (!claimed) this.#steerOpen = false;
+              return claimed;
+            } catch (error) {
+              this.#steerOpen = false;
+              throw error;
+            }
+          }),
+          commitStepEnd: (commit, onFailure) => this.#serialize(async () => {
+            try {
+              await commit();
+            } catch (error) {
+              // step/end 提交失败后必须先关闭准入再发布错误通知，阻止观察者向故障运行对象落盘新请求。
+              this.#steerOpen = false;
+              this.#pendingTerminalFault = true;
+              this.beginStop();
+              onFailure(error);
+              throw error;
+            }
+          }),
+          finishTurn: (commit, fatal) => this.#serialize(async () => {
+            this.#steerOpen = false;
+            if (fatal) { this.#pendingTerminalFault = true; this.beginStop(); }
+            try { await commit(); }
+            catch (error) { this.#pendingTerminalFault = true; this.beginStop(); throw error; }
+          }),
+        });
+      } catch (error) {
+        if (error instanceof TerminalCommitError || error instanceof CompactionTerminalCommitError) this.#pendingTerminalFault = true;
+        console.error("Turn 驱动失败", error);
+        if (!signal.aborted && !(error instanceof Error && error.name === "AbortError")) this.#reportDirectoryError(turn);
+      }
+      const end = this.session.snapshot().events.findLast(event => event.type === "turn/end" && event.data.turn === turn);
+      if (!signal.aborted && end?.type === "turn/end" && (end.data.reason.kind === "completed" || end.data.reason.kind === "max-tokens")) this.#wake = true;
+    }).finally(release);
   }
   /**
    * 在会话空闲时独占执行维护任务，取消信号作用于该任务。
@@ -320,6 +431,8 @@ export class ReActAgent {
       this.#pendingTerminalFault = false;
       finishRunning();
       if (shouldEvict) this.#reportFatalFault();
+      else if (this.#wake && (this.session.inbox.nextTurn.length || this.session.inbox.nextStep.length)) { this.#wake = false; this.#startDispatch(); }
+      else this.#wake = false;
     };
     void task.then(settle, settle);
     return task;
@@ -334,11 +447,16 @@ export class ReActAgent {
     if (this.#closing) throw new AgentError("agent_closed");
     this.#pendingBusyWrites++;
     const previousBusyWrites = this.#busyWrites;
-    // 分步等待：先等在途 prompt 落盘并切入 #running，再等该活动与先前忙碌日志退出后原子提交。
+    // 分步等待：循环等到在途入队、运行中 Turn（含连续交接）与先前忙碌日志全部退出后原子提交。
     const work = (async () => {
       try {
-        await this.#pendingPrompt?.promise.catch(() => {});
-        await Promise.all([this.#running, previousBusyWrites]);
+        do {
+          const handoff = this.#handoff;
+          const running = this.#running;
+          await handoff;
+          await Promise.all([running, previousBusyWrites]);
+          if (handoff === this.#handoff && running === this.#running && this.#state === "idle" && !this.#dispatching) break;
+        } while (true);
         if (this.#fatalFault) throw new AgentError("agent_closed");
         await this.session.commitBatch(() => [
           { type: "command/run", data: run },
@@ -357,11 +475,25 @@ export class ReActAgent {
   }
   /** 请求取消当前活动；完成仍需等待运行退出。空闲时不产生影响。 */
   cancel(): void { this.#controller?.abort(); }
-  /** 等待当前活动（含在途 prompt 提交、运行中任务与忙碌命令日志）退出，不取消活动。 */
+  /** 等待当前活动（含在途入队与队列操作、运行中任务与忙碌命令日志）彻底退出，不取消活动。 */
   async waitForIdle(): Promise<void> {
-    await this.#pendingPrompt?.promise.catch(() => {});
-    await this.#running;
-    await this.#busyWrites;
+    do {
+      const handoff = this.#handoff;
+      const running = this.#running;
+      const busyWrites = this.#busyWrites;
+      await handoff;
+      await running;
+      await busyWrites;
+      if (
+        handoff === this.#handoff
+        && running === this.#running
+        && busyWrites === this.#busyWrites
+        && this.#state === "idle"
+        && !this.#dispatching
+        && this.#pendingAdmission === 0
+        && this.#pendingBusyWrites === 0
+      ) return;
+    } while (true);
   }
   /** 同步停止接收新输入并请求取消当前活动；活动退出和观察解绑仍须等待 stop。 */
   beginStop(): void {

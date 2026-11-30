@@ -160,7 +160,7 @@ test("SQLite 修剪批次事务回滚时 fail-closed 阻止下游模型且零脏
     // Commit-Before-Publish：修剪批次提交回滚后，数据库与内存均不包含修剪事件
     const persisted = await reader.read();
     const liveTypes = session.snapshot().events.slice(2).map((event) => event.type);
-    assert.deepEqual(liveTypes, ["turn/start", "user/message", "turn/end"]);
+    assert.deepEqual(liveTypes, ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message", "turn/end"]);
     assert.equal(session.replaceGeneration, 0);
     assert.deepEqual(persisted, session.snapshot().events);
     const response = await app.inject({ method: "GET", url: "/sessions/sql" });

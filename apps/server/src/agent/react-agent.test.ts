@@ -18,139 +18,55 @@ const promptReq = (requestId: string, text = `msg-${requestId}`) => ({
   content: [{ type: "text" as const, text }],
 });
 
-test("prompt() 通过单次 commitBatch 原子落盘 [turn/start, user/message] 后才启动 runTurn 并返回 accepted", async () => {
+test("入队提交后确认，领取批次提交后才启动驱动", async () => {
   const session = new Session({ sessionId: "ra-1", createdAt: 1 });
-  const gate = deferred<void>();
-  const committedBatches: (readonly SessionEvent[])[] = [];
-  let commitStarted!: () => void;
-  const started = new Promise<void>((resolve) => { commitStarted = resolve; });
-
-  session.bindCommitter({
-    async commit(events) {
-      committedBatches.push(events);
-      if (committedBatches.length === 1) {
-        commitStarted();
-        await gate.promise;
-      }
-    },
-  });
-
-  let runTurnCalls = 0;
-  let seqAtRunTurn = -1;
-  const turnDone = deferred<void>();
-  const agent = new ReActAgent(session, async (ctx) => {
-    runTurnCalls++;
-    seqAtRunTurn = ctx.session.seq;
-    turnDone.resolve();
-  });
-
-  const promptPromise = Promise.resolve(agent.prompt(promptReq("req-1")));
-  await started;
-
-  // 落盘未确认前：不启动 runTurn、内存无事件、但 agent.busy 为 true
-  assert.equal(runTurnCalls, 0);
-  assert.equal(session.seq, 0);
-  assert.equal(agent.busy, true);
-  assert.equal(committedBatches.length, 1);
-  assert.deepEqual(committedBatches[0]!.map((e) => e.type), ["turn/start", "user/message"]);
-
-  gate.resolve();
-  const result = await promptPromise;
-  assert.deepEqual(result, { accepted: true });
-
-  await turnDone.promise;
-  await agent.waitForIdle();
-  assert.equal(runTurnCalls, 1);
-  assert.equal(seqAtRunTurn, 2);
-  assert.equal(session.seq, 2);
-  await agent.stop();
+  const enqueueGate = deferred<void>(); const claimGate = deferred<void>();
+  const enqueueStarted = deferred<void>(); const claimStarted = deferred<void>();
+  const batches: (readonly SessionEvent[])[] = [];
+  session.bindCommitter({ async commit(events) {
+    batches.push(events);
+    if (batches.length === 1) { enqueueStarted.resolve(); await enqueueGate.promise; }
+    if (batches.length === 2) { claimStarted.resolve(); await claimGate.promise; }
+  } });
+  let calls = 0;
+  const agent = new ReActAgent(session, async () => { calls++; });
+  const promise = agent.prompt(promptReq("r"));
+  await enqueueStarted.promise;
+  assert.equal(session.seq, 0); assert.equal(calls, 0); assert.equal(agent.busy, true);
+  enqueueGate.resolve(); assert.deepEqual(await promise, { accepted: true });
+  await claimStarted.promise;
+  assert.deepEqual(batches.map(batch => batch.map(event => event.type)), [["agent/inbox/spliced"], ["turn/start", "agent/inbox/spliced", "user/message"]]);
+  assert.equal(calls, 0); assert.equal(session.seq, 1);
+  claimGate.resolve(); await agent.waitForIdle();
+  assert.equal(calls, 1); assert.equal(session.seq, 4); await agent.stop();
 });
 
-test("并发相同 requestId 合并为单次 commitBatch 与单次 runTurn，失败时双双拒绝且不占编号", async () => {
+test("并发同编号受理成功只写一次，回滚后编号可以重用", async () => {
   const session = new Session({ sessionId: "ra-2", createdAt: 1 });
-  let gate = deferred<void>();
-  let shouldFail = true;
-  const storageError = new Error("SQLITE_BUSY");
-  let commitCalls = 0;
-  let onCommitStart = () => {};
-
-  session.bindCommitter({
-    async commit() {
-      commitCalls++;
-      onCommitStart();
-      await gate.promise;
-      if (shouldFail) throw storageError;
-    },
-  });
-
-  let runTurnCalls = 0;
-  const agent = new ReActAgent(session, async () => {
-    runTurnCalls++;
-  });
-
-  // 1) 失败场景：并发两个同 requestId
-  const started1 = deferred<void>();
-  onCommitStart = () => started1.resolve();
-  const p1 = Promise.resolve(agent.prompt(promptReq("dup-req")));
-  const p2 = Promise.resolve(agent.prompt(promptReq("dup-req")));
-  await started1.promise;
-
-  assert.equal(commitCalls, 1);
-  gate.resolve();
-
-  await assert.rejects(p1, (err) => err === storageError);
-  await assert.rejects(p2, (err) => err === storageError);
-  assert.equal(runTurnCalls, 0);
-  assert.equal(session.seq, 0);
-  assert.equal(agent.busy, false);
-
-  // 2) 存储恢复后同 requestId 可重新提交，再次并发仍合并为一次
-  shouldFail = false;
-  gate = deferred<void>();
-  const started2 = deferred<void>();
-  onCommitStart = () => started2.resolve();
-  const p3 = Promise.resolve(agent.prompt(promptReq("dup-req")));
-  const p4 = Promise.resolve(agent.prompt(promptReq("dup-req")));
-  await started2.promise;
-
-  assert.equal(commitCalls, 2);
-  gate.resolve();
-
-  assert.deepEqual(await Promise.all([p3, p4]), [{ accepted: true }, { accepted: true }]);
-  await agent.waitForIdle();
-  assert.equal(runTurnCalls, 1);
-  assert.equal(session.seq, 2);
-  await agent.stop();
+  let fail = true; let attempts = 0;
+  session.bindCommitter({ async commit(events) {
+    if (events[0]?.type === "agent/inbox/spliced" && events[0].data.kind === "enqueue") {
+      attempts++; if (fail) throw new Error("rollback");
+    }
+  } });
+  const agent = new ReActAgent(session, async () => {});
+  await assert.rejects(agent.prompt(promptReq("r")));
+  assert.equal(session.inbox.hasRequest("r"), false);
+  fail = false;
+  assert.deepEqual(await Promise.all([agent.prompt(promptReq("r")), agent.prompt(promptReq("r"))]), [{ accepted: true }, { accepted: true }]);
+  await agent.waitForIdle(); assert.equal(attempts, 2); await agent.stop();
 });
 
-test("commitBatch 在途期间收到不同 requestId 的 prompt 或 runMaintenance 立即拒绝为 agent_busy", async () => {
+test("入队在途时维护保持独占，新编号在提交顺序中等待", async () => {
   const session = new Session({ sessionId: "ra-3", createdAt: 1 });
-  const gate = deferred<void>();
-  const started = deferred<void>();
-  session.bindCommitter({
-    async commit() {
-      started.resolve();
-      await gate.promise;
-    },
-  });
-
+  const gate = deferred<void>(); const started = deferred<void>(); let first = true;
+  session.bindCommitter({ async commit() { if (first) { first = false; started.resolve(); await gate.promise; } } });
   const agent = new ReActAgent(session, async () => {});
-  const inFlight = Promise.resolve(agent.prompt(promptReq("req-a")));
-  await started.promise;
-
-  await assert.rejects(
-    Promise.resolve().then(() => agent.prompt(promptReq("req-b"))),
-    (err) => err instanceof AgentError && err.code === "agent_busy",
-  );
-  await assert.rejects(
-    agent.runMaintenance(async () => "ok"),
-    (err) => err instanceof AgentError && err.code === "agent_busy",
-  );
-
-  gate.resolve();
-  await inFlight;
-  await agent.waitForIdle();
-  await agent.stop();
+  const a = agent.prompt(promptReq("a")); await started.promise;
+  const b = agent.prompt(promptReq("b"));
+  await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_busy" });
+  gate.resolve(); await Promise.all([a, b]); await agent.waitForIdle();
+  assert.equal(session.inbox.hasRequest("b"), true); await agent.stop();
 });
 
 test("recordBusyCommand 在 prompt 落盘在途期间调用时等待新 Turn 退出后再原子提交", async () => {
@@ -195,7 +111,7 @@ test("recordBusyCommand 在 prompt 落盘在途期间调用时等待新 Turn 退
   // Turn 运行中，busy 命令仍未写入
   await Promise.resolve();
   assert.equal(busyDone, false);
-  assert.deepEqual(session.snapshot().events.map((e) => e.type), ["turn/start", "user/message"]);
+  assert.deepEqual(session.snapshot().events.map((e) => e.type), ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message"]);
 
   // 放行 Turn 退出 -> busy 命令原子落盘
   turnGate.resolve();
@@ -203,48 +119,20 @@ test("recordBusyCommand 在 prompt 落盘在途期间调用时等待新 Turn 退
   assert.equal(busyDone, true);
   assert.deepEqual(
     session.snapshot().events.map((e) => e.type),
-    ["turn/start", "user/message", "turn/end", "command/run", "command/done"],
+    ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message", "turn/end", "command/run", "command/done"],
   );
   assert.deepEqual(committedBatches.at(-1)?.map((e) => e.type), ["command/run", "command/done"]);
   await agent.stop();
 });
 
-test("beginStop 在 prompt 落盘在途时触发：落盘成功后立即中止新 Turn 且 stop() 等待其退出", async () => {
+test("关闭发生在入队提交期间时保留队列并停止派发", async () => {
   const session = new Session({ sessionId: "ra-5", createdAt: 1 });
-  const commitGate = deferred<void>();
-  const commitStarted = deferred<void>();
-  session.bindCommitter({
-    async commit() {
-      commitStarted.resolve();
-      await commitGate.promise;
-    },
-  });
-
-  let observedAborted = false;
-  const turnExitGate = deferred<void>();
-  const turnStarted = deferred<void>();
-  const agent = new ReActAgent(session, async (ctx) => {
-    observedAborted = ctx.signal.aborted;
-    turnStarted.resolve();
-    await turnExitGate.promise;
-  });
-
-  const promptPromise = Promise.resolve(agent.prompt(promptReq("req-stop")));
-  await commitStarted.promise;
-
-  let stopFinished = false;
-  const stopPromise = agent.stop().then(() => { stopFinished = true; });
-
-  // 放行落盘，Turn 应立即看到 aborted=true，且 stop() 必须等 Turn 退出
-  commitGate.resolve();
-  await promptPromise;
-  await turnStarted.promise;
-  assert.equal(observedAborted, true);
-  assert.equal(stopFinished, false);
-
-  turnExitGate.resolve();
-  await stopPromise;
-  assert.equal(stopFinished, true);
+  const gate = deferred<void>(); const started = deferred<void>();
+  session.bindCommitter({ async commit() { started.resolve(); await gate.promise; } });
+  let calls = 0; const agent = new ReActAgent(session, async () => { calls++; });
+  const prompt = agent.prompt(promptReq("r")); await started.promise;
+  const stop = agent.stop(); gate.resolve(); await prompt; await stop;
+  assert.equal(calls, 0); assert.equal(session.inbox.nextTurn.length, 1);
 });
 
 test("Turn 终态提交失败触发驱逐时，排队中的 recordBusyCommand 拒绝且不向未闭合前缀写入", async () => {
@@ -281,6 +169,6 @@ test("Turn 终态提交失败触发驱逐时，排队中的 recordBusyCommand �
   await agent.stop();
   assert.deepEqual(
     session.snapshot().events.map((e) => e.type),
-    ["turn/start", "user/message"],
+    ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message"],
   );
 });

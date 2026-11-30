@@ -70,6 +70,13 @@ const toolResultMessage = z.strictObject({
 
 /** 内存日志与重放共用的事件外壳和载荷校验。Assistant 消息和压缩摘要的模型路由只允许可记录的字段。 */
 export const sessionEventSchema = z.discriminatedUnion("type", [
+  event("agent/inbox/spliced", z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("enqueue"), item: z.strictObject({ id: z.string().min(1), requestId: z.string().min(1), content: z.array(textBlock).min(1) }) }),
+    z.strictObject({ kind: z.literal("edit"), operationId: z.string().min(1), itemId: z.string().min(1), content: z.array(textBlock).min(1) }),
+    z.strictObject({ kind: z.literal("remove"), operationId: z.string().min(1), itemId: z.string().min(1) }),
+    z.strictObject({ kind: z.literal("steer"), operationId: z.string().min(1), itemId: z.string().min(1) }),
+    z.strictObject({ kind: z.literal("claim"), queue: z.enum(["next-turn", "next-step"]), itemIds: z.array(z.string().min(1)).min(1) }),
+  ])),
   event("turn/start", z.strictObject({ turn: turnNumber })),
   event("turn/end", z.strictObject({ turn: turnNumber, reason: turnReason })),
   event("step/start", z.strictObject(stepKey)),

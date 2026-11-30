@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { selectForkCut } from "@mharness/session/server";
-import { sessionParamsSchema, type CompactRequest, type CompactResponse, type PromptRequest, type PromptResponse } from "@mharness/session/contracts";
+import { sessionParamsSchema, type CompactRequest, type CompactResponse, type InboxActionRequest, type PromptRequest, type PromptResponse } from "@mharness/session/contracts";
 import { AgentManager } from "./agent/manager.ts";
 import { AgentError } from "./agent/react-agent.ts";
 import { CompactionCheckpointError } from "./agent/compaction-lifecycle.ts";
@@ -46,6 +46,11 @@ export class SessionCommandController {
   async prompt(request: PromptRequest & { sessionId: string }): Promise<PromptResponse> {
     const agent = await this.agents.load(request.sessionId);
     return agent.prompt(request);
+  }
+  /** 提交已校验的队列操作；冷会话只加载以取得写入权，不触发派发。 */
+  async inboxAction(sessionId: string, itemId: string, request: InboxActionRequest): Promise<PromptResponse> {
+    const agent = await this.agents.load(sessionId);
+    return agent.inboxAction(itemId, request);
   }
   /**
    * 执行已通过入口校验的手动压缩，并确认可报告的命令终态。

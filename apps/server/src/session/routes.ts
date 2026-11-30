@@ -9,6 +9,7 @@ import {
   createSessionResponseSchema,
   promptRequestSchema,
   promptResponseSchema,
+  inboxActionRequestSchema,
   rawSessionHistorySchema,
   sessionParamsSchema,
   sessionDirectorySnapshotSchema,
@@ -52,7 +53,7 @@ export interface RegisterSessionRoutesOptions {
  * @param app - 拥有 HTTP 连接的应用。
  * @param path - 会话集合路由。
  * @param persistence - 在线存储，创建提交及历史读取在此完成。
- * @param commands - 接收已校验的提交和取消命令；未提供压缩处理器时返回不可用。
+ * @param commands - 接收已校验的提交、队列操作和取消命令；可选命令未装配时返回不可用。
  * @param agents - 供 follow 观察已加载 Agent 及广播空会话创建，订阅不触发加载。
  * @param directoryProvider - 提供当前实例的目录投影，必须在装配时提供。
  * @param options - 可选目录投影存储、冷观察缓存与空会话创建发布回调。
@@ -61,7 +62,7 @@ export function registerSessionRoutes(
   app: FastifyInstance,
   path: string,
   persistence: SessionPersistence,
-  commands: Pick<SessionCommandController, "prompt" | "cancel"> & CompactCommands,
+  commands: Pick<SessionCommandController, "prompt" | "cancel"> & Partial<Pick<SessionCommandController, "inboxAction">> & CompactCommands,
   agents: Pick<AgentManager, "get" | "onLoaded"> & Partial<Pick<AgentManager, "publishCreatedEmptySession">>,
   directoryProvider: () => SessionDirectory,
   options?: RegisterSessionRoutesOptions,
@@ -113,9 +114,27 @@ export function registerSessionRoutes(
       const result = await commands.prompt({ ...params.data, ...body.data });
       return reply.code(202).send(promptResponseSchema.parse(result));
     } catch (error: unknown) {
-      if (!(error instanceof AgentError)) throw error;
+      if (!(error instanceof AgentError)) {
+        request.log.error({ err: error }, "普通消息受理失败");
+        return reply.code(500).send({ code: "prompt_internal_error" });
+      }
       if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
       if (error.code === "agent_busy") return reply.code(409).send({ code: error.code });
+      return reply.code(503).send({ code: error.code });
+    }
+  });
+
+  app.post(`${single}/inbox/:itemId/actions`, async (request, reply) => {
+    const params = sessionParamsSchema.extend({ itemId: sessionParamsSchema.shape.sessionId }).safeParse(request.params);
+    const body = inboxActionRequestSchema.safeParse(request.body);
+    if (!params.success || !body.success) return reply.code(400).send({ code: "invalid_request" });
+    if (!commands.inboxAction) return reply.code(503).send({ code: "inbox_unavailable" });
+    try {
+      return reply.code(202).send(promptResponseSchema.parse(await commands.inboxAction(params.data.sessionId, params.data.itemId, body.data)));
+    } catch (error: unknown) {
+      if (!(error instanceof AgentError)) return reply.code(500).send({ code: "inbox_internal_error" });
+      if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
+      if (error.code === "inbox/item-unavailable" || error.code === "inbox/steer-unavailable") return reply.code(409).send({ code: error.code });
       return reply.code(503).send({ code: error.code });
     }
   });

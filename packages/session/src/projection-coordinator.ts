@@ -64,7 +64,7 @@ export class SessionProjectionCoordinator {
     if (this.#closed || events.length === 0) return;
     let hasTurnEnd = false;
     for (const event of events) {
-      this.#metadata = projectListMetadata(this.#metadata, event);
+      this.#metadata = projectListMetadata(this.#metadata, event, this.#inheritedEventCount);
       if (event.type === "turn/end") hasTurnEnd = true;
     }
     this.#committedEventCount += events.length;

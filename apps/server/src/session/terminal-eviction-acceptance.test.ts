@@ -310,8 +310,9 @@ test("场景 1：turn/end 提交失败自动驱逐、断开既有 follow、冷�
       if (frame.event.type === "turn/end" && frame.event.data.turn === 2) break;
     }
   }
-  assert.equal(turn2Events[0]?.type, "turn/start");
-  assert.equal(turn2Events[0]?.data.turn, 2);
+  assert.equal(turn2Events[0]?.type, "agent/inbox/spliced");
+  assert.deepEqual(turn2Events[1]?.data, { turn: 2 });
+  assert.equal(turn2Events[1]?.type, "turn/start");
   assert.equal(turn2Events.at(-1)?.type, "turn/end");
   assert.deepEqual(turn2Events.at(-1)?.data, { turn: 2, reason: { kind: "completed" } });
 });

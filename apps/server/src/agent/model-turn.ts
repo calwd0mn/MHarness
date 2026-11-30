@@ -41,6 +41,14 @@ export type ModelTurnContext = {
   publish: (notice: ExecutionNotice) => void;
   /** 当前 Agent 在原 Turn 占用内执行的摘要结算。 */
   settleCompaction?: TurnCompactionSettlement;
+  /** 在后续 Step 的 pre-step 前原子领取已受理引导；失败按存储故障结算。 */
+  claimSteering?: () => Promise<void>;
+  /** 在正常结束边界原子裁决并领取引导；仅成功领取到引导时返回 true，不继续时关闭当前 Turn 的引导准入。 */
+  continueForSteering?: (canContinue: boolean) => Promise<boolean>;
+  /** 在 Agent 串行边界内提交 step/end；提交失败时先关闭准入再执行失败通知回调并抛出原错误。 */
+  commitStepEnd?: (commit: () => Promise<void>, onFailure: (error: unknown) => void) => Promise<void>;
+  /** 在关闭引导准入的同一交接顺序内提交终态。 */
+  finishTurn?: (commit: () => Promise<void>, fatal?: boolean) => Promise<void>;
 };
 /** 等待点可见的本步上下文，不包含模型凭据。 */
 export type StepHookContext = Readonly<{
@@ -109,6 +117,10 @@ export function createModelTurnDriver(
     signal,
     publish,
     settleCompaction,
+    claimSteering,
+    continueForSteering,
+    commitStepEnd,
+    finishTurn,
   }) => {
     let step = initialStep;
     const timeoutBudget = { count: 0, max: maxReadOnlyTimeouts };
@@ -142,6 +154,8 @@ export function createModelTurnDriver(
           }
         };
         try {
+          if (count > 0 && claimSteering) await commitEvent(claimSteering);
+          if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
           const fixed = prepareRequest.snapshot();
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
           const hookContext: StepHookContext = Object.freeze({
@@ -344,9 +358,8 @@ export function createModelTurnDriver(
         } finally {
           attempt?.abandon();
           if (stepOpen && !terminalFaultError) {
-            try {
-              await session.commit({ type: "step/end", data: { turn, step } });
-            } catch (error) {
+            const commitEnd = async () => { await session.commit({ type: "step/end", data: { turn, step } }); };
+            const handleFailure = (error: unknown) => {
               continued = false;
               terminalFaultError ??= new TerminalCommitError("step/end", error);
               if (!errorPublished) {
@@ -359,7 +372,29 @@ export function createModelTurnDriver(
                 turnErrorPublished = true;
                 publish({ type: "agent/error", turn, message: "本轮执行失败" });
               }
+            };
+            try {
+              if (commitStepEnd) await commitStepEnd(commitEnd, handleFailure);
+              else await commitEnd();
+            } catch (error) {
+              if (!commitStepEnd) handleFailure(error);
             }
+          }
+        }
+        if (!continued && turnReason.kind === "completed" && !terminalFaultError && !signal.aborted) {
+          try {
+            continued = await continueForSteering?.(count + 1 < maxSteps) ?? false;
+          } catch (error) {
+            storageFailure(error);
+            turnReason = {
+              kind: "error",
+              error: { code: storageCode, message: "本轮执行失败" },
+            };
+            if (!turnErrorPublished) {
+              turnErrorPublished = true;
+              publish({ type: "agent/error", turn, message: "本轮执行失败" });
+            }
+            continued = false;
           }
         }
         if (!continued) break;
@@ -375,10 +410,19 @@ export function createModelTurnDriver(
           turnErrorPublished = true;
           publish({ type: "agent/error", turn, message: "本轮执行失败" });
         }
+        await finishTurn?.(async () => {}, true);
         throw terminalFaultError;
       }
       try {
-        await session.commit({ type: "turn/end", data: { turn, reason: turnReason } });
+        const commitEnd = async () => {
+          // 在终态提交前最终裁决：正常结束路径上若取消先到，写入 aborted 防止旧队列被自动派发。
+          const finalReason = turnReason.kind === "completed" && signal.aborted
+            ? { kind: "aborted" as const, reason: "user" }
+            : turnReason;
+          await session.commit({ type: "turn/end", data: { turn, reason: finalReason } });
+        };
+        if (finishTurn) await finishTurn(commitEnd);
+        else await commitEnd();
       } catch (error) {
         if (!turnErrorPublished) {
           turnErrorPublished = true;

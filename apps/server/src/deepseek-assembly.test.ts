@@ -95,9 +95,11 @@ for (const cancelled of [false, true]) test(
       const original = source.snapshot().events;
       const tail = events.slice(original.length);
       assert.deepEqual(events.slice(0, original.length), original);
-      assert.deepEqual(tail.map(event => event.type), ["turn/start", "user/message", "compaction/start", "compaction/end", "turn/end"]);
-      const start = tail[2];
-      const end = tail[3];
+      assert.deepEqual(tail.map(event => event.type), [
+        "agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message", "compaction/start", "compaction/end", "turn/end",
+      ]);
+      const start = tail[4];
+      const end = tail[5];
       assert.ok(start?.type === "compaction/start" && end?.type === "compaction/end");
       assert.equal(end.data.compactionId, start.data.compactionId);
       assert.equal(end.data.turn, 2);

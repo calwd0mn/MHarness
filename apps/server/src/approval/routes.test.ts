@@ -8,7 +8,7 @@ import { openTestSqlite } from "../test-support/sqlite.ts";
 import { ApprovalService } from "./service.ts";
 import { appendToolResult } from "../tools/result-event.ts";
 
-test("真实 HTTP 答复、忙碌、重发与重启后的已保存决定", async (t) => {
+test("真实 HTTP 审批答复、等待期间入队、重发与重启后的已保存决定", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "approval-http-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   let report!: (id: string) => void;
@@ -16,6 +16,10 @@ test("真实 HTTP 答复、忙碌、重发与重启后的已保存决定", async
   const approvals = new ApprovalService((asked) => { report(asked.data.id); return new Promise(() => {}); });
   const path = join(dir, "events.sqlite");
   const app = await createEventSessionApp(path, false, async ({ session, turn, step, signal }) => {
+    if (turn > 1) {
+      await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+      return;
+    }
     await session.commit({ type: "step/start", data: { turn, step } });
     await session.commit({ type: "assistant/message", surfaceOp: "append", data: { turn, step, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true, message: { id: "a", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "tool-call", id: "c", name: "t", arguments: "{}" }] } } });
     await session.commit({ type: "tool/call", data: { turn, step, callId: "c", name: "t", arguments: "{}" } });
@@ -33,7 +37,7 @@ test("真实 HTTP 答复、忙碌、重发与重启后的已保存决定", async
     const prompt = (requestId: string) => app.inject({ method: "POST", url: `${url}/messages`, payload: { requestId, content: [{ type: "text", text: "hello" }] } });
     assert.equal((await prompt("one")).statusCode, 202);
     id = await requested;
-    assert.equal((await prompt("two")).statusCode, 409);
+    assert.equal((await prompt("two")).statusCode, 202);
     const history = (await app.inject({ method: "GET", url })).json();
     assert.equal(history.records.some((record: { event: { type: string; data: { requestId?: string } } }) => record.event.type === "user/message" && record.event.data.requestId === "two"), false);
     const decision = (outcome: string) => app.inject({ method: "POST", url: `${url}/approvals/${id}/decision`, payload: { outcome } });

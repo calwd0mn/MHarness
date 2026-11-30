@@ -11,6 +11,7 @@ export type {
 } from "./persistence.ts";
 export { ManagedSessionHandle } from "./handle-binding.ts";
 export { SessionProjectionCoordinator } from "./projection-coordinator.ts";
+export { isOwnInboxEnqueue } from "./list-metadata.ts";
 export type { SessionProjectionCoordinatorOptions } from "./projection-coordinator.ts";
 export { SessionProjectionStore } from "./projection.ts";
 export type { SessionListMetadata, SessionProjectionRecord } from "./projection.ts";

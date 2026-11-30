@@ -11,7 +11,7 @@ import { createEventSessionApp } from "../app.ts";
 import { openTestSqlite } from "../test-support/sqlite.ts";
 import { SessionDirectory } from "./directory.ts";
 
-const exitDuringFirstTurn = `
+const exitBeforeProjectionCheckpoint = `
   import assert from "node:assert/strict";
   import { Session } from "@mharness/session/server";
   import { SqliteSessionDatabase, SqliteSessionPersistence, SqliteSessionProjectionStore } from "@mharness/session-sqlite";
@@ -32,20 +32,32 @@ const exitDuringFirstTurn = `
   if (mode === "committed") {
     await session.commit({ type: "turn/start", time: 20, data: { turn: 1 } });
     assert.equal(session.listMetadata.blank, false);
+  } else if (mode === "inbox") {
+    await session.commit({
+      type: "agent/inbox/spliced",
+      time: 20,
+      data: { kind: "enqueue", item: { id: "queued", requestId: "input", content: [{ type: "text", text: "待发" }] } },
+    });
+    assert.deepEqual(session.listMetadata, { blank: false, lastPromptAt: 20 });
   } else {
     assert.equal(session.listMetadata.blank, true);
   }
   process.exit(0);
 `;
 
-for (const mode of ["uncommitted", "committed"] as const) {
+const restartScenarios = {
+  uncommitted: "首个 Turn 尚未提交时重启保留空检查点",
+  committed: "首个 Turn 已提交时重启沿用可见的冷摘要",
+  inbox: "首次入队已提交但领取前进程退出时，冷目录保留会话并按创建时间排序",
+} as const;
+for (const [mode, title] of Object.entries(restartScenarios)) {
   const blank = mode === "uncommitted";
-  test(blank ? "首个 Turn 尚未提交时重启保留空检查点" : "首个 Turn 已提交时重启沿用可见的冷摘要", async (t) => {
+  test(title, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "mharness-directory-restart-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const path = join(dir, "events.sqlite");
     await promisify(execFile)(process.execPath, ["--experimental-transform-types", "--input-type=module",
-      "-e", exitDuringFirstTurn, path, mode], { cwd: fileURLToPath(new URL("../../", import.meta.url)), timeout: 10_000 });
+      "-e", exitBeforeProjectionCheckpoint, path, mode], { cwd: fileURLToPath(new URL("../../", import.meta.url)), timeout: 10_000 });
 
     const expected = { revision: 0, sessions: [
       { sessionId: "first-turn", createdAt: 10, updatedAt: 10, running: false, blank },

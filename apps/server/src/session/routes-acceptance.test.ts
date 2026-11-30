@@ -199,11 +199,13 @@ test("维护任务占用期间会话取消传递信号并等待任务退出", { 
       await gate;
     });
     await Promise.resolve();
-    const busy = await app.inject({ method: "POST", url: "/api/sessions/s/messages", payload: {
+    const queued = await app.inject({ method: "POST", url: "/api/sessions/s/messages", payload: {
       requestId: "new", content: [{ type: "text", text: "test" }],
     } });
-    assert.equal(busy.statusCode, 409);
-    assert.deepEqual(busy.json(), { code: "agent_busy" });
+    assert.equal(queued.statusCode, 202);
+    assert.deepEqual(queued.json(), { accepted: true });
+    assert.equal(agent.session.inbox.nextTurn[0]?.requestId, "new");
+    assert.equal(agent.session.snapshot().events.some((event) => event.type === "turn/start"), false);
     const cancelled = await app.inject({ method: "POST", url: "/api/sessions/s/cancel" });
     assert.equal(cancelled.statusCode, 202);
     assert.deepEqual(cancelled.json(), { accept: true });
@@ -211,7 +213,9 @@ test("维护任务占用期间会话取消传递信号并等待任务退出", { 
     assert.equal(agent.state, "maintenance");
     release?.();
     await work;
+    await agent.waitForIdle();
     assert.equal(agent.state, "idle");
+    assert.equal(agent.session.inbox.nextTurn.length, 0);
   } finally {
     release?.();
     await app.close();
@@ -719,8 +723,8 @@ test("同一会话按需加载并跨轮复用，关闭等待活动退出后释�
     await asking.promise;
     assert.ok(approvalId);
     const waiting = await prompt("while-approval");
-    assert.equal(waiting.statusCode, 409);
-    assert.deepEqual(waiting.json(), { code: "agent_busy" });
+    assert.equal(waiting.statusCode, 202);
+    assert.deepEqual(waiting.json(), { accepted: true });
     const allowed = await app.inject({
       method: "POST", url: `${url}/approvals/${approvalId}/decision`, payload: { outcome: "allowed-once" },
     });
@@ -730,9 +734,9 @@ test("同一会话按需加载并跨轮复用，关闭等待活动退出后释�
     assert.equal(cancelled.statusCode, 202);
     assert.deepEqual(cancelled.json(), { accept: true });
     await toolCancelled.promise;
-    const settling = await prompt("while-cancelling");
-    assert.equal(settling.statusCode, 409);
-    assert.deepEqual(settling.json(), { code: "agent_busy" });
+    const settling = await prompt("while-approval");
+    assert.equal(settling.statusCode, 202);
+    assert.deepEqual(settling.json(), { accepted: true });
     releaseTool.resolve();
     await agent.waitForIdle();
     const idle = await cancel();
@@ -766,7 +770,8 @@ test("同一会话按需加载并跨轮复用，关闭等待活动退出后释�
       assert.deepEqual(events, agent.session.snapshot().events);
       assert.deepEqual(events.slice(0, firstHistory.length), firstHistory);
       assert.deepEqual(events.flatMap((event) =>
-        event.type === "user/message" && "requestId" in event.data ? [event.data.requestId] : []), ["first", "second"]);
+        event.type === "user/message" && "requestId" in event.data ? [event.data.requestId] : []), ["first", "while-approval"]);
+      assert.equal(agent.session.inbox.nextTurn[0]?.requestId, "second");
       assert.deepEqual(events.filter((event) => event.type === "turn/end").map((event) => event.data), [
         { turn: 1, reason: { kind: "aborted", reason: "user" } },
         { turn: 2, reason: { kind: "aborted", reason: "user" } },
@@ -1230,7 +1235,10 @@ test("真实启动应用的 fork 历史和 follow 保留原事件，继承编号
       own.push(frame);
       if (frame.event.type === "turn/end") break;
     }
-    assert.deepEqual(own[0].event.data, { turn: 2 });
+    const admission = own[0]?.event;
+    assert.ok(admission?.type === "agent/inbox/spliced" && admission.data.kind === "enqueue");
+    assert.equal(admission.data.item.requestId, "shared");
+    assert.deepEqual(own.find(({ event }) => event.type === "turn/start")?.event.data, { turn: 2 });
     assert.deepEqual(own.flatMap(({ event }) => event.type === "request/header" ? [event.data.reason] : []), ["resume"]);
     assert.deepEqual(calls, [[{ role: "user", text: "父消息" }, { role: "assistant", text: "父回答" }, { role: "user", text: "子消息" }]]);
     await reader.cancel();
@@ -1248,7 +1256,7 @@ test("真实启动应用的 fork 历史和 follow 保留原事件，继承编号
   }
 });
 
-test("HTTP 受理不等待首步，重发去重且新请求保持忙碌", async () => {
+test("HTTP 受理不等待首步，原编号去重且新请求可以排队", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-prestep-"));
   const db = await openTestSqlite(join(dir, "events.sqlite"));
   const persistence = db.persistence;
@@ -1269,9 +1277,14 @@ test("HTTP 受理不等待首步，重发去重且新请求保持忙碌", async 
     const response = await post("r", "原文"); assert.equal(response.statusCode, 202); assert.deepEqual(response.json(), { accepted: true });
     await waiting;
     const agent = manager.get("s"); assert.ok(agent);
-    assert.deepEqual(agent.session.snapshot().events.map((event) => event.type), ["turn/start", "user/message"]);
+    assert.deepEqual(agent.session.snapshot().events.map((event) => event.type), [
+      "agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message",
+    ]);
     assert.equal((await post("r", "重发")).statusCode, 202);
-    const busy = await post("next", "新文"); assert.equal(busy.statusCode, 409); assert.deepEqual(busy.json(), { code: "agent_busy" });
+    const queued = await post("next", "新文");
+    assert.equal(queued.statusCode, 202);
+    assert.deepEqual(queued.json(), { accepted: true });
+    assert.equal(agent.session.inbox.nextTurn[0]?.requestId, "next");
     assert.equal(agent.session.snapshot().events.filter((event) => event.type === "user/message").length, 1);
     release(); await agent.waitForIdle();
   } finally { release(); await app.close(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); }
@@ -1295,19 +1308,25 @@ test("真实 SSE 在 pre-step 等待时交付受理前缀并在开步后发布�
     const origin = await app.listen({ host: "127.0.0.1", port: 0 });
     const created = await app.inject({ method: "POST", url: "/api/sessions" }); const { sessionId } = created.json() as { sessionId: string };
     const connect = async () => {
-      const response = await fetch(`${origin}/api/sessions/${sessionId}/follow`, { signal: controller.signal }); assert.ok(response.body);
+      const response = await fetch(`${origin}/api/sessions/${sessionId}/follow`, { signal: controller.signal, headers: { Connection: "close" } }); assert.ok(response.body);
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader(); let buffer = "";
       return { reader, next: async () => { for (;;) { const boundary = buffer.indexOf("\n\n"); if (boundary >= 0) { const item = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2); if (item.startsWith("data: ")) return followFrameSchema.parse(JSON.parse(item.slice(6)) as unknown); continue; } const chunk = await reader.read(); if (chunk.done) throw new Error("SSE 提前关闭"); buffer += chunk.value; } } };
     };
     const first = await connect(); assert.equal((await first.next()).type, "snapshot");
     assert.equal((await app.inject({ method: "POST", url: `/api/sessions/${sessionId}/messages`, payload: { requestId: "r", content: [{ type: "text", text: "你好" }] } })).statusCode, 202);
     await waiting;
-    const one = await first.next(); const two = await first.next();
-    assert.ok(one.type === "event" && one.event.type === "turn/start" && one.event.seq === 0);
-    assert.ok(two.type === "event" && two.event.type === "user/message" && two.event.seq === 1); assert.equal(calls, 0);
+    const prefix: string[] = [];
+    for (let index = 0; index < 4; index++) {
+      const frame = await first.next();
+      assert.equal(frame.type, "event");
+      assert.equal(frame.event.seq, index);
+      prefix.push(frame.event.type);
+    }
+    assert.deepEqual(prefix, ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message"]);
+    assert.equal(calls, 0);
     const second = await connect(); const snapshot = await second.next();
-    assert.ok(snapshot.type === "snapshot" && snapshot.cursor === 1 && !snapshot.assistantStream.activeAttempt);
-    assert.deepEqual(snapshot.records.map((record) => record.event.type), ["turn/start", "user/message"]);
+    assert.ok(snapshot.type === "snapshot" && snapshot.cursor === 3 && !snapshot.assistantStream.activeAttempt);
+    assert.deepEqual(snapshot.records.map((record) => record.event.type), prefix);
     release(); const frames = []; for (;;) { const frame = await first.next(); frames.push(frame); if (frame.type === "assistant-stream" && frame.frame.type === "start") break; }
     assert.deepEqual(frames.map((frame) => frame.type === "event" ? frame.event.type : frame.type), ["step/start", "request/header", "assistant-stream"]);
     assert.equal(calls, 1); await first.reader.cancel(); await second.reader.cancel();

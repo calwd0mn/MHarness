@@ -13,3 +13,8 @@ test("follow 帧接受空快照、原始事件、实时结算和终止错误", (
   for (const frame of frames) assert.equal(followFrameSchema.safeParse(frame).success, true);
   assert.equal(followFrameSchema.safeParse({ type: "assistant-stream", frame: { type: "end", attemptId: "a", revision: 1, turn: 1, step: 1, index: 0, outcome: { kind: "abandoned", seq: 0 } } }).success, false);
 });
+
+test("agent 错误允许尚未开始的 Turn，并拒绝无效编号", () => {
+  for (const turn of [null, 1]) assert.equal(followFrameSchema.safeParse({ type: "agent/error", turn, message: "失败" }).success, true);
+  for (const turn of [undefined, 0, -1]) assert.equal(followFrameSchema.safeParse({ type: "agent/error", turn, message: "失败" }).success, false);
+});

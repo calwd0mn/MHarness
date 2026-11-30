@@ -8,6 +8,7 @@ import {
 import { indexSurfaceToolGroups, isCompleteSurfaceToolRange } from "./surface-tool-pairs.ts";
 import { SessionToolCalls } from "./tool-calls.ts";
 import { projectListMetadata } from "./list-metadata.ts";
+import { SessionInbox, type SessionInboxView } from "./inbox.ts";
 
 /** 独立于事件日志的元数据。分支记录直接父会话，创建时间使用 Unix 毫秒。 */
 export type SessionHeader = Readonly<{
@@ -117,6 +118,8 @@ export class Session {
   #replaceGeneration = 0;
   #listBlank = true;
   #lastPromptAt: number | null = null;
+  #inbox = new SessionInbox();
+  #inboxView?: SessionInboxView;
 
   /** 此 Session 持有的独立元数据快照。 */
   readonly header: SessionHeader;
@@ -169,7 +172,19 @@ export class Session {
     return this.#events.length;
   }
 
-  /** @returns 已接受事件的目录投影；活动时间仅包含真实用户消息。 */
+  /** 自有事件产生的只读队列与回执视图；已持有的视图随成功提交更新，队列访问返回独立数组。 */
+  get inbox(): SessionInboxView {
+    if (this.#inboxView) return this.#inboxView;
+    const session = this;
+    return this.#inboxView = Object.freeze({
+      get nextTurn() { return session.#inbox.nextTurn; },
+      get nextStep() { return session.#inbox.nextStep; },
+      hasRequest: (id: string) => session.#inbox.hasRequest(id),
+      hasOperation: (id: string) => session.#inbox.hasOperation(id),
+    });
+  }
+
+  /** @returns 已安装事件的目录投影，活动时间由自有普通入队和真实用户消息推进。 */
   get listMetadata(): Readonly<{ blank: boolean; lastPromptAt: number | null }> {
     return { blank: this.#listBlank, lastPromptAt: this.#lastPromptAt };
   }
@@ -322,6 +337,7 @@ export class Session {
     draft.#replaceGeneration = this.#replaceGeneration;
     draft.#listBlank = this.#listBlank;
     draft.#lastPromptAt = this.#lastPromptAt;
+    draft.#inbox = this.#inbox.clone();
     const candidates = build(this.seq);
     if (!Array.isArray(candidates as unknown) || candidates.length === 0) throw new Error("写入批次不能为空");
     let endIds: Set<string> | undefined;
@@ -347,6 +363,7 @@ export class Session {
     this.#replaceGeneration = draft.#replaceGeneration;
     this.#listBlank = draft.#listBlank;
     this.#lastPromptAt = draft.#lastPromptAt;
+    this.#inbox = draft.#inbox;
   }
 
   #accept(event: SessionEvent): void {
@@ -373,11 +390,12 @@ export class Session {
         }
       }
     }
+    if (event.seq >= this.inheritedEventCount) this.#inbox.accept(event);
     const recordToolCall = this.#toolCalls.prepare(event);
     if ("surfaceOp" in event) this.#acceptSurface(event);
     recordToolCall?.();
     this.#events.push(event);
-    const projection = projectListMetadata({ blank: this.#listBlank, lastPromptAt: this.#lastPromptAt }, event);
+    const projection = projectListMetadata({ blank: this.#listBlank, lastPromptAt: this.#lastPromptAt }, event, this.inheritedEventCount);
     this.#listBlank = projection.blank;
     this.#lastPromptAt = projection.lastPromptAt;
   }

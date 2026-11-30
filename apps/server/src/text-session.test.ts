@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { createSessionResponseSchema, followFrameSchema } from "@mharness/session/contracts";
+import { createSessionResponseSchema, followFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
 import { createEventSessionApp } from "./app.ts";
 import { createModelTurnDriver } from "./agent/model-turn.ts";
 import { createMockAdapter } from "./model/providers/mock.ts";
@@ -259,8 +259,8 @@ test("断开 follow 后继续运行，按会话取消保存部分输出并只结
     for await (const frame of stream) {
       if (frame.type === "assistant-stream" && frame.frame.type === "chunk") break;
     }
-    const busy = await app.inject({ method: "POST", url: url + "/messages", payload: { ...payload, requestId: "other" } });
-    assert.equal(busy.statusCode, 409);
+    const queued = await app.inject({ method: "POST", url: url + "/messages", payload: { ...payload, requestId: "other" } });
+    assert.equal(queued.statusCode, 202);
     const reconnect = decodedFrames(await fetch(origin + url + "/follow", { signal: controller.signal }));
     const snapshot = (await reconnect.next()).value;
     assert.equal(snapshot?.type, "snapshot");
@@ -280,6 +280,10 @@ test("断开 follow 后继续运行，按会话取消保存部分输出并只结
       }
     }
     assert.equal(attempts, 1);
+    const history = rawSessionHistorySchema.parse((await app.inject({ method: "GET", url })).json());
+    assert.equal(history.records.filter(({ event }) => event.type === "turn/start").length, 1);
+    assert.ok(history.records.some(({ event }) => event.type === "agent/inbox/spliced" &&
+      event.data.kind === "enqueue" && event.data.item.requestId === "other"));
   } finally {
     controller.abort();
     await app.close();

@@ -154,7 +154,7 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
       const off = agent.onObservation((notice) => observed.push(notice.type === "event" ? notice.event.type : notice.type));
       const follow = followSession(manager, read, "s", new AbortController().signal);
       const request = prompt("new");
-      const expectedStart = inTurn ? 5 : 3;
+      const expectedStart = inTurn ? 7 : 3;
       let startCommitChecked = false;
       const exec = DatabaseSync.prototype.exec;
       const monitor = testContext.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
@@ -189,7 +189,7 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         assert.equal(start?.type, "compaction/start");
         assert.equal(start.seq, expectedStart);
         assert.equal(start.data.turn, inTurn ? 2 : null);
-        if (inTurn) assert.deepEqual(before?.slice(3).map(({ type }) => type), ["turn/start", "user/message", "compaction/start"]);
+        if (inTurn) assert.deepEqual(before?.slice(3).map(({ type }) => type), ["agent/inbox/spliced", "turn/start", "agent/inbox/spliced", "user/message", "compaction/start"]);
         for (let seq = 3; seq <= expectedStart; seq++) {
           const frame = followFrame(await follow.next());
           assert.deepEqual(frame, { type: "event", event: before?.[seq] });
@@ -204,7 +204,6 @@ for (const scope of ["独立维护", "Turn 内"] as const) {
         await follow.return(undefined);
         assert.equal(signal.aborted, false);
         assert.deepEqual(await agent.prompt(inTurn ? request : prompt("old")), { accepted: true });
-        await assert.rejects(agent.prompt(prompt("busy")), { code: "agent_busy" });
         await assert.rejects(agent.runMaintenance(async () => {}), { code: "agent_busy" });
         if (cancel) { agent.cancel(); await abort.promise; }
         modelGate.resolve();
