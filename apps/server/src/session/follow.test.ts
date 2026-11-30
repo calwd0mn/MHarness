@@ -256,3 +256,99 @@ test("onLoaded 补放构造期后缀超出待发送窗口上限时发出终止�
     await agent.stop();
   }
 });
+
+test("在线 agent 发出 agent/error 后被 stop 时先交付缓冲帧再正常结束并释放监听", async () => {
+  const session = new Session({ sessionId: "s", createdAt: 1 });
+  const agent = observedAgent(session);
+  let publish: Parameters<ReActAgent["onObservation"]>[0] | undefined;
+  let obsReleased = false;
+  let loadedReleased = false;
+  let stopReleased = false;
+  const origOnObservation = agent.onObservation.bind(agent);
+  agent.onObservation = (listener) => {
+    publish = listener;
+    const off = origOnObservation(listener);
+    return () => { obsReleased = true; off(); };
+  };
+  const origOnStopped = agent.onStopped.bind(agent);
+  agent.onStopped = (listener) => {
+    const off = origOnStopped(listener);
+    return () => { stopReleased = true; off(); };
+  };
+  const manager = {
+    get: () => agent,
+    onLoaded: () => () => { loadedReleased = true; },
+  };
+  const signal = new AbortController();
+  const stream = followSession(manager, async () => undefined, "s", signal.signal);
+  try {
+    const snapshot = await stream.next();
+    assert.equal(snapshot.done, false);
+    assert.match(snapshot.value ?? "", /"type":"snapshot"/);
+    assert.ok(publish);
+
+    // 模拟驱逐前先发出 agent/error，紧接着 agent.stop() 结束运行对象。
+    publish({ type: "agent/error", turn: 1, message: "本轮执行失败" });
+    await agent.stop();
+
+    const errFrame = await stream.next();
+    assert.equal(errFrame.done, false);
+    assert.match(errFrame.value ?? "", /"type":"agent\/error"/);
+    assert.match(errFrame.value ?? "", /"turn":1/);
+
+    const ended = await Promise.race([
+      stream.next(),
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("followSession 未在 agent.stop() 后主动结束")), 1_000);
+        timer.unref();
+      }),
+    ]);
+    assert.equal(ended.done, true);
+    assert.equal(obsReleased, true);
+    assert.equal(stopReleased, true);
+    assert.equal(loadedReleased, true);
+  } finally {
+    signal.abort();
+    await stream.return(undefined);
+    await agent.stop();
+  }
+});
+
+test("连接到已停止的 agent 时交付首帧快照后立即正常结束并释放监听", async () => {
+  const session = new Session({ sessionId: "s", createdAt: 1 });
+  const agent = observedAgent(session);
+  await agent.stop();
+  assert.equal(agent.stopped, true);
+  let loadedReleased = false;
+  let obsReleased = false;
+  const origOnObservation = agent.onObservation.bind(agent);
+  agent.onObservation = (listener) => {
+    const off = origOnObservation(listener);
+    return () => { obsReleased = true; off(); };
+  };
+  const manager = {
+    get: () => agent,
+    onLoaded: () => () => { loadedReleased = true; },
+  };
+  const signal = new AbortController();
+  const stream = followSession(manager, async () => undefined, "s", signal.signal);
+  try {
+    const snapshot = await stream.next();
+    assert.equal(snapshot.done, false);
+    assert.match(snapshot.value ?? "", /"type":"snapshot"/);
+
+    const ended = await Promise.race([
+      stream.next(),
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("followSession 未在已停止 agent 快照后主动结束")), 1_000);
+        timer.unref();
+      }),
+    ]);
+    assert.equal(ended.done, true);
+    assert.equal(obsReleased, true);
+    assert.equal(loadedReleased, true);
+  } finally {
+    signal.abort();
+    await stream.return(undefined);
+  }
+});

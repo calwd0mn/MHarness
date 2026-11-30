@@ -26,6 +26,7 @@ export interface AgentManagerOptions {
 export class AgentManager {
   readonly #entries = new Map<string, Entry>();
   readonly #loading = new Map<string, Promise<ReActAgent>>();
+  readonly #evicting = new Map<string, Promise<void>>();
   readonly #listeners = new Set<(agent: ReActAgent) => void>();
   readonly #sessions = new MemorySessionStore();
   readonly #lifetime = new AbortController();
@@ -147,6 +148,8 @@ export class AgentManager {
       signal.throwIfAborted();
       await handle.append(session.snapshot().events);
       agent = new ReActAgent(session, this.runTurn, handle);
+      const forkAgent = agent;
+      forkAgent.onFatalFault(() => { void this.evict(header.sessionId, forkAgent); });
       this.#bindWriter(handle, agent, true);
       // append 一旦确认，对应分支已存在；关闭中的 Agent 在交给观察者前封住任务准入。
       const closing = signal.aborted;
@@ -162,7 +165,41 @@ export class AgentManager {
       throw error;
     }
   }
+  /**
+   * 驱逐已发生不可恢复终态故障的运行对象：立即从在线索引摘除，异步停止实例并释放写句柄。
+   * 管理器正在关闭时不提前摘除，交由 `close()` 统一停止并汇总清理错误。
+   * @param sessionId - 要驱逐的会话标识。
+   * @param agent - 触发驱逐的目标实例；若当前在线实例已不是该对象则幂等返回。
+   * @returns 目标会话的驱逐清理（停止实例并关闭写句柄）完成后兑现。
+   */
+  evict(sessionId: string, agent: ReActAgent): Promise<void> {
+    if (this.#closing) return this.#evicting.get(sessionId) ?? Promise.resolve();
+    const entry = this.#entries.get(sessionId);
+    if (!entry || entry.agent !== agent) return this.#evicting.get(sessionId) ?? Promise.resolve();
+    this.#entries.delete(sessionId);
+    let task!: Promise<void>;
+    task = Promise.resolve().then(async () => {
+      try {
+        try {
+          await entry.agent.stop();
+        } finally {
+          await entry.handle.close();
+        }
+      } catch (error) {
+        console.error("驱逐故障 Agent 失败", error);
+      } finally {
+        this.#sessions.release(entry.agent.session);
+        if (this.#evicting.get(sessionId) === task) this.#evicting.delete(sessionId);
+      }
+    });
+    this.#evicting.set(sessionId, task);
+    return task;
+  }
   async #load(sessionId: string): Promise<ReActAgent> {
+    while (this.#evicting.has(sessionId)) {
+      await this.#evicting.get(sessionId);
+      if (this.#closing) throw new AgentError("agent_closed");
+    }
     const handle = await this.persistence.open(sessionId, "write");
     if (!handle) throw new AgentError("session/not-found");
     try {
@@ -170,6 +207,7 @@ export class AgentManager {
       const events = await handle.read();
       const session = new Session(handle.header, { seed: { kind: "restore", events, inheritedEventCount: handle.inheritedEventCount } });
       const agent = new ReActAgent(session, this.runTurn, handle);
+      agent.onFatalFault(() => { void this.evict(sessionId, agent); });
       this.#bindWriter(handle, agent);
       if (this.#closing) { await agent.stop(); throw new AgentError("agent_closed"); }
       this.#entries.set(sessionId, { agent, handle });
@@ -215,6 +253,7 @@ export class AgentManager {
     for (const result of await stopping) {
       if (result.status === "rejected") errors.push(result.reason);
     }
+    await Promise.allSettled([...this.#evicting.values()]);
     // 关闭期间新发布的分支已由初始化路径停止，此处也需释放其写入权。
     for (const { agent, handle } of this.#entries.values()) {
       try { await handle.close(); } catch (error) { errors.push(error); }

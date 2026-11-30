@@ -12,6 +12,14 @@ export class CompactionCheckpointError extends Error {
   }
 }
 
+/** 压缩终态（`compaction/end`）本身持久化提交失败，导致会话残留未闭合压缩范围，需触发运行对象自动驱逐。 */
+export class CompactionTerminalCommitError extends CompactionCheckpointError {
+  constructor(cause: unknown) {
+    super(cause);
+    this.name = "CompactionTerminalCommitError";
+  }
+}
+
 /** 压缩批次使用的会话上下文。 */
 export interface CompactionWriteContext {
   readonly session: Session;

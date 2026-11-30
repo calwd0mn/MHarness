@@ -22,7 +22,7 @@ function sse(frame: FollowFrame): string {
  * @param sessionId - 订阅对应的会话。
  * @param signal - 停止本连接及释放观察，不取消会话中的执行。
  * @param reportError - 记录快照读取或订阅故障的服务端诊断。
- * @returns SSE 数据，快照失败或检测到缺号时发出终止错误后关闭。
+ * @returns SSE 数据，快照失败或检测到缺号时发出终止错误后关闭；绑定在线 Agent 停止（如终态提交失败被驱逐）时，在排空已缓冲帧后正常结束流以触发客户端重连。
  */
 export async function* followSession(
   agents: Pick<AgentManager, "get" | "onLoaded">,
@@ -39,6 +39,8 @@ export async function* followSession(
   let overflowed = false;
   let agent: ReActAgent | undefined;
   let unsubscribe: (() => void) | undefined;
+  let stopped = false;
+  let offStopped: (() => void) | undefined;
   let cursor = -1;
   let coldSnapshotReady = false;
   const notify = () => wake?.();
@@ -65,6 +67,15 @@ export async function* followSession(
       }
     }
     unsubscribe = next.onObservation(enqueue);
+    if (next.stopped) {
+      stopped = true;
+      notify();
+    } else {
+      offStopped = next.onStopped(() => {
+        stopped = true;
+        notify();
+      });
+    }
   };
   // 持久读取可能跨过首次加载，提前注册才能观察加载后的首批事件。
   const offLoaded = agents.onLoaded(connect);
@@ -108,6 +119,7 @@ export async function* followSession(
         return;
       }
       if (frames.length === 0) {
+        if (stopped) return;
         if (heartbeat) {
           heartbeat = false;
           yield ": heartbeat\n\n";
@@ -141,6 +153,7 @@ export async function* followSession(
     clearInterval(timer);
     signal.removeEventListener("abort", notify);
     offLoaded();
+    offStopped?.();
     unsubscribe?.();
   }
 }

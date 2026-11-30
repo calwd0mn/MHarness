@@ -46,13 +46,12 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     const handle = await seed.persistence.create(session.header);
     await handle.flush();
     handle.bind(session);
-    session.append({ type: "turn/start", data: { turn: 1 } });
-    session.append({ type: "step/start", data: { turn: 1, step: 1 } });
-    session.append({ type: "assistant/message", surfaceOp: "append", data: {
+    await session.commit({ type: "turn/start", data: { turn: 1 } });
+    await session.commit({ type: "step/start", data: { turn: 1, step: 1 } });
+    await session.commit({ type: "assistant/message", surfaceOp: "append", data: {
       turn: 1, step: 1, finishReason: { kind: "tool_calls" }, stream: [], includeInModelContext: true,
       message: { id: "recover-message", role: "assistant", source: { provider: "mock", model: "m" }, content: [{ type: "tool-call", id: "unstarted", name: "查找", arguments: '{"n":99}' }] },
     } });
-    await session.flush();
     await handle.close();
   } finally { await seed.close(); }
   const registry = new ToolRegistry();

@@ -1360,7 +1360,7 @@ test("!canDispatch 下 appendToolResult 存储失败优先于同时取消", asyn
   assert.equal(notices.filter((n) => n.type === "agent/error").length, 1);
 });
 
-test("step 失败后 step/end 再次提交失败不重复发布 agent/error", async () => {
+test("step 失败后 step/end 再次提交失败不重复发布 agent/error，且不误写 turn/end 并抛出 TerminalCommitError", async () => {
   const session = new Session({ sessionId: "double-fail-step-end", createdAt: 0 });
   session.bindCommitter({
     async commit(events) {
@@ -1370,14 +1370,16 @@ test("step 失败后 step/end 再次提交失败不重复发布 agent/error", as
     },
   });
   const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({
-    runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }),
-    config: () => ({ provider: "mock", model: "m" }),
-    systemPrompt: () => "",
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  await assert.rejects(
+    () => createModelTurnDriver({
+      runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }),
+      config: () => ({ provider: "mock", model: "m" }),
+      systemPrompt: () => "",
+    })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) }),
+    (error: unknown) => error instanceof Error && error.name === "TerminalCommitError" && "terminal" in error && error.terminal === "step/end",
+  );
 
   assert.equal(notices.filter((n) => n.type === "agent/error").length, 1);
   assert.equal(session.snapshot().events.some((e) => e.type === "step/end"), false);
-  const end = session.snapshot().events.at(-1);
-  assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_IOERR");
+  assert.equal(session.snapshot().events.some((e) => e.type === "turn/end"), false);
 });

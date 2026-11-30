@@ -1,5 +1,10 @@
 import { LlmError } from "../model/adapter.ts";
-import { CompactionCheckpointError, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
+import {
+  CompactionCheckpointError,
+  CompactionTerminalCommitError,
+  type CompactionAttemptContext,
+  type CompactionAttemptIdentity,
+} from "./compaction-lifecycle.ts";
 import { commitCompactionSummary, type CommitCompactionSummaryOptions, type CommitCompactionSummaryResult } from "./commit-compaction-summary.ts";
 
 /** 原值可为 undefined；present 用于区分领域拒绝与实际抛出该值。 */
@@ -20,7 +25,7 @@ function isCancellation(error: unknown): boolean {
  * @param context - 持有占用的会话和取消信号。
  * @param options - 固定的业务模型快照和摘要选区参数。
  * @returns 已确认结局或确认无安全范围。
- * @throws start 前的本地拒绝以原值传播；持久化提交失败抛出 CompactionCheckpointError（start 提交失败时因未入内存不补写 compaction/end；success 成功批次提交回滚时先尝试补写失败 compaction/end 再抛出原提交错误）。
+ * @throws start 前的本地拒绝以原值传播；start 或成功批次提交回滚抛出 CompactionCheckpointError；若补写兜底或普通失败/取消 `compaction/end` 自身提交失败，抛出 CompactionTerminalCommitError 以触发运行对象自动驱逐。
  */
 export async function settleCompactionSummary(context: CompactionAttemptContext, options: CommitCompactionSummaryOptions): Promise<CompactionSettlementResult> {
   const source = await commitCompactionSummary(context, options);
@@ -38,8 +43,9 @@ export async function settleCompactionSummary(context: CompactionAttemptContext,
             reason: JSON.stringify({ status: "failed", code: "success-checkpoint-failed", message: "摘要成功批次提交失败" }),
           },
         });
-      } catch {
-        // 补写失败终态再失败时不覆盖原始提交错误，保持原 CompactionCheckpointError 向上传播。
+      } catch (endError) {
+        // 兜底 compaction/end 也提交失败时，会话残留未闭合 compaction/start，须升级为终态提交失败以触发自动驱逐。
+        throw new CompactionTerminalCommitError(endError);
       }
     }
     throw new CompactionCheckpointError(source.error);
@@ -57,7 +63,7 @@ export async function settleCompactionSummary(context: CompactionAttemptContext,
   try {
     await context.session.commit({ type: "compaction/end", data: { ...source.attempt, status: outcome, reason } });
   } catch (error) {
-    throw new CompactionCheckpointError(error);
+    throw new CompactionTerminalCommitError(error);
   }
   return { status: "settled", outcome, attempt: source.attempt, original, source };
 }

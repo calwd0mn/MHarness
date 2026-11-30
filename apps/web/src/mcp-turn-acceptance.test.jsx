@@ -38,7 +38,7 @@ async function safePort(start) {
 const scenarios = [
   { name: "正常问答", calls: [], reason: "completed", models: 1, codes: [] },
   { name: "正常工具续答", continuation: true, calls: [["r", "mock_read", "读取续答"]], reason: "completed", models: 2, codes: [null] },
-  { name: "仅后台写入失败", backgroundFailure: true, calls: [], reason: "completed" },
+  { name: "终态提交失败自动驱逐与重连收敛", terminalEviction: true, calls: [], reason: "interrupted" },
   { name: "首次模型检查点失败", checkpoint: "initial", calls: [], reason: "error" },
   { name: "工具前检查点失败", checkpoint: "dispatch", calls: [["w", "mock_write", "写入"]], reason: "error" },
   { name: "模型续答前检查点失败", checkpoint: "continuation", calls: [["w", "mock_write", "写入"]], reason: "error" },
@@ -125,7 +125,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       ];
       return [{ chunk: { type: "text", delta: "验收回答" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }];
     });
-    const adapter = scenario.reconnectStream || scenario.backgroundFailure ? {
+    const adapter = scenario.reconnectStream ? {
       async *generate(request) {
         modelRequests.push(structuredClone(request));
         yield { type: "block-start", index: 0, blockType: "text" };
@@ -137,24 +137,36 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       },
     } : scriptedAdapter;
     const driver = createModelTurnDriver({ approvalService, runtime: new LlmRuntime({ mock: adapter }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry });
-    const runTurn = scenario.checkpoint || scenario.backgroundFailure ? async context => {
+    const runTurn = scenario.checkpoint || scenario.terminalEviction ? async context => {
       activeSession = context.session;
-      const original = context.session.flush.bind(context.session);
-      context.session.flush = async () => {
-        const events = context.session.snapshot().events;
-        const types = events.map(event => event.type);
-        const target = scenario.checkpoint === "initial" ? !types.includes("assistant/message")
-          : scenario.checkpoint === "dispatch" ? types.includes("tool/operation") && !types.includes("tool/result")
-          : scenario.checkpoint === "continuation" && types.includes("tool/result");
+      const originalCommit = context.session.commit.bind(context.session);
+      context.session.commit = async candidate => {
+        const types = context.session.snapshot().events.map(event => event.type);
+        const target = scenario.terminalEviction
+          ? candidate.type === "turn/end"
+          : scenario.checkpoint === "initial"
+            ? candidate.type === "request/header"
+            : scenario.checkpoint === "dispatch"
+              ? candidate.type === "tool/operation"
+              : scenario.checkpoint === "continuation" && candidate.type === "step/start" && types.includes("tool/result");
         if (target && !checkpointReached) {
           lock = new DatabaseSync(join(dir, "session.sqlite"));
           lock.exec("BEGIN IMMEDIATE");
           checkpointReached = true;
-          await checkpointGate;
+          if (!scenario.terminalEviction) await checkpointGate;
+          try {
+            return await originalCommit(candidate);
+          } finally {
+            if (lock) {
+              lock.exec("ROLLBACK");
+              lock.close();
+              lock = undefined;
+            }
+          }
         }
-        return original();
+        return originalCommit(candidate);
       };
-      try { await driver(context); } finally { context.session.flush = original; }
+      try { await driver(context); } finally { context.session.commit = originalCommit; }
     } : driver;
     app = await createEventSessionApp(join(dir, "session.sqlite"), false, runTurn, { approvalService });
     origin = await safePort(port => app.listen({ host: "127.0.0.1", port }));
@@ -186,6 +198,9 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
               else if (block === ": heartbeat") this.queue.push({ heartbeat: ++this.heartbeats });
             }
           }
+          if (!this.controller.signal.aborted && !this.isDirectory) {
+            this.eof = true;
+          }
         } catch (error) { if (!this.controller.signal.aborted) this.failure = error; }
       }
       close() { this.controller.abort(); }
@@ -200,15 +215,6 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
         let frame;
         do { frame = await this.nextItem(); } while (frame.heartbeat);
         return frame;
-      }
-      async throughHeartbeatAfter(observed) {
-        const deadline = Date.now() + 20000;
-        for (;;) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) throw new Error("等待告警后的 SSE 心跳超时");
-          const frame = await this.nextItem(remaining);
-          if (frame.heartbeat > observed) return;
-        }
       }
     }
     vi.stubGlobal("fetch", (url, options) => nativeFetch(String(url).startsWith("/") ? origin + url : url, options));
@@ -225,50 +231,34 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     const textarea = container.querySelector("textarea");
     await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea, "开始验收"); textarea.dispatchEvent(new Event("input", { bubbles: true })); });
     await act(async () => container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    if (scenario.backgroundFailure) {
-      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-      try {
-        let chunk;
-        do { chunk = await sources[0].next(); } while (chunk.type !== "assistant-stream" || chunk.frame.type !== "chunk");
-        const prefix = (await (await nativeFetch(origin + path)).json()).records;
-        lock = new DatabaseSync(join(dir, "session.sqlite"));
-        lock.exec("BEGIN IMMEDIATE");
-        releaseStream();
-        let end;
-        do { end = await sources[0].next(); } while (end.event?.type !== "turn/end");
-        expect(end.event.data.reason.kind).toBe("completed");
-        await waitFor(() => errors.mock.calls.some(args => String(args[0]).includes("会话后台写入失败")));
-        // 告警后的心跳确认同一连接已排空此前的业务帧，避免漏掉排队中的错误。
-        await sources[0].throughHeartbeatAfter(sources[0].heartbeats);
-        const delivered = sources[0].delivered;
-        expect(delivered.filter(frame => frame.type === "agent/error" || frame.type === "error")).toHaveLength(0);
-        expect(container.textContent).toContain("验收回答");
-        expect(container.textContent).toContain("已完成");
-        expect((await (await nativeFetch(origin + path)).json()).records).toEqual(prefix);
-        const live = activeSession.snapshot().events;
-        expect(live.slice(0, prefix.length)).toEqual(prefix.map(record => record.event));
-        lock.exec("ROLLBACK"); lock.close(); lock = undefined;
-        await activeSession.flush();
-        const history = (await (await nativeFetch(origin + path)).json()).records;
-        expect(history.map(record => record.event)).toEqual(live);
-        expect(modelRequests).toHaveLength(1);
-      } finally { errors.mockRestore(); }
+    if (scenario.terminalEviction) {
+      let item;
+      do { item = await sources[0].next(); } while (item.type !== "agent/error");
+      expect(item.message).toBe("本轮执行失败");
+      await waitFor(() => sources[0].eof);
+      expect(sources[0].delivered.some(frame => frame.event?.type === "turn/end")).toBe(false);
+      // 服务端主动关闭 SSE 流后，模拟浏览器 EventSource 触发 onerror 交由 FollowController 自动重连。
+      await act(async () => sources[0].onerror?.());
+      await waitFor(() => sources.length === 2);
+      const coldSnapshot = await sources[1].next();
+      expect(coldSnapshot.type).toBe("snapshot");
+      expect(coldSnapshot.records.at(-1).event.type).toBe("turn/end");
+      expect(coldSnapshot.records.at(-1).event.data).toEqual({ turn: 1, reason: { kind: "interrupted" } });
+      expect(container.textContent).toContain("验收回答");
+      expect(container.textContent).toContain("已中断");
+      expect(modelRequests).toHaveLength(1);
       return;
     }
     if (scenario.checkpoint) {
       if (scenario.checkpoint !== "initial") {
         let item;
-        do { item = await sources[0].next(); } while (item.event?.type !== (scenario.checkpoint === "dispatch" ? "tool/operation" : "tool/result"));
+        do { item = await sources[0].next(); } while (item.event?.type !== (scenario.checkpoint === "dispatch" ? "assistant/message" : "tool/result"));
         await waitFor(() => container.textContent.includes("已结算答案"));
       }
       await waitFor(() => checkpointReached);
       const prefix = (await (await nativeFetch(origin + path)).json()).records;
       const beforeFailure = activeSession.snapshot().events;
-      if (scenario.checkpoint === "dispatch") {
-        const operation = beforeFailure.find(event => event.type === "tool/operation");
-        expect(operation).toBeTruthy();
-        expect(prefix.some(record => record.event.seq === operation.seq)).toBe(false);
-      }
+      expect(beforeFailure).toEqual(prefix.map(record => record.event));
       releaseCheckpoint();
       let item;
       do {
@@ -292,7 +282,6 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       expect(modelRequests).toHaveLength(scenario.checkpoint === "initial" ? 0 : 1);
       expect(requests).toHaveLength(scenario.checkpoint === "continuation" ? 1 : 0);
       expect(upstream.effects()).toEqual(scenario.checkpoint === "continuation" ? ["写入"] : []);
-      expect((await (await nativeFetch(origin + path)).json()).records).toEqual(prefix);
       await act(async () => root.unmount());
       root = createRoot(container);
       await act(async () => root.render(<App />));
@@ -313,9 +302,6 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
         expect(result.data.operationId).toBe(operation.data.operationId);
         expect(requests[0].arguments.operationId).toBe(operation.data.operationId);
       }
-      expect(live.slice(0, prefix.length)).toEqual(prefix);
-      lock.exec("ROLLBACK"); lock.close(); lock = undefined;
-      await activeSession.flush();
       expect((await (await nativeFetch(origin + path)).json()).records).toEqual(live);
       expect(modelRequests).toHaveLength(scenario.checkpoint === "initial" ? 0 : 1);
       expect(requests).toHaveLength(scenario.checkpoint === "continuation" ? 1 : 0);

@@ -246,3 +246,41 @@ test("beginStop 在 prompt 落盘在途时触发：落盘成功后立即中止�
   await stopPromise;
   assert.equal(stopFinished, true);
 });
+
+test("Turn 终态提交失败触发驱逐时，排队中的 recordBusyCommand 拒绝且不向未闭合前缀写入", async () => {
+  const { TerminalCommitError } = await import("./model-turn.ts");
+  const session = new Session({ sessionId: "ra-6", createdAt: 1 });
+  const turnGate = deferred<void>();
+  const turnStarted = deferred<void>();
+  const faultTriggered = deferred<void>();
+
+  const agent = new ReActAgent(session, async () => {
+    turnStarted.resolve();
+    await turnGate.promise;
+    throw new TerminalCommitError("turn/end", new Error("SQLITE_FULL"));
+  });
+  agent.onFatalFault(() => {
+    faultTriggered.resolve();
+    void agent.stop();
+  });
+
+  await agent.prompt(promptReq("req-fault"));
+  await turnStarted.promise;
+
+  const busyPromise = agent.recordBusyCommand(
+    { commandId: "cmd-busy-fault", name: "compact", source: { kind: "user" } },
+    "会话正忙",
+  );
+
+  turnGate.resolve();
+  await assert.rejects(
+    busyPromise,
+    (error: unknown) => error instanceof AgentError && error.code === "agent_closed",
+  );
+  await faultTriggered.promise;
+  await agent.stop();
+  assert.deepEqual(
+    session.snapshot().events.map((e) => e.type),
+    ["turn/start", "user/message"],
+  );
+});

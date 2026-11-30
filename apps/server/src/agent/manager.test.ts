@@ -506,3 +506,139 @@ test("publishCreatedEmptySession 经 session/created 广播空会话、不驻留
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("evict 期间并发 load 等待旧写句柄释放后再重新打开，不触发所有权冲突", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-evict-load-"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
+  const prepared = await store.create({ sessionId: "s", createdAt: 1 });
+  await prepared.flush();
+  await prepared.close();
+
+  let openWriteCalls = 0;
+  let closeStarted!: () => void;
+  const closeEntered = new Promise<void>((resolve) => { closeStarted = resolve; });
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  let firstHandleClosed = false;
+
+  const manager = new AgentManager({
+    create: (header, options) => store.create(header, options),
+    open: async (id, access) => {
+      if (access === "write") {
+        openWriteCalls++;
+        if (openWriteCalls === 2) {
+          assert.equal(firstHandleClosed, true, "第二次 open(write) 必须等待旧写句柄 close 完成");
+        }
+      }
+      const handle = await store.open(id, access);
+      if (!handle) return undefined;
+      if (access === "write" && openWriteCalls === 1) {
+        return {
+          id: handle.id,
+          header: handle.header,
+          access: handle.access,
+          inheritedEventCount: handle.inheritedEventCount,
+          bind: (session, options) => handle.bind(session, options),
+          read: (offset, length) => handle.read(offset, length),
+          append: (events) => handle.append(events),
+          flush: () => handle.flush(),
+          close: async () => {
+            closeStarted();
+            await closeGate;
+            await handle.close();
+            firstHandleClosed = true;
+          },
+        };
+      }
+      return handle;
+    },
+  }, async () => {});
+
+  try {
+    const first = await manager.load("s");
+    assert.equal(openWriteCalls, 1);
+
+    const evicting = manager.evict("s", first);
+    // 同步摘除，立即让冷查询可见。
+    assert.equal(manager.get("s"), undefined);
+    await closeEntered;
+
+    // 驱逐释放旧句柄期间并发 load，须等待旧句柄关闭后再 open("write")。
+    const reloading = manager.load("s");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(openWriteCalls, 1);
+
+    releaseClose();
+    await evicting;
+    const second = await reloading;
+    assert.notEqual(second, first);
+    assert.equal(openWriteCalls, 2);
+    assert.equal(manager.get("s"), second);
+  } finally {
+    releaseClose?.();
+    await manager.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentManager.close() 等待在途 evict() 释放旧写句柄后再返回", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-evict-close-"));
+  const db = await openTestSqlite(join(dir, "db.sqlite"));
+  const store = db.persistence;
+  const seed = await store.create({ sessionId: "s", createdAt: 1 });
+  await seed.flush();
+  await seed.close();
+
+  let releaseClose!: () => void;
+  let closeStarted!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const closeEntered = new Promise<void>((resolve) => { closeStarted = resolve; });
+  let handleClosed = false;
+
+  const manager = new AgentManager({
+    create: (header, options) => store.create(header, options),
+    open: async (id, access) => {
+      const handle = await store.open(id, access);
+      if (!handle) return undefined;
+      return {
+        id: handle.id,
+        header: handle.header,
+        access: handle.access,
+        inheritedEventCount: handle.inheritedEventCount,
+        bind: (session, options) => handle.bind(session, options),
+        read: (offset, length) => handle.read(offset, length),
+        append: (events) => handle.append(events),
+        flush: () => handle.flush(),
+        close: async () => {
+          closeStarted();
+          await closeGate;
+          await handle.close();
+          handleClosed = true;
+        },
+      };
+    },
+  }, async () => {});
+
+  try {
+    const agent = await manager.load("s");
+    const evicting = manager.evict("s", agent);
+    await closeEntered;
+
+    let managerClosed = false;
+    const closing = manager.close().then(() => { managerClosed = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(managerClosed, false);
+    assert.equal(handleClosed, false);
+
+    releaseClose();
+    await Promise.all([evicting, closing]);
+    assert.equal(handleClosed, true);
+    assert.equal(managerClosed, true);
+  } finally {
+    releaseClose?.();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

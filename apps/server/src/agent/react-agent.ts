@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { PromptRequest } from "@mharness/session/contracts";
 import type { Session, SessionHandle } from "@mharness/session/server";
-import type { ExecutionNotice, ModelTurnContext } from "./model-turn.ts";
-import type { CompactionAttemptContext } from "./compaction-lifecycle.ts";
+import { TerminalCommitError, type ExecutionNotice, type ModelTurnContext } from "./model-turn.ts";
+import { CompactionTerminalCommitError, type CompactionAttemptContext } from "./compaction-lifecycle.ts";
 import type { CommitCompactionSummaryOptions } from "./commit-compaction-summary.ts";
 import { settleCompactionSummary, type CompactionSettlementResult } from "./settle-compaction-summary.ts";
 
@@ -30,6 +30,9 @@ export class AgentError extends Error {
 export class ReActAgent {
   #state: "idle" | "running" | "maintenance" = "idle";
   #closing = false;
+  #stopped = false;
+  #pendingTerminalFault = false;
+  #fatalFault = false;
   #controller?: AbortController;
   #turn: number | null = null;
   #settling = false;
@@ -47,6 +50,7 @@ export class ReActAgent {
   readonly #directoryErrorListeners = new Set<(turn: number, message: string) => void>();
   readonly #stateListeners = new Set<(state: "idle" | "running" | "maintenance") => void>();
   readonly #stopListeners = new Set<() => void>();
+  readonly #fatalFaultListeners = new Set<() => void>();
 
   constructor(readonly session: Session, private readonly runTurn: RunTurn, _handle?: SessionHandle) {
     this.#unsubscribe = session.on("session/event", (event) => {
@@ -56,6 +60,22 @@ export class ReActAgent {
   }
   /** 当前进程内占用；不代表持久化 Turn 的终态。 */
   get state(): "idle" | "running" | "maintenance" { return this.#state; }
+  /** 该运行对象是否已完成停止并释放观察。 */
+  get stopped(): boolean { return this.#stopped; }
+  /**
+   * 观察不可恢复的终态提交失败；回调在活动退出并封闭准入后触发，供管理器驱逐卸载实例。
+   * @param listener - 终态提交失败后调用的监听器。
+   * @returns 解除订阅的函数。
+   */
+  onFatalFault(listener: () => void): () => void {
+    this.#fatalFaultListeners.add(listener);
+    return () => { this.#fatalFaultListeners.delete(listener); };
+  }
+  #reportFatalFault(): void {
+    for (const listener of [...this.#fatalFaultListeners]) {
+      try { listener(); } catch (error) { console.error("Agent 致命故障监听失败", error); }
+    }
+  }
   /**
    * 同步观察后续占用状态；idle 通知完成前新活动仍会被判为忙碌。解除订阅不会影响活动。
    * @param listener - 状态变化时同步调用的监听器。
@@ -113,6 +133,11 @@ export class ReActAgent {
     this.#settling = true;
     try {
       return await settleCompactionSummary(context, options);
+    } catch (error) {
+      if (error instanceof CompactionTerminalCommitError) {
+        this.#pendingTerminalFault = true;
+      }
+      throw error;
     } finally { this.#settling = false; }
   }
   /**
@@ -225,17 +250,36 @@ export class ReActAgent {
       if (this.#pendingPrompt === entry) this.#pendingPrompt = undefined;
       if (this.#closing) this.#controller.abort();
       const signal = this.#controller.signal;
+      this.#pendingTerminalFault = false;
       void Promise.resolve().then(() => this.runTurn({
         session: this.session, turn, step: 1, signal,
         publish: (notice) => this.#publish(notice),
         settleCompaction: (context, options) => this.settleCompaction(context, options),
       }))
         .catch((error: unknown) => {
+          if (error instanceof TerminalCommitError || error instanceof CompactionTerminalCommitError) {
+            this.#pendingTerminalFault = true;
+          }
           console.error("Turn 驱动失败", error);
           if (!signal.aborted && !(error instanceof Error && error.name === "AbortError")) this.#reportDirectoryError(turn);
         })
-        .finally(() => { this.#controller = undefined; this.#turn = null; this.#setState("idle"); })
-        .then(finishRunning, finishRunning);
+        .finally(() => {
+          if (this.#pendingTerminalFault) {
+            // 在切回 idle 前同步封闭准入，彻底消除微任务空窗并抑制后续任务写入故障前缀。
+            this.#fatalFault = true;
+            this.beginStop();
+          }
+          this.#controller = undefined;
+          this.#turn = null;
+          this.#setState("idle");
+        })
+        .then(() => {
+          const shouldEvict = this.#pendingTerminalFault;
+          this.#pendingTerminalFault = false;
+          finishRunning();
+          // 须在 finishRunning() 兑现 #running 后通知驱逐，避免 stop() -> waitForIdle() 死锁。
+          if (shouldEvict) this.#reportFatalFault();
+        });
       return { accepted: true };
     });
     entry = { requestId: request.requestId, promise };
@@ -255,11 +299,29 @@ export class ReActAgent {
     this.#running = new Promise<void>(resolve => { finishRunning = resolve; });
     this.#setState("maintenance");
     const signal = this.#controller.signal;
-    const task = Promise.resolve().then(() => work(signal)).finally(() => {
-      this.#controller = undefined;
-      this.#setState("idle");
-    });
-    void task.then(finishRunning, finishRunning);
+    this.#pendingTerminalFault = false;
+    const task = Promise.resolve().then(() => work(signal))
+      .catch((error: unknown) => {
+        if (error instanceof CompactionTerminalCommitError) {
+          this.#pendingTerminalFault = true;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.#pendingTerminalFault) {
+          this.#fatalFault = true;
+          this.beginStop();
+        }
+        this.#controller = undefined;
+        this.#setState("idle");
+      });
+    const settle = () => {
+      const shouldEvict = this.#pendingTerminalFault;
+      this.#pendingTerminalFault = false;
+      finishRunning();
+      if (shouldEvict) this.#reportFatalFault();
+    };
+    void task.then(settle, settle);
     return task;
   }
   /**
@@ -277,6 +339,7 @@ export class ReActAgent {
       try {
         await this.#pendingPrompt?.promise.catch(() => {});
         await Promise.all([this.#running, previousBusyWrites]);
+        if (this.#fatalFault) throw new AgentError("agent_closed");
         await this.session.commitBatch(() => [
           { type: "command/run", data: run },
           { type: "command/done", data: { commandId: run.commandId, kind: "error", text } },
@@ -311,11 +374,13 @@ export class ReActAgent {
     try {
       await this.waitForIdle();
     } finally {
+      this.#stopped = true;
       this.#unsubscribe();
       for (const listener of [...this.#stopListeners]) { try { listener(); } catch (error) { console.error("Agent 停止监听失败", error); } }
       this.#stopListeners.clear();
       this.#stateListeners.clear();
       this.#directoryErrorListeners.clear();
+      this.#fatalFaultListeners.clear();
     }
   }
 }

@@ -14,7 +14,15 @@ import { ToolRegistry } from "../tools/registry.ts";
 import { runToolBatch } from "../tools/batch.ts";
 import { appendToolResult } from "../tools/result-event.ts";
 import { createTurnCompactionOperations, type TurnCompactionOperations, type TurnCompactionSettlement } from "./turn-compaction.ts";
-import { CompactionCheckpointError } from "./compaction-lifecycle.ts";
+import { CompactionCheckpointError, CompactionTerminalCommitError } from "./compaction-lifecycle.ts";
+
+/** Step 或 Turn 终态持久化提交失败，导致会话残留未闭合范围，需触发运行对象自动驱逐。 */
+export class TerminalCommitError extends Error {
+  constructor(readonly terminal: "step/end" | "turn/end", cause: unknown) {
+    super(`终态事件 ${terminal} 持久化提交失败`, { cause });
+    this.name = "TerminalCommitError";
+  }
+}
 
 /** 供会话观察层同步发布的内部模型帧和执行错误。 */
 export type ExecutionNotice = AssistantStreamFrame | { type: "agent/error"; turn: number; message: string };
@@ -50,9 +58,9 @@ export type ModelTurnOptions = {
   systemPrompt: () => string;
   /** 每个 Step 读取的模型可见工具定义。 */
   tools?: () => readonly ModelTool[];
-  /** 开步前等待，可用本步固定的压缩操作。AbortError 表示取消，其他拒绝终止本轮。 */
+  /** 开步前等待，可用本步固定的压缩操作。AbortError 表示取消，其他拒绝终止本轮；自定义 hook 不得吞掉 CompactionCheckpointError。 */
   preStep?: (context: StepHookContext, operations: TurnCompactionOperations) => Promise<void>;
-  /** 超限 Attempt 已实时结算并落盘后决定是否重试。普通拒绝保留原失败，AbortError 表示取消，持久化检查点故障以 fail-closed 中止本轮。失败信息为独立只读副本，压缩操作绑定原 Step。 */
+  /** 超限 Attempt 已实时结算并落盘后决定是否重试。普通拒绝保留原失败，AbortError 表示取消，持久化检查点故障以 fail-closed 中止本轮（自定义 hook 不得吞掉 CompactionCheckpointError）。失败信息为独立只读副本，压缩操作绑定原 Step。 */
   recoverOverflow?: (context: StepHookContext & { readonly failure: Readonly<{ code: string; message: string }> }, operations: TurnCompactionOperations) => Promise<boolean>;
   /** 每轮最多发起的模型步数，须为正安全整数；默认使用集中配置。 */
   maxSteps?: number;
@@ -78,6 +86,7 @@ type Content = (
  * 每次请求在 `step/start` 与 `request/header` 提交后重新检查取消；存储提交失败优先于同时发生的取消。
  * 超限恢复回调在失败 Attempt 落盘后运行，获准后在原 Step 重建请求并重试。
  * 压缩或修剪持久化提交失败时 fail-closed 发出 agent/error 并关闭已打开的 Step 和 Turn，不再发起后续模型或工具调用。
+ * 若 `step/end`、`turn/end` 或轮内 `compaction/end` 终态本身提交失败，则不伪造未落盘终态且不在未闭合子范围上误写 `turn/end`，确保发出一次 `agent/error` 后抛出 `TerminalCommitError` 或传播 `CompactionTerminalCommitError`。
  * @param options - Runtime、每步配置及可选等待和恢复回调。
  * @returns 可注入 Agent 的异步驱动；取消信号传给等待点、模型请求和工具批次。
  * @throws 步数或只读超时上限不是正安全整数时抛出 RangeError。
@@ -103,6 +112,8 @@ export function createModelTurnDriver(
   }) => {
     let step = initialStep;
     const timeoutBudget = { count: 0, max: maxReadOnlyTimeouts };
+    let turnErrorPublished = false;
+    let terminalFaultError: TerminalCommitError | CompactionTerminalCommitError | undefined;
     let turnReason:
       | { kind: "completed" | "max-tokens" | "blocked" }
       | { kind: "aborted"; reason: string }
@@ -315,7 +326,10 @@ export function createModelTurnDriver(
             }
             break;
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof CompactionTerminalCommitError) {
+            terminalFaultError = error;
+          }
           if (!storageFailed && signal.aborted) {
             turnReason = { kind: "aborted", reason: "user" };
           } else {
@@ -324,15 +338,17 @@ export function createModelTurnDriver(
               error: { code: storageCode, message: "本轮执行失败" },
             };
             errorPublished = true;
+            turnErrorPublished = true;
             publish({ type: "agent/error", turn, message: "本轮执行失败" });
           }
         } finally {
           attempt?.abandon();
-          if (stepOpen) {
+          if (stepOpen && !terminalFaultError) {
             try {
               await session.commit({ type: "step/end", data: { turn, step } });
             } catch (error) {
               continued = false;
+              terminalFaultError ??= new TerminalCommitError("step/end", error);
               if (!errorPublished) {
                 storageFailure(error);
                 turnReason = {
@@ -340,6 +356,7 @@ export function createModelTurnDriver(
                   error: { code: storageCode, message: "本轮执行失败" },
                 };
                 errorPublished = true;
+                turnErrorPublished = true;
                 publish({ type: "agent/error", turn, message: "本轮执行失败" });
               }
             }
@@ -352,7 +369,23 @@ export function createModelTurnDriver(
         }
       }
     } finally {
-      await session.commit({ type: "turn/end", data: { turn, reason: turnReason } });
+      if (terminalFaultError) {
+        // step/end 或轮内 compaction/end 已提交失败时不得再提交 turn/end，避免瞬时恢复后产生缺少子终态的永久损坏日志。
+        if (!turnErrorPublished) {
+          turnErrorPublished = true;
+          publish({ type: "agent/error", turn, message: "本轮执行失败" });
+        }
+        throw terminalFaultError;
+      }
+      try {
+        await session.commit({ type: "turn/end", data: { turn, reason: turnReason } });
+      } catch (error) {
+        if (!turnErrorPublished) {
+          turnErrorPublished = true;
+          publish({ type: "agent/error", turn, message: "本轮执行失败" });
+        }
+        throw new TerminalCommitError("turn/end", error);
+      }
     }
   };
 }
