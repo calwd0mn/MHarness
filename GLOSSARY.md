@@ -43,3 +43,11 @@ SQLite 写事务抛出异常后，若显式 `ROLLBACK` 失败或仍无法通过�
 
 **审批停靠面板（Approval Dock）**：
 前端将当前会话全部活跃待审批从消息流工具披露行抽离至输入框正上方的独立停靠区，按 `1 / N` 瀑布流逐张展示待审批详情与单次允许/拒绝操作，同时保持下方输入框与取消按钮始终可达。
+
+## 模型接入与路由
+
+**目录别名（`catalogProvider`）**：
+多提供方模型路由配置中用于指定所复用 `pi-ai` 内置目录 Provider 的可选标识（缺省等于路由键名）。它使自定义路由名既能避开 `mock`、`deepseek` 等不可覆盖内置路由冲突或区分多条代理端点，又能直接继承对应内置目录的模型元数据与协议实现。
+
+**跨阶段模型快照冻结**：
+`LlmRuntime.prepare()` 调用动态 Adapter 的 `resolveModel(model)` 时一次性捕获不可变模型配置快照，并通过显式委派绑定将其贯通至本次 `PreparedModel.generate()` 与同路由派生 `prepareForSameRoute()`（含 `validateParams`、`includesAssistantReasoning` 与 `generate`），确保运行期间配置变更不影响在途步骤与同路由摘要请求。
