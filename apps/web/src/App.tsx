@@ -3,6 +3,7 @@ import styles from "./features/conversation/ConversationView.module.css";
 import { projectTools } from "./session/tools.ts";
 import { useConversation } from "./session/use-conversation.ts";
 import { ApprovalDock } from "./features/conversation/ApprovalDock.tsx";
+import { QueueDock } from "./features/conversation/QueueDock.tsx";
 import { SessionNavigation, ConversationHeader, MessageStream, Composer } from "./features/conversation/ConversationView.tsx";
 
 /** 渲染会话页面并在卸载时释放订阅。 */
@@ -27,14 +28,21 @@ export function App() {
       <SessionNavigation {...conversation} open={sidebarOpen} onToggle={() => toggleSidebar(false)} toggleRef={collapseBtnRef} />
       <section className={"conversation " + styles.conversation}>
         <ConversationHeader {...conversation} sidebarOpen={sidebarOpen} onOpenSidebar={() => toggleSidebar(true)} toggleRef={expandBtnRef} />
-        <MessageStream {...conversation} tools={activeTools} />
+        <MessageStream {...conversation} tools={activeTools} hasQueuedItems={conversation.queueItems.length > 0} />
         <ApprovalDock
           tools={activeTools}
           sessionId={conversation.selected}
           enabled={conversation.state.sessionId === conversation.selected && conversation.state.status === "ready"}
           approvals={conversation.approvals}
         />
-        <Composer {...conversation} />
+        <QueueDock
+          key={conversation.selected ?? "none"}
+          items={conversation.queueItems}
+          onEdit={conversation.editInboxItem}
+          onRemove={conversation.removeInboxItem}
+          onSendNow={conversation.steerInboxItem}
+        />
+        <Composer {...conversation} canQueueWhenRunning={true} onQueue={conversation.queueMessage} />
       </section>
     </main>
   );

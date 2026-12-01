@@ -107,6 +107,14 @@ export interface FollowOptions {
   retry?: FollowRetryPolicy;
 }
 
+function countTurnStarts(records: readonly RawSessionEventFrame[]): number {
+  let count = 0;
+  for (const { event } of records) {
+    if (event.type === "turn/start") count++;
+  }
+  return count;
+}
+
 /** 串行消费 follow 帧并隔离失效订阅，释放时不会取消远端 Turn。 */
 export class FollowController {
   private generation = 0;
@@ -118,6 +126,8 @@ export class FollowController {
   private pending?: Settlement;
   private turn?: number;
   private step?: number;
+  /** 首次领取失败（turn === null）时的错误快照；同会话重连后若尚无新 turn/start 则保留提示。 */
+  private preTurnAgentError?: { message: string; turnStartCount: number };
   /** 当前草稿已登记的工具标识，随帧事务回滚。 */
   private draftTools = new Map<number, ToolIdentity>();
   private state: FollowState = {
@@ -161,6 +171,7 @@ export class FollowController {
     this.invalidate();
     this.attempts = 0;
     this.pending = undefined;
+    this.preTurnAgentError = undefined;
     this.draftTools = new Map();
     this.state = {
       sessionId,
@@ -187,6 +198,7 @@ export class FollowController {
   /** 释放连接和待执行的重连计时器。 */
   dispose(): void {
     this.invalidate();
+    this.preTurnAgentError = undefined;
     this.state = { ...this.state, sessionId: null, status: "idle" };
   }
   private emit(kind: FollowStateMeta["kind"] = "sync"): void {
@@ -216,6 +228,7 @@ export class FollowController {
           const pending = this.pending ? { ...this.pending } : undefined;
           const turn = this.turn;
           const step = this.step;
+          const preTurnAgentError = this.preTurnAgentError ? { ...this.preTurnAgentError } : undefined;
           const draftTools = new Map(this.draftTools);
           try {
             await this.consume(value, generation, id);
@@ -225,6 +238,7 @@ export class FollowController {
               this.pending = pending;
               this.turn = turn;
               this.step = step;
+              this.preTurnAgentError = preTurnAgentError;
               this.draftTools = draftTools;
               this.recover();
             }
@@ -338,6 +352,12 @@ export class FollowController {
       this.draftTools = initial.tools;
       this.first = false;
       this.attempts = 0;
+      // 首次领取失败触发卸载重连后，冷快照本身不携带 agent/error，若尚未开启新 Turn 则保留该提示。
+      const preservedAgentError =
+        this.preTurnAgentError && countTurnStarts(records) <= this.preTurnAgentError.turnStartCount
+          ? this.preTurnAgentError.message
+          : undefined;
+      if (!preservedAgentError) this.preTurnAgentError = undefined;
       this.state = {
         sessionId: id,
         status: "ready",
@@ -349,12 +369,17 @@ export class FollowController {
           ? { ...active, nodeId: active.attemptId, text: initial.text, reasoning: initial.reasoning }
           : undefined,
         settledNodeIds: {},
+        ...(preservedAgentError ? { agentError: preservedAgentError } : {}),
       };
       this.emit();
       return;
     }
     if (frame.type === "snapshot") throw new Error("重复快照");
     if (frame.type === "agent/error") {
+      this.preTurnAgentError =
+        frame.turn === null
+          ? { message: frame.message, turnStartCount: countTurnStarts(this.state.records) }
+          : undefined;
       this.state = { ...this.state, agentError: frame.message };
       this.emit();
       return;
@@ -378,6 +403,7 @@ export class FollowController {
       if (event.type === "turn/start") {
         this.turn = event.data.turn;
         this.step = undefined;
+        this.preTurnAgentError = undefined;
       } else if (event.type === "step/start") {
         this.turn = event.data.turn;
         this.step = event.data.step;

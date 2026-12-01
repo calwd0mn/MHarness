@@ -240,4 +240,65 @@ describe("Composer", () => {
     renderComposer({ selected: null, text: "", focusToken: 1 });
     expect(document.activeElement).toBe(textarea);
   });
+
+  test("运行态允许入队时：空草稿显示停止且空 Enter 不停止，非空草稿切换发送，/compact 走 send，清空回停止", () => {
+    const onQueue = vi.fn();
+    const emptyProps = renderComposer({
+      text: "   ",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+      onQueue,
+    });
+    const stopBtn = container.querySelector('button[aria-label="取消任务"]') as HTMLButtonElement | null;
+    expect(stopBtn).not.toBeNull();
+    expect(container.querySelector('button[aria-label="发送"]')).toBeNull();
+
+    // 空草稿按 Enter 不触发取消也不触发发送
+    dispatchKeyDown(container.querySelector("textarea")!, { key: "Enter" });
+    expect(emptyProps.cancel).not.toHaveBeenCalled();
+    expect(emptyProps.send).not.toHaveBeenCalled();
+    expect(onQueue).not.toHaveBeenCalled();
+
+    // 点击停止按钮调用 cancel
+    act(() => {
+      stopBtn!.click();
+    });
+    expect(emptyProps.cancel).toHaveBeenCalledTimes(1);
+
+    // 输入非空草稿后切换为发送按钮，且即使有上一条发送中提交也允许继续入队
+    const draftProps = renderComposer({
+      text: "运行中追加",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+      onQueue,
+      submission: { requestId: "r-1", text: "上一条", status: "sending" },
+    });
+    const sendBtn = container.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
+    expect(sendBtn).not.toBeNull();
+    expect(sendBtn?.disabled).toBe(false);
+    dispatchKeyDown(container.querySelector("textarea")!, { key: "Enter" });
+    expect(onQueue).toHaveBeenCalledWith("运行中追加");
+    expect(draftProps.send).not.toHaveBeenCalled();
+
+    // /compact 始终走原有 send 命令路径而不入队
+    const compactProps = renderComposer({
+      text: "/compact",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+      onQueue,
+    });
+    dispatchKeyDown(container.querySelector("textarea")!, { key: "Enter" });
+    expect(compactProps.send).toHaveBeenCalledTimes(1);
+    expect(onQueue).toHaveBeenCalledTimes(1);
+
+    // 清空草稿后切回停止按钮
+    renderComposer({
+      text: "",
+      isTurnRunning: true,
+      canQueueWhenRunning: true,
+      onQueue,
+    });
+    expect(container.querySelector('button[aria-label="取消任务"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="发送"]')).toBeNull();
+  });
 });

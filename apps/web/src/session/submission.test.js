@@ -20,3 +20,21 @@ test("忙碌拒绝后再次提交使用新编号", () => {
   const rejected = { ...makeSubmission(undefined, "hello", () => "one"), status: "busy" };
   assert.equal(makeSubmission(rejected, "hello", () => "two").requestId, "two");
 });
+
+test("本会话自有 enqueue 事件可确认提交，继承前缀的 enqueue 不可确认", () => {
+  const pending = makeSubmission(undefined, "queued", () => "req-q1");
+  const enqueueEvent = {
+    type: "event",
+    event: {
+      seq: 0,
+      time: 1,
+      type: "agent/inbox/spliced",
+      data: {
+        kind: "enqueue",
+        item: { id: "item-1", requestId: "req-q1", content: [{ type: "text", text: "queued" }] },
+      },
+    },
+  };
+  assert.equal(confirmFromRecords(pending, [enqueueEvent], 1).status, "sending");
+  assert.equal(confirmFromRecords(pending, [enqueueEvent], 0).status, "accepted");
+});

@@ -177,3 +177,67 @@ test("键盘 Enter 保存与 Escape 取消退出编辑后焦点归还编辑按�
   keyDown(editor()!, { key: "Enter" });
   expect(document.activeElement).toBe(byLabel(rows()[0], "编辑"));
 });
+
+test("展示状态标签、引导禁用态以及暂态项的重试与关闭按钮", () => {
+  const onRetry = vi.fn();
+  const onDismiss = vi.fn();
+  const props = handlers();
+  const items: QueuedMessage[] = [
+    {
+      id: "step-1",
+      text: "待引导消息",
+      queue: "next-step",
+      statusLabel: "待生效引导",
+      canEdit: true,
+      canRemove: true,
+      canSteer: false,
+    },
+    {
+      id: "pending-1",
+      text: "发送中消息",
+      statusLabel: "发送中",
+      canEdit: false,
+      canRemove: false,
+      canSteer: false,
+    },
+    {
+      id: "uncertain-1",
+      text: "结果未知消息",
+      statusLabel: "结果未知",
+      canEdit: false,
+      canRemove: false,
+      canSteer: false,
+      onRetry,
+    },
+    {
+      id: "rejected-1",
+      text: "已拒绝消息",
+      statusLabel: "未受理",
+      canEdit: false,
+      canRemove: false,
+      canSteer: false,
+      onDismiss,
+    },
+  ];
+  mounted = mount(<QueueDock items={items} {...props} />);
+  click(mounted.container.querySelector("button[aria-expanded]")!);
+  const rendered = rows();
+  expect(rendered).toHaveLength(4);
+
+  expect(rendered[0].textContent).toContain("待生效引导");
+  expect(byLabel<HTMLButtonElement>(rendered[0], "立即发送").disabled).toBe(true);
+  expect(byLabel<HTMLButtonElement>(rendered[0], "编辑").disabled).toBe(false);
+
+  expect(rendered[1].textContent).toContain("发送中");
+  expect(rendered[1].querySelector('button[aria-label="编辑"]')).toBeNull();
+  expect(rendered[1].querySelector('button[aria-label="移除"]')).toBeNull();
+  expect(rendered[1].querySelector('button[aria-label="立即发送"]')).toBeNull();
+
+  expect(rendered[2].textContent).toContain("结果未知");
+  click(byLabel(rendered[2], "重试"));
+  expect(onRetry).toHaveBeenCalledTimes(1);
+
+  expect(rendered[3].textContent).toContain("未受理");
+  click(byLabel(rendered[3], "关闭"));
+  expect(onDismiss).toHaveBeenCalledTimes(1);
+});

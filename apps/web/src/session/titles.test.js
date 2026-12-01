@@ -130,3 +130,60 @@ test("formatRelativeTime 输出紧凑中文相对时间并保护边界值", () =
   assert.equal(titles.formatRelativeTime(new Date(2025, 11, 31, 8, 0, 0).getTime(), now), "2025/12/31");
   assert.equal(titles.formatRelativeTime(Number.NaN, now), "");
 });
+
+const enqueueEvent = (seq, id, text) => ({
+  type: "event",
+  event: {
+    seq,
+    time: seq + 1,
+    type: "agent/inbox/spliced",
+    data: {
+      kind: "enqueue",
+      item: { id, requestId: `req-${seq}`, content: [{ type: "text", text }] },
+    },
+  },
+});
+
+test("deriveTitleFromRecords 支持自有首条 enqueue 兜底，编辑与移除不改写，正式消息优先于入队", () => {
+  // 继承的 enqueue 不应作为自有标题
+  const inheritedEnqueue = [enqueueEvent(0, "inh-1", "父会话待发")];
+  assert.equal(titles.deriveTitleFromRecords(inheritedEnqueue, 1), null);
+
+  // 尚无自有正式消息时，取首条自有 enqueue；后续 edit/remove 不影响首条标题
+  const ownQueued = [
+    enqueueEvent(0, "inh-1", "父会话待发"),
+    enqueueEvent(1, "own-1", "首条待发标题"),
+    {
+      type: "event",
+      event: {
+        seq: 2,
+        time: 3,
+        type: "agent/inbox/spliced",
+        data: { kind: "edit", operationId: "op-1", itemId: "own-1", content: [{ type: "text", text: "编辑后的文本" }] },
+      },
+    },
+    {
+      type: "event",
+      event: {
+        seq: 3,
+        time: 4,
+        type: "agent/inbox/spliced",
+        data: { kind: "remove", operationId: "op-2", itemId: "own-1" },
+      },
+    },
+  ];
+  assert.deepEqual(titles.deriveTitleFromRecords(ownQueued, 1), {
+    title: "首条待发标题",
+    source: "first-message",
+  });
+
+  // 同时存在自有正式用户消息与自有 enqueue 时，正式消息优先
+  const both = [
+    enqueueEvent(0, "own-1", "待发标题"),
+    userEvent(1, "正式用户消息"),
+  ];
+  assert.deepEqual(titles.deriveTitleFromRecords(both, 0), {
+    title: "正式用户消息",
+    source: "first-message",
+  });
+});

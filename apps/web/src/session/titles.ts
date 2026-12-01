@@ -105,20 +105,40 @@ export function saveTitle(
   return map;
 }
 
-/** 从同步事件记录提取会话标题：优先自有真实用户消息，分支无自有消息时降级继承前缀。 */
+/**
+ * 从同步事件记录提取会话标题。
+ * 优先级：本会话自有真实用户消息 > 本会话首条自有待发入队（`enqueue`） > 分支继承前缀的真实用户消息。
+ * 后续编辑或移除待发项不会改写已提取的首条待发标题；继承前缀中的入队事件不参与标题提取。
+ * @param records - 当前窗口的原始事件帧。
+ * @param inheritedEventCount - 分支继承前缀的事件数量边界。
+ */
 export function deriveTitleFromRecords(
   records: readonly RawSessionEventFrame[],
   inheritedEventCount: number,
 ): { title: string; source: "first-message" | "inherited-message" } | null {
+  let ownQueued: string | null = null;
   let inherited: string | null = null;
   for (const { event } of records) {
-    if (event.type !== "user/message" || event.data.source.kind !== "user" || event.surfaceOp !== "append") continue;
-    const text = event.data.content.map((block) => block.text).join("");
-    const snippet = extractTitleSnippet(text);
-    if (!snippet) continue;
-    if (event.seq >= inheritedEventCount) return { title: snippet, source: "first-message" };
-    if (inherited === null) inherited = snippet;
+    if (event.type === "user/message" && event.data.source.kind === "user" && event.surfaceOp === "append") {
+      const text = event.data.content.map((block) => block.text).join("");
+      const snippet = extractTitleSnippet(text);
+      if (!snippet) continue;
+      if (event.seq >= inheritedEventCount) return { title: snippet, source: "first-message" };
+      if (inherited === null) inherited = snippet;
+      continue;
+    }
+    if (
+      ownQueued === null &&
+      event.seq >= inheritedEventCount &&
+      event.type === "agent/inbox/spliced" &&
+      event.data.kind === "enqueue"
+    ) {
+      const text = event.data.item.content.map((block) => block.text).join("");
+      const snippet = extractTitleSnippet(text);
+      if (snippet) ownQueued = snippet;
+    }
   }
+  if (ownQueued !== null) return { title: ownQueued, source: "first-message" };
   return inherited ? { title: inherited, source: "inherited-message" } : null;
 }
 

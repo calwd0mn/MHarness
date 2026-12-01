@@ -6,6 +6,7 @@
 .list[hidden] { display: none; }
 .item { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 2px 4px 2px 10px; border-radius: var(--mh-radius-compact); }
 .preview { flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--mh-text); font-size: 13px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.status { flex: none; padding: 1px 6px; border-radius: var(--mh-radius-detail); background: var(--mh-surface-muted); color: var(--mh-text-secondary); font-size: 11px; line-height: 18px; white-space: nowrap; }
 .editor { flex: 1; min-width: 0; min-height: 28px; max-height: 120px; padding: 4px 8px; border: 0; border-radius: var(--mh-radius-detail); outline: 1px solid var(--mh-focus); background: var(--mh-surface-muted); color: var(--mh-text); font: inherit; font-size: 13px; line-height: 20px; resize: none; }
 .actions { display: flex; flex: none; gap: 2px; }
 .action { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--mh-radius-compact); background: transparent; color: var(--mh-text-muted); cursor: pointer; }

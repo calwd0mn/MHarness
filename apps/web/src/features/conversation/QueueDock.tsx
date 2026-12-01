@@ -2,8 +2,25 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode,
 import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
 import styles from "./QueueDock.module.css";
 
-/** 一条待发消息；数据由调用方（后续后端权威 Inbox）持有。 */
-export type QueuedMessage = { id: string; text: string };
+/** 一条待发消息；数据由调用方持有，支持权威队列项与本地暂态占位项。 */
+export type QueuedMessage = {
+  id: string;
+  text: string;
+  /** 所属权威队列阶段；本地尚未确认入队的占位项可省略。 */
+  queue?: "next-step" | "next-turn";
+  /** 展示在正文旁的状态标签（如「待生效引导」「发送中」「结果未知」）。 */
+  statusLabel?: string;
+  /** 是否允许行内编辑，默认为 true。 */
+  canEdit?: boolean;
+  /** 是否允许移除，默认为 true。 */
+  canRemove?: boolean;
+  /** 是否允许发起步间引导，默认为 true。 */
+  canSteer?: boolean;
+  /** 结果未知时提供的重试回调；存在时渲染「重试」按钮。 */
+  onRetry?: () => void;
+  /** 明确拒绝的本地占位项提供的关闭回调；存在时渲染「关闭」按钮。 */
+  onDismiss?: () => void;
+};
 
 export type QueueDockProps = {
   items: readonly QueuedMessage[];
@@ -22,7 +39,7 @@ export function QueueDock({ items, onEdit, onRemove, onSendNow }: QueueDockProps
   const [editing, setEditing] = useState<string | null>(null);
   const listId = useId();
   useEffect(() => {
-    if (editing !== null && !items.some((item) => item.id === editing)) setEditing(null);
+    if (editing !== null && !items.some((item) => item.id === editing && (item.canEdit ?? true))) setEditing(null);
     if (items.length <= 1 && expanded) setExpanded(false);
   }, [items, editing, expanded]);
   if (items.length === 0) return null;
@@ -87,6 +104,10 @@ function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, on
     event.preventDefault();
     if (ime.isCommitEnter(event)) save(true);
   }
+  const canEdit = item.canEdit ?? true;
+  const canRemove = item.canRemove ?? true;
+  const canSteer = item.canSteer ?? true;
+  const showSteerButton = canSteer || canEdit || canRemove;
   return (
     <li className={styles.item}>
       {editing ? (
@@ -102,7 +123,10 @@ function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, on
           onCompositionEnd={ime.onCompositionEnd}
         />
       ) : (
-        <p className={styles.preview} title={item.text}>{item.text}</p>
+        <>
+          <p className={styles.preview} title={item.text}>{item.text}</p>
+          {item.statusLabel && <small className={styles.status}>{item.statusLabel}</small>}
+        </>
       )}
       <div className={styles.actions}>
         {editing ? (
@@ -112,9 +136,11 @@ function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, on
           </>
         ) : (
           <>
-            <Action ref={editButtonRef} label="编辑" onClick={startEdit}><Icon d="M10.5 3.5l2 2L6 12H4v-2z" /></Action>
-            <Action label="移除" tone="danger" onClick={() => onRemove(item.id)}><Icon d="M4 4l8 8M12 4l-8 8" /></Action>
-            <Action label="立即发送" onClick={() => onSendNow(item.id)}><Icon d="M8 13V3M4 7l4-4 4 4" /></Action>
+            {item.onRetry && <Action label="重试" onClick={item.onRetry}><Icon d="M12.5 8a4.5 4.5 0 1 1-1.3-3.2L13 6.5M13 3.5v3h-3" /></Action>}
+            {item.onDismiss && <Action label="关闭" onClick={item.onDismiss}><Icon d="M4 4l8 8M12 4l-8 8" /></Action>}
+            {canEdit && <Action ref={editButtonRef} label="编辑" onClick={startEdit}><Icon d="M10.5 3.5l2 2L6 12H4v-2z" /></Action>}
+            {canRemove && <Action label="移除" tone="danger" onClick={() => onRemove(item.id)}><Icon d="M4 4l8 8M12 4l-8 8" /></Action>}
+            {showSteerButton && <Action label="立即发送" disabled={!canSteer} onClick={() => onSendNow(item.id)}><Icon d="M8 13V3M4 7l4-4 4 4" /></Action>}
           </>
         )}
       </div>

@@ -171,7 +171,7 @@ function TurnRunningFooter({ label, eventTime }: { label: string; eventTime?: nu
 type ScrollLedger = { top: number; maxTop: number; matchMaxTop: boolean };
 
 /** 显示当前会话消息与同步反馈；单一持久 ResizeObserver 驱动跟随置底，程序滚动账本避免误判用户上滚。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[] }) {
+export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction, hasQueuedItems }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[]; /** 当前会话存在待发队列项时隐藏空会话引导文案。 */ hasQueuedItems?: boolean }) {
   const area = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
@@ -261,6 +261,7 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
       <div className={"messages-column " + styles["messages-column"]} ref={column}>
           {visibleMessages.length === 0 &&
             !submission &&
+            !hasQueuedItems &&
             !state.agentError &&
             (!selected ||
               (state.sessionId === selected && state.status === "ready")) && (
@@ -405,7 +406,7 @@ type ComposerProps = Pick<
 > & {
   /** 递增时自动聚焦输入框（如点击「新建会话」后）。 */
   focusToken?: number;
-  /** 预留：后续后端权威 Inbox 接入后允许运行期间入队。 */
+  /** 运行期间允许非空草稿通过队列提交。 */
   canQueueWhenRunning?: boolean;
   onQueue?: (text: string) => void;
 };
@@ -446,16 +447,19 @@ export function Composer({
     }
   }, [text, selected]);
 
+  const hasDraft = Boolean(text.trim());
+  const isCompactCommand = text.trim() === "/compact";
   const canQueue = Boolean(canQueueWhenRunning && onQueue);
-  const showCancel = isTurnRunning && !canQueue;
-  const canSubmit = Boolean(text.trim() && !creating && submission?.status !== "sending");
+  // 运行态下若不允许入队或草稿为空则显示停止按钮；有可提交草稿且允许入队时切换为发送按钮。
+  const showCancel = isTurnRunning && (!canQueue || !hasDraft);
+  const canSubmit = Boolean(hasDraft && !creating && (isTurnRunning && canQueue ? true : submission?.status !== "sending"));
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSubmit) return;
     // 运行态下拦截普通消息的表单提交以保护草稿，仅放行 /compact 兼容活动压缩期间的拒绝反馈。
-    if (showCancel && text.trim() !== "/compact") return;
-    if (isTurnRunning && canQueue) {
+    if (showCancel && !isCompactCommand) return;
+    if (isTurnRunning && canQueue && !isCompactCommand) {
       onQueue!(text);
       return;
     }
@@ -467,7 +471,7 @@ export function Composer({
     event.preventDefault();
     if (!ime.isCommitEnter(event)) return;
     if (showCancel || !canSubmit) return;
-    if (isTurnRunning && canQueue) {
+    if (isTurnRunning && canQueue && !isCompactCommand) {
       onQueue!(text);
       return;
     }

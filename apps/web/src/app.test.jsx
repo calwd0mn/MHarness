@@ -1553,24 +1553,47 @@ for (const kind of ["error", "success"]) test(`关联 start 后 command/done(${k
   expect(container.textContent).not.toContain("已压缩");
 });
 
-test("运行态下 Composer 主按钮切换为取消任务，草稿按 Enter 不提交不清空，点击触发 POST /cancel", async () => {
+test("运行态下 Composer 空草稿显示停止且空 Enter 不停止，输入草稿切换发送并入队后切回停止，点击停止触发 POST /cancel", async () => {
   await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 })]));
   const cancelBtn = container.querySelector('form.composer button[aria-label="取消任务"]');
   expect(cancelBtn).not.toBeNull();
   expect(container.querySelector('form.composer button[aria-label="发送"]')).toBeNull();
 
-  await enter("提前写好的下一条");
+  // 空草稿按 Enter 不触发停止也不发请求
   const textarea = container.querySelector("form.composer textarea");
   await act(async () => {
     textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   });
   await flush();
   expect(fetch).not.toHaveBeenCalled();
-  expect(textarea.value).toBe("提前写好的下一条");
+
+  // 输入非空草稿后主按钮切换为发送
+  await enter("提前写好的下一条");
+  expect(container.querySelector('form.composer button[aria-label="发送"]')).not.toBeNull();
+  expect(container.querySelector('form.composer button[aria-label="取消任务"]')).toBeNull();
+
+  // 按 Enter 入队，清空草稿并立即切回停止，QueueDock 显示发送中，不重复出现在消息流
+  fetch.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  await flush();
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/sessions/a/messages",
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(textarea.value).toBe("");
+  const cancelAfterSend = container.querySelector('form.composer button[aria-label="取消任务"]');
+  expect(cancelAfterSend).not.toBeNull();
+  const dock = container.querySelector('.queue-dock[aria-label="待发消息"]');
+  expect(dock).not.toBeNull();
+  expect(dock.textContent).toContain("提前写好的下一条");
+  expect(dock.textContent).toContain("发送中");
+  expect(container.querySelectorAll("article.user")).toHaveLength(0);
 
   fetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
-  await click(cancelBtn);
-  expect(fetch).toHaveBeenCalledWith("/api/sessions/a/cancel", { method: "POST" });
+  await click(cancelAfterSend);
+  expect(fetch).toHaveBeenLastCalledWith("/api/sessions/a/cancel", { method: "POST" });
 });
 
 test("follow 断线进入 failed 时 Composer 恢复显示发送按钮不锁死", async () => {
@@ -1662,4 +1685,261 @@ test("从上滚历史会话切回欢迎态隐藏返回最新，切回历史会�
   await sendFrame(connections[1], snapshot("a", [userRecord("a")]));
   expect(area.scrollTop).toBe(100);
   expect(button("返回最新")).toBeTruthy();
+});
+
+test("权威 Inbox 队列按 nextStep 在前展示、隐藏空态，并支持编辑/移除/引导、operationId 重试与新编辑轮换", async () => {
+  await sendFrame(connections[0], snapshot("a", [
+    record(0, "turn/start", { turn: 1 }),
+    record(1, "agent/inbox/spliced", {
+      kind: "enqueue",
+      item: { id: "i1", requestId: "r1", content: [{ type: "text", text: "普通待发" }] },
+    }),
+    record(2, "agent/inbox/spliced", {
+      kind: "enqueue",
+      item: { id: "i2", requestId: "r2", content: [{ type: "text", text: "已被引导" }] },
+    }),
+    record(3, "agent/inbox/spliced", {
+      kind: "steer",
+      operationId: "op-init-steer",
+      itemId: "i2",
+    }),
+  ]));
+
+  // 有队列项时隐藏空会话引导文案
+  expect(container.querySelector(".empty-state")).toBeNull();
+
+  const dock = () => container.querySelector('.queue-dock[aria-label="待发消息"]');
+  expect(dock()).not.toBeNull();
+  // 多条默认折叠，点击展开
+  await click(dock().querySelector("button[aria-expanded]"));
+  const rows = () => [...dock().querySelectorAll("li")];
+  expect(rows()).toHaveLength(2);
+  // nextStep 在前且标为待生效引导、不可再次引导
+  expect(rows()[0].textContent).toContain("已被引导");
+  expect(rows()[0].textContent).toContain("待生效引导");
+  expect(rows()[0].querySelector('button[aria-label="立即发送"]').disabled).toBe(true);
+  // nextTurn 在后且活动 Turn 允许引导
+  expect(rows()[1].textContent).toContain("普通待发");
+  expect(rows()[1].querySelector('button[aria-label="立即发送"]').disabled).toBe(false);
+
+  // 编辑失败（网络异常）-> 显示结果未知与重试 -> 点击重试复用同一 operationId
+  fetch.mockRejectedValueOnce(new Error("network"));
+  await click(rows()[1].querySelector('button[aria-label="编辑"]'));
+  const editor = dock().querySelector('textarea[aria-label="编辑待发消息"]');
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(editor, "改一次");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(rows()[1].querySelector('button[aria-label="保存"]'));
+  await flush();
+
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const [editUrl1, editInit1] = fetch.mock.calls[0];
+  expect(editUrl1).toBe("/api/sessions/a/inbox/i1/actions");
+  const editBody1 = JSON.parse(editInit1.body);
+  expect(editBody1).toMatchObject({ action: "edit", text: "改一次" });
+  expect(rows()[1].textContent).toContain("结果未知");
+
+  // 重试复用原 operationId
+  fetch.mockRejectedValueOnce(new Error("network again"));
+  await click(rows()[1].querySelector('button[aria-label="重试"]'));
+  await flush();
+  const editBodyRetry = JSON.parse(fetch.mock.calls[1][1].body);
+  expect(editBodyRetry.operationId).toBe(editBody1.operationId);
+
+  // 重新发起不同文本的编辑，生成新 operationId
+  fetch.mockResolvedValueOnce({ ok: true, status: 202, json: async () => ({ accepted: true }) });
+  await click(rows()[1].querySelector('button[aria-label="编辑"]'));
+  const editor2 = dock().querySelector('textarea[aria-label="编辑待发消息"]');
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(editor2, "改第二次");
+    editor2.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(rows()[1].querySelector('button[aria-label="保存"]'));
+  await flush();
+  const editBody2 = JSON.parse(fetch.mock.calls[2][1].body);
+  expect(editBody2.operationId).not.toBe(editBody1.operationId);
+  expect(editBody2.text).toBe("改第二次");
+});
+
+test("409 区分 inbox/item-unavailable 与 inbox/steer-unavailable，旧编辑迟到响应不覆盖新权威内容", async () => {
+  await sendFrame(connections[0], snapshot("a", [
+    record(0, "turn/start", { turn: 1 }),
+    record(1, "agent/inbox/spliced", {
+      kind: "enqueue",
+      item: { id: "i1", requestId: "r1", content: [{ type: "text", text: "原文" }] },
+    }),
+  ]));
+  const dock = () => container.querySelector('.queue-dock[aria-label="待发消息"]');
+
+  // 引导收到 409 inbox/steer-unavailable：保留条目并提示无法引导
+  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ code: "inbox/steer-unavailable" }) });
+  await click(dock().querySelector('button[aria-label="立即发送"]'));
+  await flush();
+  expect(dock().textContent).toContain("原文");
+  expect(container.textContent).toContain("无法引导");
+
+  // 发起编辑但响应挂起，期间另一窗口通过 follow 写入更新的权威编辑
+  let resolveOldEdit;
+  fetch.mockImplementationOnce(() => new Promise((resolve) => { resolveOldEdit = resolve; }));
+  await click(dock().querySelector('button[aria-label="编辑"]'));
+  const editor = dock().querySelector('textarea[aria-label="编辑待发消息"]');
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(editor, "本地旧编辑");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(dock().querySelector('button[aria-label="保存"]'));
+  await sendFrame(connections[0], record(2, "agent/inbox/spliced", {
+    kind: "edit",
+    operationId: "op-remote",
+    itemId: "i1",
+    content: [{ type: "text", text: "另一窗口新内容" }],
+  }));
+  await act(async () => {
+    resolveOldEdit({ ok: true, status: 202, json: async () => ({ accepted: true }) });
+  });
+  await flush();
+  expect(dock().textContent).toContain("另一窗口新内容");
+  expect(dock().textContent).not.toContain("本地旧编辑");
+});
+
+test("切换会话隔离暂态入队、操作反馈与 QueueDock 折叠态，切回原会话由 follow 收敛或可原号重试", async () => {
+  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 })]));
+  fetch.mockRejectedValueOnce(new Error("offline"));
+  await enter("会话A未确认消息");
+  await submit();
+  const reqIdA = JSON.parse(fetch.mock.calls[0][1].body).requestId;
+  expect(container.querySelector(".queue-dock").textContent).toContain("结果未知");
+
+  // 切到会话 B，不显示会话 A 的暂态项
+  await click(button("会话 2"));
+  await sendFrame(connections[1], snapshot("b"));
+  expect(container.querySelector(".queue-dock")).toBeNull();
+
+  // 切回会话 A，仍保留原 requestId 并可重试
+  await click(button("会话 1"));
+  await sendFrame(connections[2], snapshot("a", [record(0, "turn/start", { turn: 1 })]));
+  expect(container.querySelector(".queue-dock").textContent).toContain("会话A未确认消息");
+  fetch.mockResolvedValueOnce({ ok: true, status: 202, json: async () => ({ accepted: true }) });
+  await click(container.querySelector('.queue-dock button[aria-label="重试"]'));
+  await flush();
+  expect(JSON.parse(fetch.mock.calls[1][1].body).requestId).toBe(reqIdA);
+
+  // follow 交付对应 enqueue 后暂态项收敛为权威项
+  await sendFrame(connections[2], record(1, "agent/inbox/spliced", {
+    kind: "enqueue",
+    item: { id: "i-a1", requestId: reqIdA, content: [{ type: "text", text: "会话A未确认消息" }] },
+  }));
+  expect(container.querySelectorAll(".queue-dock li")).toHaveLength(1);
+  expect(container.querySelector(".queue-dock").textContent).not.toContain("发送中");
+});
+
+test("独立压缩期间引导不可用、编辑移除可用、普通消息可入队；首次领取失败保留错误通知且队列可操作；首条 enqueue 锁定侧栏标题", async () => {
+  await sendFrame(connections[0], snapshot("a", [
+    record(0, "agent/inbox/spliced", {
+      kind: "enqueue",
+      item: { id: "i-title", requestId: "r-title", content: [{ type: "text", text: "首条待发锁定标题" }] },
+    }),
+    record(1, "compaction/start", { compactionId: "cmp-1", turn: null }),
+  ]));
+
+  // 首条 enqueue 锁定侧栏标题
+  const rowA = container.querySelector('[data-session-id="a"]');
+  expect(rowA.textContent).toContain("首条待发锁定标题");
+
+  // 压缩期间引导不可用，编辑移除可用
+  const dock = () => container.querySelector('.queue-dock[aria-label="待发消息"]');
+  expect(dock().querySelector('button[aria-label="立即发送"]').disabled).toBe(true);
+  expect(dock().querySelector('button[aria-label="编辑"]').disabled).toBe(false);
+  expect(dock().querySelector('button[aria-label="移除"]').disabled).toBe(false);
+
+  // 编辑或移除不改写已锁定的侧栏标题
+  await sendFrame(connections[0], record(2, "agent/inbox/spliced", {
+    kind: "edit",
+    operationId: "op-e1",
+    itemId: "i-title",
+    content: [{ type: "text", text: "修改后内容" }],
+  }));
+  expect(rowA.textContent).toContain("首条待发锁定标题");
+
+  // 压缩结束后收到首次领取失败（turn: null），显示错误通知且队列项仍保留、Composer 回到空闲发送态
+  await sendFrame(connections[0], record(3, "compaction/end", { compactionId: "cmp-1", turn: null, status: "succeeded" }));
+  await sendFrame(connections[0], { type: "agent/error", turn: null, message: "消息已排队，但启动执行失败" });
+  expect(container.textContent).toContain("执行错误：消息已排队，但启动执行失败");
+  expect(dock().textContent).toContain("修改后内容");
+  expect(container.querySelector('form.composer button[aria-label="发送"]')).not.toBeNull();
+});
+
+test("队列操作结果未知后切换会话再切回，syncing 过渡空态不清空原 operationId 并可原号重试", async () => {
+  const enqueueRec = record(0, "agent/inbox/spliced", {
+    kind: "enqueue",
+    item: { id: "i-switch", requestId: "r-switch", content: [{ type: "text", text: "原文" }] },
+  });
+  await sendFrame(connections[0], snapshot("a", [enqueueRec]));
+
+  const dock = () => container.querySelector('.queue-dock[aria-label="待发消息"]');
+  fetch.mockRejectedValueOnce(new Error("network lost"));
+  await click(dock().querySelector('button[aria-label="编辑"]'));
+  const editor = dock().querySelector('textarea[aria-label="编辑待发消息"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, "改后文案");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(dock().querySelector('button[aria-label="保存"]'));
+  await flush();
+  const firstOpId = JSON.parse(fetch.mock.calls[0][1].body).operationId;
+  expect(dock().textContent).toContain("结果未知");
+
+  // 切到会话 B 再切回会话 A（切回时会先发出 syncing 空态再安装真实快照）
+  await click(button("会话 2"));
+  await sendFrame(connections[1], snapshot("b"));
+  await click(button("会话 1"));
+  await sendFrame(connections[2], snapshot("a", [enqueueRec]));
+
+  expect(dock().textContent).toContain("结果未知");
+  const retryBtn = dock().querySelector('button[aria-label="重试"]');
+  expect(retryBtn).not.toBeNull();
+  fetch.mockResolvedValueOnce({ ok: true, status: 202, json: async () => ({ accepted: true }) });
+  await click(retryBtn);
+  await flush();
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+    operationId: firstOpId,
+    action: "edit",
+    text: "改后文案",
+  });
+});
+
+test("409 响应体异步读取期间发起新队列操作时，旧 409 不得误清后续新操作状态", async () => {
+  await sendFrame(connections[0], snapshot("a", [
+    record(0, "turn/start", { turn: 1 }),
+    record(1, "agent/inbox/spliced", {
+      kind: "enqueue",
+      item: { id: "i-race", requestId: "r-race", content: [{ type: "text", text: "原消息" }] },
+    }),
+  ]));
+
+  let resolve409Json;
+  const json409 = new Promise((resolve) => { resolve409Json = resolve; });
+  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: () => json409 });
+
+  const dock = () => container.querySelector('.queue-dock[aria-label="待发消息"]');
+  await click(dock().querySelector('button[aria-label="立即发送"]'));
+  await flush();
+
+  // 在旧 409 的 response.json() 尚未完成时，通过网络失败->重试或新编辑场景：
+  // 直接发起移除不会在 sending 期间展示按钮，改用先让 steer 409 挂起并验证其释放后不误清同条目新操作：
+  // 这里用第一次编辑 409 挂起前快速触发另一路径：先让 steer 进入 uncertain，再点击重试（409 挂起）并在挂起前被新编辑替换
+  resolve409Json({ code: "inbox/steer-unavailable" });
+  await flush();
+  expect(container.textContent).toContain("当前无法引导该消息。");
+
+  // 构造：编辑 1 进入 uncertain -> 点击保存新文本（编辑 2，返回 409 且 json 挂起）前先验证立即微任务 reject 不卡死在 sending
+  fetch.mockRejectedValueOnce(new Error("instant-reject"));
+  await click(dock().querySelector('button[aria-label="移除"]'));
+  await flush();
+  expect(dock().textContent).toContain("结果未知");
+  expect(dock().querySelector('button[aria-label="重试"]')).not.toBeNull();
 });

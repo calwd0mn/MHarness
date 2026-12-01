@@ -417,3 +417,45 @@ for (const [label, bad] of [
   assert.equal(calls.at(-1).state.draft.chunks.length, 4);
   controller.dispose();
 });
+
+test("turn 为 null 的 agent/error 在同会话自动重连无新 turn/start 快照时保留，新 turn/start 或切会话时清除", async () => {
+  const { controller, connections, calls } = metaHarness({ retryDelays: [0] });
+  const emptySnap = {
+    type: "snapshot",
+    sessionId: "a",
+    cursor: -1,
+    inheritedEventCount: 0,
+    records: [],
+    assistantStream: { revision: 0 },
+  };
+  connections[0].frame(emptySnap);
+  await waitFollow();
+  connections[0].frame({ type: "agent/error", turn: null, message: "消息已排队，但启动执行失败" });
+  await waitFollow();
+  assert.equal(calls.at(-1).state.agentError, "消息已排队，但启动执行失败");
+
+  // 卸载关闭连接触发自动重连，收到仍无新 turn/start 的冷快照时应保留该错误提示
+  connections[0].close();
+  await waitFollow();
+  assert.equal(connections.length, 2);
+  connections[1].frame(emptySnap);
+  await waitFollow();
+  assert.equal(calls.at(-1).state.status, "ready");
+  assert.equal(calls.at(-1).state.agentError, "消息已排队，但启动执行失败");
+
+  // 收到新的 turn/start 后清除错误提示
+  connections[1].frame({
+    type: "event",
+    event: { seq: 0, time: 1, type: "turn/start", data: { turn: 1 } },
+  });
+  await waitFollow();
+  assert.equal(calls.at(-1).state.agentError, undefined);
+
+  // 再次收到 turn: null 错误后切换会话应清除
+  connections[1].frame({ type: "agent/error", turn: null, message: "再次失败" });
+  await waitFollow();
+  assert.equal(calls.at(-1).state.agentError, "再次失败");
+  controller.select("b");
+  assert.equal(calls.at(-1).state.agentError, undefined);
+  controller.dispose();
+});

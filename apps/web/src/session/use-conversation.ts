@@ -22,7 +22,15 @@ import {
   saveSelection,
   confirmInitialSelection,
 } from "./directory.ts";
-import { isSessionTurnRunning, lastTurn, messages } from "./view.ts";
+import { hasActiveTurn, isSessionTurnRunning, messages } from "./view.ts";
+import {
+  projectInbox,
+  reconcileInboxActions,
+  type InboxActionKind,
+  type InboxActionState,
+  type ProjectedInbox,
+} from "./inbox.ts";
+import type { QueuedMessage } from "../features/conversation/QueueDock.tsx";
 import { compareDirectoryEntries, DirectoryController, type DirectoryEntry, type DirectoryState } from "./directory-controller.ts";
 import {
   deriveTitleFromRecords,
@@ -45,6 +53,25 @@ const initialState: FollowState = {
   revision: 0,
   settledNodeIds: {},
 };
+const emptyProjectedInbox: ProjectedInbox = {
+  nextTurn: [],
+  nextStep: [],
+  items: [],
+  requests: new Set<string>(),
+  operations: new Set<string>(),
+};
+
+async function readErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const data: unknown = await response.json();
+    if (data && typeof data === "object" && "code" in data && typeof data.code === "string") {
+      return data.code;
+    }
+  } catch {
+    /* 响应正文非 JSON 时忽略错误码 */
+  }
+  return undefined;
+}
 
 /**
  * 管理会话目录、选中会话、渐进标题缓存及草稿。点击新建会话切回欢迎态并释放 follow，提交首条消息时惰性创建。
@@ -101,12 +128,20 @@ export function useConversation() {
     updateDirectory({ ...current, selected: id, selectionWrite });
   }
   const [state, setState] = useState<FollowState>(initialState);
+  const stateRef = useRef<FollowState>(initialState);
+  stateRef.current = state;
   const compaction = useCompaction(selected, state, sessionPath);
   const [submissions, setSubmissions] = useState<Record<string, Submission>>(
     {},
   );
   const submissionsRef = useRef(submissions);
   submissionsRef.current = submissions;
+  const [pendingQueueSubmissions, setPendingQueueSubmissions] = useState<Record<string, Submission[]>>({});
+  const pendingQueueSubmissionsRef = useRef(pendingQueueSubmissions);
+  pendingQueueSubmissionsRef.current = pendingQueueSubmissions;
+  const [inboxActions, setInboxActions] = useState<Record<string, Record<string, InboxActionState>>>({});
+  const inboxActionsRef = useRef(inboxActions);
+  inboxActionsRef.current = inboxActions;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
@@ -158,9 +193,12 @@ export function useConversation() {
           if (derived) recordTitle(next.sessionId, derived.title, derived.source);
         }
         scheduler.push(next, "sync");
-        if (next.sessionId)
+        stateRef.current = next;
+        if (next.sessionId) {
+          const sessionId = next.sessionId;
+          const projected = projectInbox(next.records, next.inheritedEventCount);
           setSubmissions((previous) => {
-            const item = previous[next.sessionId!];
+            const item = previous[sessionId];
             if (!item) return previous;
             const confirmed = confirmFromRecords(
               item,
@@ -169,8 +207,35 @@ export function useConversation() {
             );
             return confirmed.status === item.status
               ? previous
-              : { ...previous, [next.sessionId!]: confirmed };
+              : { ...previous, [sessionId]: confirmed };
           });
+          // 先基于最新 ref 同步计算并落盘，再传纯值给 setState，避免 React 批处理延迟更新器导致异步守卫读到旧 ref。
+          const pendingList = pendingQueueSubmissionsRef.current[sessionId];
+          if (pendingList && pendingList.length > 0) {
+            const remaining = pendingList.filter((item) => !projected.requests.has(item.requestId));
+            if (remaining.length !== pendingList.length) {
+              const nextPending = remaining.length > 0
+                ? { ...pendingQueueSubmissionsRef.current, [sessionId]: remaining }
+                : Object.fromEntries(Object.entries(pendingQueueSubmissionsRef.current).filter(([key]) => key !== sessionId));
+              pendingQueueSubmissionsRef.current = nextPending;
+              setPendingQueueSubmissions(nextPending);
+            }
+          }
+          // 仅在权威快照已就绪（ready）时执行闭世界对账；syncing 过渡空态代表未知而非权威空队列，不能误删未确认操作及原 operationId。
+          if (next.status === "ready") {
+            const currentActions = inboxActionsRef.current[sessionId];
+            if (currentActions && Object.keys(currentActions).length > 0) {
+              const reconciled = reconcileInboxActions(currentActions, projected);
+              if (Object.keys(reconciled).length !== Object.keys(currentActions).length) {
+                const nextActions = Object.keys(reconciled).length > 0
+                  ? { ...inboxActionsRef.current, [sessionId]: reconciled }
+                  : Object.fromEntries(Object.entries(inboxActionsRef.current).filter(([key]) => key !== sessionId));
+                inboxActionsRef.current = nextActions;
+                setInboxActions(nextActions);
+              }
+            }
+          }
+        }
       },
     });
     controller.current = instance;
@@ -323,6 +388,212 @@ export function useConversation() {
     }
   }
 
+  function updatePendingQueue(
+    sessionId: string,
+    updater: (list: readonly Submission[]) => Submission[],
+  ) {
+    const previous = pendingQueueSubmissionsRef.current;
+    const current = previous[sessionId] ?? [];
+    const nextList = updater(current);
+    if (nextList === current) return;
+    const updated = nextList.length > 0
+      ? { ...previous, [sessionId]: nextList }
+      : Object.fromEntries(Object.entries(previous).filter(([key]) => key !== sessionId));
+    pendingQueueSubmissionsRef.current = updated;
+    setPendingQueueSubmissions(updated);
+  }
+
+  function dismissPendingQueueSubmission(sessionId: string, requestId: string) {
+    updatePendingQueue(sessionId, (list) => list.filter((item) => item.requestId !== requestId));
+  }
+
+  function isRequestConfirmedInFollow(sessionId: string, requestId: string): boolean {
+    const current = stateRef.current;
+    if (current.sessionId !== sessionId) return false;
+    return projectInbox(current.records, current.inheritedEventCount).requests.has(requestId);
+  }
+
+  /**
+   * 以队列方式向指定会话提交普通消息，供运行态入队及已有待发项会话使用。
+   * 仅更新 `pendingQueueSubmissions` 而不写入单次 `submissions`，避免在消息流与队列停靠区双重显示。
+   */
+  async function enqueueToSession(id: string, content: string, retryRequestId?: string) {
+    setSendScrollToken((value) => value + 1);
+    const idleUncertain = !retryRequestId
+      ? submissionsRef.current[id]
+      : undefined;
+    const reuseIdleRequestId =
+      idleUncertain?.status === "uncertain" && idleUncertain.text === content
+        ? idleUncertain.requestId
+        : undefined;
+    if (reuseIdleRequestId) {
+      const nextSubmissions = Object.fromEntries(
+        Object.entries(submissionsRef.current).filter(([key]) => key !== id),
+      );
+      submissionsRef.current = nextSubmissions;
+      setSubmissions(nextSubmissions);
+    }
+    const requestId = retryRequestId ?? reuseIdleRequestId ?? crypto.randomUUID();
+    if (retryRequestId) {
+      updatePendingQueue(id, (list) =>
+        list.map((item) =>
+          item.requestId === requestId ? { ...item, status: "sending", error: undefined } : item,
+        ),
+      );
+    } else {
+      updatePendingQueue(id, (list) => [...list, { requestId, text: content, status: "sending" }]);
+      draftsRef.current = { ...draftsRef.current, [id]: "" };
+      setDrafts((previous) => ({ ...previous, [id]: "" }));
+    }
+    if (selectedRef.current === id) setNotice("");
+    try {
+      const response = await fetch(`${sessionPath(id)}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          requestId,
+          content: [{ type: "text", text: content }],
+        }),
+      });
+      // follow 先于 HTTP 响应确认并收敛后，迟到的响应不得将其重新插入队列占位。
+      if (isRequestConfirmedInFollow(id, requestId)) return;
+      if (response.status === 400 || response.status === 404 || response.status === 409) {
+        const code = await readErrorCode(response);
+        const errorText = code === "agent_busy" ? "未受理（助手忙碌）" : "未受理";
+        updatePendingQueue(id, (list) =>
+          list.map((item) =>
+            item.requestId === requestId ? { ...item, status: "rejected", error: errorText } : item,
+          ),
+        );
+        return;
+      }
+      if (!response.ok) throw new Error();
+      promptResponseSchema.parse(await response.json());
+      recordTitle(id, content, "first-message");
+      if (isRequestConfirmedInFollow(id, requestId)) return;
+      // HTTP 202 先于 follow 到达时保留占位，直到 follow 交付对应 enqueue 再收敛，避免闪烁。
+      updatePendingQueue(id, (list) =>
+        list.map((item) =>
+          item.requestId === requestId ? { ...item, status: "accepted", error: undefined } : item,
+        ),
+      );
+    } catch {
+      if (isRequestConfirmedInFollow(id, requestId)) return;
+      updatePendingQueue(id, (list) =>
+        list.map((item) =>
+          item.requestId === requestId ? { ...item, status: "uncertain", error: undefined } : item,
+        ),
+      );
+    }
+  }
+
+  /** 运行态 Composer 队列提交入口，沿用当前会话草稿入队。 */
+  function queueMessage(rawText?: string) {
+    const id = selectedRef.current;
+    if (!id) return;
+    const content = rawText ?? draftsRef.current[id] ?? "";
+    if (!content.trim()) return;
+    void enqueueToSession(id, content);
+  }
+
+  function setSessionInboxAction(sessionId: string, itemId: string, nextAction: InboxActionState | undefined) {
+    // 在调用 setState 前同步更新 ref，保证微任务中返回的 fetch 守卫始终读取最新 operationId。
+    const previous = inboxActionsRef.current;
+    const current = previous[sessionId] ?? {};
+    const nextSession = { ...current };
+    if (nextAction) nextSession[itemId] = nextAction;
+    else delete nextSession[itemId];
+    const updated = Object.keys(nextSession).length > 0
+      ? { ...previous, [sessionId]: nextSession }
+      : Object.fromEntries(Object.entries(previous).filter(([key]) => key !== sessionId));
+    inboxActionsRef.current = updated;
+    setInboxActions(updated);
+  }
+
+  async function runInboxAction(itemId: string, action: InboxActionKind, editText?: string) {
+    const id = selectedRef.current;
+    if (!id) return;
+    const existing = inboxActionsRef.current[id]?.[itemId];
+    // 仅当对同一动作（编辑须文本一致）的未知结果重试时复用 operationId；新文本编辑必须轮换新编号。
+    const reuse =
+      existing?.status === "uncertain" &&
+      existing.action === action &&
+      (action !== "edit" || existing.text === editText);
+    const operationId = reuse ? existing.operationId : crypto.randomUUID();
+    const nextAction: InboxActionState = {
+      itemId,
+      operationId,
+      action,
+      ...(editText !== undefined ? { text: editText } : {}),
+      status: "sending",
+    };
+    setSessionInboxAction(id, itemId, nextAction);
+    if (selectedRef.current === id) setNotice("");
+    try {
+      const response = await fetch(`${sessionPath(id)}/inbox/${encodeURIComponent(itemId)}/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          action === "edit"
+            ? { operationId, action, text: editText }
+            : { operationId, action },
+        ),
+      });
+      if (inboxActionsRef.current[id]?.[itemId]?.operationId !== operationId) return;
+      if (response.status === 409) {
+        const code = await readErrorCode(response);
+        // await 读取响应体期间可能已发起新的队列操作，必须复核 operationId 防止旧 409 误清后续操作。
+        if (inboxActionsRef.current[id]?.[itemId]?.operationId !== operationId) return;
+        setSessionInboxAction(id, itemId, undefined);
+        if (selectedRef.current === id) {
+          setNotice(
+            code === "inbox/steer-unavailable"
+              ? "当前无法引导该消息。"
+              : "该待发消息已被领取或移除。",
+          );
+        }
+        return;
+      }
+      if (response.status === 400 || response.status === 404) {
+        setSessionInboxAction(id, itemId, undefined);
+        if (selectedRef.current === id) setNotice("队列操作未受理。");
+        return;
+      }
+      if (!response.ok) throw new Error();
+      promptResponseSchema.parse(await response.json());
+      // 成功响应只结算本地操作状态，不覆盖权威队列投影。
+      if (inboxActionsRef.current[id]?.[itemId]?.operationId === operationId) {
+        setSessionInboxAction(id, itemId, undefined);
+      }
+    } catch {
+      if (inboxActionsRef.current[id]?.[itemId]?.operationId !== operationId) return;
+      const currentFollow = stateRef.current;
+      if (
+        currentFollow.sessionId === id &&
+        projectInbox(currentFollow.records, currentFollow.inheritedEventCount).operations.has(operationId)
+      ) {
+        setSessionInboxAction(id, itemId, undefined);
+        return;
+      }
+      setSessionInboxAction(id, itemId, { ...nextAction, status: "uncertain" });
+    }
+  }
+
+  /** 对指定待发项发起行内编辑；若与上次未知编辑文本一致则复用原 `operationId`，否则轮换新编号。 */
+  function editInboxItem(itemId: string, nextText: string) {
+    void runInboxAction(itemId, "edit", nextText);
+  }
+
+  /** 对指定待发项发起移除操作。 */
+  function removeInboxItem(itemId: string) {
+    void runInboxAction(itemId, "remove");
+  }
+
+  /** 对 `next-turn` 待发项发起步间引导。 */
+  function steerInboxItem(itemId: string) {
+    void runInboxAction(itemId, "steer");
+  }
+
   async function send(event?: FormEvent) {
     event?.preventDefault();
     const id = selectedRef.current;
@@ -381,6 +652,15 @@ export function useConversation() {
       }
       return;
     }
+    const currentProjected = stateRef.current.sessionId === id
+      ? projectInbox(stateRef.current.records, stateRef.current.inheritedEventCount)
+      : emptyProjectedInbox;
+    const hasPendingQueue =
+      currentProjected.items.length > 0 || (pendingQueueSubmissionsRef.current[id]?.length ?? 0) > 0;
+    if (hasPendingQueue) {
+      await enqueueToSession(id, content);
+      return;
+    }
     await sendToSession(id, content);
   }
   async function cancel() {
@@ -416,5 +696,69 @@ export function useConversation() {
     submissionStatus: submission?.status,
     confirmedRecord: Boolean(confirmedRecord),
   });
-  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken };
+  const projectedInbox =
+    selected !== null && state.sessionId === selected
+      ? projectInbox(state.records, state.inheritedEventCount)
+      : emptyProjectedInbox;
+  const canSteer =
+    selected !== null &&
+    state.sessionId === selected &&
+    state.status === "ready" &&
+    hasActiveTurn(state.records, state.inheritedEventCount) &&
+    !compaction.isCompacting;
+  const sessionInboxActions = selected ? (inboxActions[selected] ?? {}) : {};
+  const sessionPendingQueue = selected ? (pendingQueueSubmissions[selected] ?? []) : [];
+  const queueItems: QueuedMessage[] = selected === null
+    ? []
+    : [
+        ...projectedInbox.items.map((item): QueuedMessage => {
+          const action = sessionInboxActions[item.id];
+          const busy = action?.status === "sending";
+          const statusLabel =
+            action?.status === "sending"
+              ? "发送中"
+              : action?.status === "uncertain"
+                ? "结果未知"
+                : item.queue === "next-step"
+                  ? "待生效引导"
+                  : undefined;
+          return {
+            id: item.id,
+            text: item.text,
+            queue: item.queue,
+            statusLabel,
+            canEdit: !busy,
+            canRemove: !busy,
+            canSteer: item.queue === "next-turn" && canSteer && !busy,
+            onRetry:
+              action?.status === "uncertain"
+                ? () => void runInboxAction(item.id, action.action, action.text)
+                : undefined,
+          };
+        }),
+        ...sessionPendingQueue
+          .filter((item) => !projectedInbox.requests.has(item.requestId))
+          .map((item): QueuedMessage => ({
+            id: `pending:${item.requestId}`,
+            text: item.text,
+            statusLabel:
+              item.status === "uncertain"
+                ? "结果未知"
+                : item.status === "rejected"
+                  ? (item.error ?? "未受理")
+                  : "发送中",
+            canEdit: false,
+            canRemove: false,
+            canSteer: false,
+            onRetry:
+              item.status === "uncertain"
+                ? () => void enqueueToSession(selected, item.text, item.requestId)
+                : undefined,
+            onDismiss:
+              item.status === "rejected"
+                ? () => dismissPendingQueueSubmission(selected, item.requestId)
+                : undefined,
+          })),
+      ];
+  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken, queueItems, queueMessage, editInboxItem, removeInboxItem, steerInboxItem };
 }
