@@ -111,7 +111,10 @@ export async function runToolBatch(
     if (signal.aborted) cancel();
     let outcome: DispatchOutcome<ToolResult<unknown>>;
     try {
-      outcome = await gate.dispatch((toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId), prepared.call.governance);
+      outcome = await gate.dispatch(
+        (toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId, { session }),
+        prepared.call.governance,
+      );
     } finally {
       signal.removeEventListener("abort", cancel);
     }

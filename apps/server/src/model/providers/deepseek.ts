@@ -47,7 +47,12 @@ function includesReasoning(params: import("../adapter.ts").GenerationParams, too
 }
 
 function messageBody(message: ModelMessage, includeReasoning: boolean) {
-  if (message.role === "user") return { role: "user", content: message.text };
+  if (message.role === "user") {
+    if (message.parts?.some((part) => part.type === "image")) {
+      throw new LlmError("PROTOCOL", {}, { cause: new Error("DeepSeek 适配器不支持图片输入块") });
+    }
+    return { role: "user", content: message.text };
+  }
   if (message.role === "tool") return { role: "tool", tool_call_id: message.callId, content: message.text };
   return { role: "assistant", content: message.text,
     ...(includeReasoning ? { reasoning_content: message.reasoning ?? "" } : {}),

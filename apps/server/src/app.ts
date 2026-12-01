@@ -32,6 +32,10 @@ import { SessionDirectory } from "./session/directory.ts";
 import { registerDirectoryEvents } from "./session/directory-events.ts";
 import { ApprovalService } from "./approval/service.ts";
 import { registerApprovalRoutes } from "./approval/routes.ts";
+import { createReadAttachmentTool } from "./attachments/read-tool.ts";
+import { AttachmentReceiptStore } from "./attachments/receipts.ts";
+import { registerAttachmentRoutes } from "./attachments/routes.ts";
+import { LocalAttachmentStore, type AttachmentStore } from "./attachments/store.ts";
 
 const sessionsPath = `${localConfig.apiPrefix}/sessions`;
 // 先转换当前模块路径再用 node:path 拼接，避免 Vitest/Vite 将 JSON 路径改写成非 file: 的浏览器资源 URL。
@@ -160,7 +164,19 @@ function createHttpApp(logger: boolean) {
  * @returns 尚未开始监听的应用；完成 ready 或 listen 后，可通过 getDecorator("sessionCommands") 获取进程内命令；调用方须关闭应用以释放存储及实例锁。
  * @throws 模型配置非法或与保留路由冲突（在打开数据库前拒绝），或实例锁冲突、存储格式不受支持时拒绝。
  */
-export async function createEventSessionApp(path: string, logger = false, runTurn?: RunTurn, options: { approvalService?: ApprovalService; toolRegistry?: ToolRegistry; modelFetch?: typeof fetch; modelsConfigPath?: string } = {}) {
+export async function createEventSessionApp(
+  path: string,
+  logger = false,
+  runTurn?: RunTurn,
+  options: {
+    approvalService?: ApprovalService;
+    toolRegistry?: ToolRegistry;
+    modelFetch?: typeof fetch;
+    modelsConfigPath?: string;
+    attachmentStore?: AttachmentStore;
+    attachmentReceipts?: AttachmentReceiptStore;
+  } = {},
+) {
   // 在打开 SQLite 数据库与获取实例锁之前加载并校验模型配置，确保非法配置 fail-fast 且不留下库文件或锁。
   const modelsConfig = await loadModelsConfig({
     defaultPath: options.modelsConfigPath ?? defaultModelsConfigPath,
@@ -174,7 +190,13 @@ export async function createEventSessionApp(path: string, logger = false, runTur
     const projectionStore = new SqliteSessionProjectionStore(database);
     const app = createHttpApp(logger);
     const approvalService = options.approvalService ?? new ApprovalService();
-    const piAiAdapters = createPiAiAdapters({ profiles: () => modelsConfig.providers });
+    const attachmentStore = options.attachmentStore ?? new LocalAttachmentStore({ rootDir: resolve(dirname(path), "attachments") });
+    const attachmentReceipts = options.attachmentReceipts ?? new AttachmentReceiptStore();
+    const toolRegistry = options.toolRegistry ?? new ToolRegistry();
+    if (!toolRegistry.governance("read_attachment")) {
+      toolRegistry.register(createReadAttachmentTool(attachmentStore));
+    }
+    const piAiAdapters = createPiAiAdapters({ profiles: () => modelsConfig.providers, attachmentStore });
     const runtime = new LlmRuntime({ ...piAiAdapters, mock: { ...createMockAdapter((request) => {
         const text = request.messages.findLast((message) => message.role === "user")?.text ?? "";
         return [
@@ -198,7 +220,7 @@ export async function createEventSessionApp(path: string, logger = false, runTur
       app.log.warn({ entry, reason, provider, model, turn: context.turn, step: context.step }, "自动压缩诊断");
     };
     const driver = runTurn ?? createModelTurnDriver({
-      toolRegistry: options.toolRegistry, approvalService, runtime,
+      toolRegistry, approvalService, runtime,
       config: () => configuredModel(modelsConfig),
       systemPrompt: () => "你是一个中文助手。",
       preStep: (context, operations) => runPreStepPressure(context, operations,
@@ -206,16 +228,27 @@ export async function createEventSessionApp(path: string, logger = false, runTur
       recoverOverflow: (context, operations) => recoverContextOverflow(context, operations,
         reason => warnCompaction(context, "context-overflow", reason)),
     });
+    const resolveInputModalities = () => {
+      try {
+        const cfg = configuredModel(modelsConfig);
+        // 经 listModels 静态查表解析模态，避免无 API Key 时调用 prepare() 抛错。
+        return runtime.listModels(cfg.provider).find((item) => item.id === cfg.model)?.inputModalities;
+      } catch {
+        return undefined;
+      }
+    };
     const agents = new AgentManager(activePersistence, driver, {
       projectionStore,
       onProjectionError: (error) => app.log.warn({ err: error }, "目录投影写入失败"),
+      attachmentReceipts,
+      resolveInputModalities,
     });
     let directory = new SessionDirectory();
     agents.onLoaded((agent) => directory.observeAgent(agent));
     agents.onSessionCreated((session) => directory.register(session));
     const commands = new SessionCommandController(agents, () => {
       const businessModel = runtime.prepare(configuredModel(modelsConfig), { recordable: true });
-      const businessTools = options.toolRegistry?.definitions() ?? [];
+      const businessTools = toolRegistry.definitions();
       return { runtime, businessModel, businessTools, retainTokens: 0,
         ...(businessModel.disableReasoningEffort ? { disableReasoningEffort: businessModel.disableReasoningEffort } : {}) };
     });
@@ -245,6 +278,14 @@ export async function createEventSessionApp(path: string, logger = false, runTur
     });
     const coldFollowCache = new ColdFollowCache();
     registerSessionRoutes(app, sessionsPath, activePersistence, commands, agents, () => directory, { projectionStore, coldFollowCache });
+    registerAttachmentRoutes(app, {
+      store: attachmentStore,
+      receipts: attachmentReceipts,
+      persistence: activePersistence,
+      getHotSession: (sessionId) => agents.get(sessionId)?.session,
+      uploadPath: `${localConfig.apiPrefix}/attachments`,
+      sessionsPath,
+    });
     registerDirectoryEvents(app, `${localConfig.apiPrefix}/session-directory/events`, () => directory);
     registerApprovalRoutes(app, sessionsPath, activePersistence, agents, approvalService);
     return app;

@@ -1,5 +1,5 @@
-import type { LlmFinishReason, ModelInput, ModelRoute, StreamBlock } from "../model/adapter.ts";
-import { projectModelMessages, type SurfaceMessage } from "../model/request-projection.ts";
+import type { LlmFinishReason, ModelInput, ModelModality, ModelRoute, StreamBlock } from "../model/adapter.ts";
+import { projectModelMessages, routeSupportsImages, type SurfaceMessage } from "../model/request-projection.ts";
 import type { ModelConfig } from "../model/runtime.ts";
 import type { CompactionSelection, CompactionWeight } from "./compaction-selection.ts";
 
@@ -48,6 +48,8 @@ export type FixedCompactionModel = Readonly<{
   reasoningEffort?: string;
   /** 仅在路由明确支持关闭时提供合法关闭值，优先于 reasoningEffort。 */
   disableReasoningEffort?: string;
+  /** 当前摘要路由的输入模态声明，用于决定历史图片块是保留还是降级为占位文本。 */
+  inputModalities?: readonly ModelModality[];
 }>;
 
 /**
@@ -67,7 +69,10 @@ export function buildCompactionSummaryRequest(
     ...(endpointId === undefined ? {} : { endpointId }),
     params: { maxOutputTokens: 8192, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
   };
-  const projected = projectModelMessages(selection.nodes.map((node) => node.type === "user/message" ? node.data : node.data.message));
+  const projected = projectModelMessages(
+    selection.nodes.map((node) => node.type === "user/message" ? node.data : node.data.message),
+    { supportsImages: routeSupportsImages(fixed.inputModalities) },
+  );
   const messages = projected.at(-1)?.role === "assistant"
     ? [...projected, { role: "user" as const, text: "Produce the checkpoint for the conversation above using the required structure." }]
     : projected;

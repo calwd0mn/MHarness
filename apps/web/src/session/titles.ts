@@ -120,7 +120,9 @@ export function deriveTitleFromRecords(
   let inherited: string | null = null;
   for (const { event } of records) {
     if (event.type === "user/message" && event.data.source.kind === "user" && event.surfaceOp === "append") {
-      const text = event.data.content.map((block) => block.text).join("");
+      const text = event.data.content
+        .flatMap((block) => block.type === "text" ? [block.text] : [])
+        .join("");
       const snippet = extractTitleSnippet(text);
       if (!snippet) continue;
       if (event.seq >= inheritedEventCount) return { title: snippet, source: "first-message" };
@@ -133,7 +135,10 @@ export function deriveTitleFromRecords(
       event.type === "agent/inbox/spliced" &&
       event.data.kind === "enqueue"
     ) {
-      const text = event.data.item.content.map((block) => block.text).join("");
+      const text = event.data.item.content
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join("");
       const snippet = extractTitleSnippet(text);
       if (snippet) ownQueued = snippet;
     }

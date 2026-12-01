@@ -7,15 +7,15 @@ import {
   type SessionPersistence,
   type SessionProjectionStore,
 } from "@mharness/session/server";
-import { AgentError, ReActAgent, type RunTurn } from "./react-agent.ts";
+import { AgentError, ReActAgent, type ReActAgentOptions, type RunTurn } from "./react-agent.ts";
 
 type Event = ReturnType<Session["snapshot"]>["events"][number];
 type ForkHeader = Extract<SessionHeader, { isSeeded: true }>;
 type Persistence = Pick<SessionPersistence, "open" | "create">;
 type Entry = { agent: ReActAgent; handle: SessionHandle };
 
-/** `AgentManager` 可选装配项，用于向写句柄透传非阻塞目录投影存储与告警回调。 */
-export interface AgentManagerOptions {
+/** `AgentManager` 可选装配项，用于向写句柄透传非阻塞目录投影存储与向 `ReActAgent` 透传附件依赖。 */
+export interface AgentManagerOptions extends ReActAgentOptions {
   /** 可选的会话目录投影存储。 */
   readonly projectionStore?: SessionProjectionStore;
   /** 目录投影写入失败时的诊断回调。 */
@@ -32,12 +32,13 @@ export class AgentManager {
   readonly #lifetime = new AbortController();
   readonly #projectionStore?: SessionProjectionStore;
   readonly #onProjectionError?: (error: unknown) => void;
+  readonly #agentOptions?: ReActAgentOptions;
   #closing?: Promise<void>;
   /**
    * 创建会话运行对象管理器。
    * @param persistence - 提供会话写句柄打开与创建的存储。
    * @param runTurn - 接管每个已受理 Turn 的驱动。
-   * @param options - 可选的目录投影存储及错误告警回调。
+   * @param options - 可选的目录投影存储、错误告警回调与附件受理依赖。
    */
   constructor(
     private readonly persistence: Persistence,
@@ -46,6 +47,13 @@ export class AgentManager {
   ) {
     this.#projectionStore = options?.projectionStore;
     this.#onProjectionError = options?.onProjectionError;
+    if (options?.attachmentReceipts || options?.resolveInputModalities || options?.attachmentLimits) {
+      this.#agentOptions = {
+        ...(options.attachmentReceipts ? { attachmentReceipts: options.attachmentReceipts } : {}),
+        ...(options.resolveInputModalities ? { resolveInputModalities: options.resolveInputModalities } : {}),
+        ...(options.attachmentLimits ? { attachmentLimits: options.attachmentLimits } : {}),
+      };
+    }
   }
   /**
    * 只查询已加载实例，不触发存储读取或加载。
@@ -147,7 +155,7 @@ export class AgentManager {
     try {
       signal.throwIfAborted();
       await handle.append(session.snapshot().events);
-      agent = new ReActAgent(session, this.runTurn, handle);
+      agent = new ReActAgent(session, this.runTurn, handle, this.#agentOptions);
       const forkAgent = agent;
       forkAgent.onFatalFault(() => { void this.evict(header.sessionId, forkAgent); });
       this.#bindWriter(handle, agent, true);
@@ -206,7 +214,7 @@ export class AgentManager {
       await recoverInterruptedSession(handle);
       const events = await handle.read();
       const session = new Session(handle.header, { seed: { kind: "restore", events, inheritedEventCount: handle.inheritedEventCount } });
-      const agent = new ReActAgent(session, this.runTurn, handle);
+      const agent = new ReActAgent(session, this.runTurn, handle, this.#agentOptions);
       agent.onFatalFault(() => { void this.evict(sessionId, agent); });
       this.#bindWriter(handle, agent);
       if (this.#closing) { await agent.stop(); throw new AgentError("agent_closed"); }

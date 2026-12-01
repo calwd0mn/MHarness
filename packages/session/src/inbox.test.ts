@@ -10,7 +10,7 @@ test("Inbox 按事件保持顺序并保留已领取请求的回执", () => {
   session.append({ type: "agent/inbox/spliced", data: { kind: "edit", operationId: "op1", itemId: "b", content: [{ type: "text", text: "edited" }] } });
   session.append({ type: "agent/inbox/spliced", data: { kind: "steer", operationId: "op2", itemId: "b" } });
   assert.deepEqual(session.inbox.nextTurn.map((entry) => entry.id), ["a"]);
-  assert.deepEqual(session.inbox.nextStep.map((entry) => entry.content[0]?.text), ["edited"]);
+  assert.deepEqual(session.inbox.nextStep.map((entry) => entry.content[0]?.type === "text" ? entry.content[0].text : undefined), ["edited"]);
   session.append({ type: "agent/inbox/spliced", data: { kind: "claim", queue: "next-step", itemIds: ["b"] } });
   assert.equal(session.inbox.hasRequest("b"), true);
   assert.equal(session.inbox.hasOperation("op2"), true);
@@ -49,7 +49,8 @@ test("已引导条目仍可编辑和移除，重复引导不可用", () => {
   session.append({ type: "agent/inbox/spliced", data: { kind: "enqueue", item: { id: "a", requestId: "r", content: [{ type: "text", text: "a" }] } } });
   session.append({ type: "agent/inbox/spliced", data: { kind: "steer", itemId: "a", operationId: "s" } });
   session.append({ type: "agent/inbox/spliced", data: { kind: "edit", itemId: "a", operationId: "e", content: [{ type: "text", text: "new" }] } });
-  assert.equal(session.inbox.nextStep[0]?.content[0]?.text, "new");
+  const editedBlock = session.inbox.nextStep[0]?.content[0];
+  assert.equal(editedBlock?.type === "text" ? editedBlock.text : undefined, "new");
   assert.throws(() => session.append({ type: "agent/inbox/spliced", data: { kind: "steer", itemId: "a", operationId: "s2" } }));
   session.append({ type: "agent/inbox/spliced", data: { kind: "remove", itemId: "a", operationId: "d" } });
   assert.deepEqual(session.inbox.nextStep, []);
@@ -66,7 +67,8 @@ test("已取得的 Inbox 读取视图只观察已安装状态，不能篡改投�
     kind: "edit", itemId: "a", operationId: "edit", content: [{ type: "text", text: "修改后" }],
   } });
   const item = view.nextTurn[0];
-  assert.equal(item?.content[0]?.text, "修改后");
+  const firstBlock = item?.content[0];
+  assert.equal(firstBlock?.type === "text" ? firstBlock.text : undefined, "修改后");
   assert.ok(item);
   assert.equal(Reflect.set(item, "requestId", "伪造编号"), false);
   assert.equal(session.inbox.hasRequest("伪造编号"), false);

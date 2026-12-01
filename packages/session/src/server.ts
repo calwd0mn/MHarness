@@ -26,7 +26,13 @@ export {
 } from "./jsonl.ts";
 export type { ExportSessionJsonlOptions, ParsedSessionJsonl } from "./jsonl.ts";
 export { projectInterruptedSession, recoverInterruptedSession } from "./recovery.ts";
-export { Session, SessionStore as MemorySessionStore } from "./session.ts";
+export {
+  collectReferencedAttachmentIds,
+  collectReferencedAttachments,
+  Session,
+  SessionStore as MemorySessionStore,
+} from "./session.ts";
+export type { ReferencedAttachment } from "./session.ts";
 export { selectForkCut } from "./fork.ts";
 export { isValidSessionId } from "./session-id.ts";
 export { sessionPositionSchema, snapshotSessionEvent, snapshotSessionJson } from "./events.ts";

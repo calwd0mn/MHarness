@@ -1,3 +1,5 @@
+import type { ImageAttachmentRef } from "@mharness/session/contracts";
+
 /** 可记录的模型路由。endpointId 是后端配置标识。 */
 export type ModelRoute = Readonly<{ provider: string; model: string; endpointId?: string }>;
 
@@ -26,9 +28,14 @@ export type RequestTimeouts = Readonly<{
 /** 模型发出的完整调用，arguments 保留原始字符串，供工具层解析。 */
 export type ModelToolCall = Readonly<{ callId: string; name: string; arguments: string }>;
 
+/** 用户消息中的多模态内容段；`FileBlock` 须在请求组装层无条件投影为文本段，绝不进入 Adapter。 */
+export type ModelUserPart =
+  | Readonly<{ type: "text"; text: string }>
+  | Readonly<{ type: "image"; attachment: ImageAttachmentRef; data?: Uint8Array }>;
+
 /** 按模型可见顺序交付的消息。工具结果以 callId 关联对应的 Assistant 调用；reasoning 来自已结算的推理块，由 Adapter 决定是否发送。 */
 export type ModelMessage =
-  | Readonly<{ role: "user"; text: string }>
+  | Readonly<{ role: "user"; text: string; parts?: readonly ModelUserPart[] }>
   | Readonly<{ role: "assistant"; text: string; reasoning?: string; toolCalls?: readonly ModelToolCall[] }>
   | Readonly<{ role: "tool"; callId: string; text: string }>;
 

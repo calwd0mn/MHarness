@@ -51,6 +51,7 @@ export async function commitCompactionSummary(context: CompactionAttemptContext,
       route: options.businessModel.route,
       reasoningEffort: options.businessModel.effectiveParams.reasoningEffort,
       disableReasoningEffort: options.disableReasoningEffort,
+      ...(options.businessModel.inputModalities ? { inputModalities: options.businessModel.inputModalities } : {}),
     });
     summaryModel = options.runtime.prepare(request.config);
     return { kind: "ready", input: request.input, model: summaryModel };

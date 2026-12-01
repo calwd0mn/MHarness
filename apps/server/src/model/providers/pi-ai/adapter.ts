@@ -13,11 +13,14 @@ import {
   type GenerationParams,
   type ModelAdapter,
   type ModelInfo,
+  type ModelMessage,
   type ModelRequest,
   type ModelSummary,
+  type ModelUserPart,
   type ResolvedModelDescriptor,
   type StreamChunk,
 } from "../../adapter.ts";
+import type { AttachmentStore } from "../../../attachments/store.ts";
 import { fromPiThinkingLevel, toPiThinkingLevel, type HarnessThinkingLevel } from "./catalog.ts";
 import type { ResolvedPiAiProviderProfile } from "./config.ts";
 import { toPiContext } from "./context.ts";
@@ -28,12 +31,14 @@ interface PiAiSnapshot {
   readonly models: Models;
 }
 
-/** 创建 pi-ai Adapter 所需的配置供应与环境变量解析选项。 */
+/** 创建 pi-ai Adapter 所需的配置供应、环境变量解析与可选附件存储选项。 */
 export interface PiAiAdapterOptions {
   /** 返回当前生效的已校验路由配置映射；按引用标识复用不可变快照。 */
   readonly profiles: () => ReadonlyMap<string, ResolvedPiAiProviderProfile>;
   /** 可选环境变量解析函数；默认读取 `process.env`。 */
   readonly resolveEnv?: (name: string) => string | undefined;
+  /** 可选附件二进制存储，用于在视觉路由请求发送前异步加载并校验图片字节。 */
+  readonly attachmentStore?: AttachmentStore;
 }
 
 class PiAiSnapshotStore {
@@ -143,12 +148,62 @@ function lookupModelInSnapshot(
   return { profile, model };
 }
 
+async function hydrateImageParts(
+  request: ModelRequest,
+  attachmentStore: AttachmentStore | undefined,
+  signal: AbortSignal,
+): Promise<ModelRequest> {
+  const needsHydration = request.messages.some(
+    (msg) => msg.role === "user" && msg.parts?.some((part) => part.type === "image" && part.data === undefined),
+  );
+  if (!needsHydration) return request;
+  if (!attachmentStore) {
+    throw new LlmError("UNKNOWN", {}, { cause: new Error("未配置附件存储，无法加载视觉输入图片") });
+  }
+
+  const messages: ModelMessage[] = [];
+  for (const msg of request.messages) {
+    if (msg.role !== "user" || !msg.parts?.some((part) => part.type === "image" && part.data === undefined)) {
+      messages.push(msg);
+      continue;
+    }
+    const hydratedParts: ModelUserPart[] = [];
+    for (const part of msg.parts) {
+      if (part.type !== "image" || part.data !== undefined) {
+        hydratedParts.push(part);
+        continue;
+      }
+      if (signal.aborted) {
+        throw new LlmError("ABORTED", {}, { cause: signal.reason });
+      }
+      let data: Buffer;
+      try {
+        data = await attachmentStore.readBuffer(part.attachment.attachmentId, {
+          expectedBytes: part.attachment.bytes,
+        });
+      } catch (error: unknown) {
+        if (signal.aborted) {
+          throw new LlmError("ABORTED", {}, { cause: signal.reason ?? error });
+        }
+        throw new LlmError("UNKNOWN", {}, { cause: error });
+      }
+      if (signal.aborted) {
+        throw new LlmError("ABORTED", {}, { cause: signal.reason });
+      }
+      hydratedParts.push({ type: "image", attachment: part.attachment, data });
+    }
+    messages.push({ role: "user", text: msg.text, parts: hydratedParts });
+  }
+  return { ...request, messages };
+}
+
 async function* generateWithSnapshot(
   provider: string,
   request: ModelRequest,
   signal: AbortSignal,
   snapshot: PiAiSnapshot,
   resolveEnv: (name: string) => string | undefined,
+  attachmentStore?: AttachmentStore,
 ): AsyncGenerator<StreamChunk> {
   const { profile, model } = lookupModelInSnapshot(snapshot, provider, request.route.model);
   validateParamsForModel(request.effectiveParams, model);
@@ -181,9 +236,10 @@ async function* generateWithSnapshot(
     throw terminal!;
   }
 
-  // 在注册上游 abort 监听之前完成同步请求投影，防止同步抛错导致监听器泄漏。
-  const reasoningOption = toPiReasoningOption(request.effectiveParams.reasoningEffort);
-  const context = toPiContext(request);
+  // 在注册上游 abort 监听之前完成图片异步加载与同步请求投影，防止抛错导致监听器泄漏。
+  const hydratedRequest = await hydrateImageParts(request, attachmentStore, signal);
+  const reasoningOption = toPiReasoningOption(hydratedRequest.effectiveParams.reasoningEffort);
+  const context = toPiContext(hydratedRequest);
   const streamOptions: SimpleStreamOptions = {
     maxRetries: 0,
     signal: controller.signal,
@@ -273,6 +329,7 @@ function createAdapterWithStore(
   provider: string,
   store: PiAiSnapshotStore,
   resolveEnv: (name: string) => string | undefined,
+  attachmentStore?: AttachmentStore,
 ): ModelAdapter {
   return {
     listModels(): readonly ModelSummary[] {
@@ -290,7 +347,7 @@ function createAdapterWithStore(
         ...summary,
         includesAssistantReasoning: () => model.reasoning,
         validateParams: (params) => validateParamsForModel(params, model),
-        generate: (request, signal) => generateWithSnapshot(provider, request, signal, snapshot, resolveEnv),
+        generate: (request, signal) => generateWithSnapshot(provider, request, signal, snapshot, resolveEnv, attachmentStore),
       };
     },
 
@@ -310,7 +367,7 @@ function createAdapterWithStore(
     },
 
     generate(request: ModelRequest, signal: AbortSignal): AsyncIterable<StreamChunk> {
-      return generateWithSnapshot(provider, request, signal, store.current(), resolveEnv);
+      return generateWithSnapshot(provider, request, signal, store.current(), resolveEnv, attachmentStore);
     },
   };
 }
@@ -318,18 +375,18 @@ function createAdapterWithStore(
 /**
  * 为指定路由键创建绑定不可变快照的 pi-ai `ModelAdapter`。
  * @param provider - MHarness 路由键。
- * @param options - 路由配置供应与环境变量解析选项。
+ * @param options - 路由配置供应、环境变量解析与可选附件存储选项。
  * @returns 可注册到 `LlmRuntime` 的 `ModelAdapter`。
  */
 export function createPiAiAdapter(provider: string, options: PiAiAdapterOptions): ModelAdapter {
   const store = new PiAiSnapshotStore(options.profiles);
   const resolveEnv = options.resolveEnv ?? ((name) => process.env[name]);
-  return createAdapterWithStore(provider, store, resolveEnv);
+  return createAdapterWithStore(provider, store, resolveEnv, options.attachmentStore);
 }
 
 /**
  * 为当前配置中的所有 pi-ai 路由批量创建共享快照缓存的 `ModelAdapter` 字典。
- * @param options - 路由配置供应与环境变量解析选项。
+ * @param options - 路由配置供应、环境变量解析与可选附件存储选项。
  * @returns 以路由键为键的只读 `ModelAdapter` 映射表。
  */
 export function createPiAiAdapters(options: PiAiAdapterOptions): Readonly<Record<string, ModelAdapter>> {
@@ -337,7 +394,7 @@ export function createPiAiAdapters(options: PiAiAdapterOptions): Readonly<Record
   const resolveEnv = options.resolveEnv ?? ((name) => process.env[name]);
   const adapters: Record<string, ModelAdapter> = {};
   for (const provider of store.current().profiles.keys()) {
-    adapters[provider] = createAdapterWithStore(provider, store, resolveEnv);
+    adapters[provider] = createAdapterWithStore(provider, store, resolveEnv, options.attachmentStore);
   }
   return Object.freeze(adapters);
 }

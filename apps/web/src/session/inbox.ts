@@ -39,8 +39,11 @@ export interface InboxActionState {
   status: InboxActionStatus;
 }
 
-function joinTextBlocks(blocks: readonly { readonly type: "text"; readonly text: string }[]): string {
-  return blocks.map((block) => block.text).join("");
+function joinTextBlocks(blocks: readonly ({ readonly type: "text"; readonly text: string } | { readonly type: string })[]): string {
+  return blocks
+    .filter((block): block is { readonly type: "text"; readonly text: string } => block.type === "text")
+    .map((block) => block.text)
+    .join("");
 }
 
 /**

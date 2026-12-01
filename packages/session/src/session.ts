@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { FileAttachmentRef, ImageAttachmentRef, UserContentBlock } from "./attachments.ts";
 import {
   sessionPositionSchema,
   snapshotSessionEvent,
@@ -9,6 +10,55 @@ import { indexSurfaceToolGroups, isCompleteSurfaceToolRange } from "./surface-to
 import { SessionToolCalls } from "./tool-calls.ts";
 import { projectListMetadata } from "./list-metadata.ts";
 import { SessionInbox, type SessionInboxView } from "./inbox.ts";
+
+/** 会话事件中被引用的附件元数据条目（区分图片与通用文件）。 */
+export type ReferencedAttachment =
+  | Readonly<{ kind: "image"; ref: ImageAttachmentRef }>
+  | Readonly<{ kind: "file"; ref: FileAttachmentRef }>;
+
+function collectContentBlocks(blocks: readonly UserContentBlock[], target: Map<string, ReferencedAttachment>): void {
+  for (const block of blocks) {
+    if (block.type === "image") {
+      if (!target.has(block.attachment.attachmentId)) {
+        target.set(block.attachment.attachmentId, { kind: "image", ref: block.attachment });
+      }
+    } else if (block.type === "file") {
+      if (!target.has(block.attachment.attachmentId)) {
+        target.set(block.attachment.attachmentId, { kind: "file", ref: block.attachment });
+      }
+    }
+  }
+}
+
+/**
+ * 收集会话已提交事件前缀（含 Fork 继承前缀与待发队列事件）中引用的全部附件元数据。
+ * @param events - 会话事件列表。
+ * @returns 以 `attachmentId` 为键的附件元数据映射（同 ID 首次出现为准）。
+ */
+export function collectReferencedAttachments(events: readonly SessionEvent[]): Map<string, ReferencedAttachment> {
+  const result = new Map<string, ReferencedAttachment>();
+  for (const event of events) {
+    if (event.type === "user/message" && event.data.source.kind === "user") {
+      collectContentBlocks(event.data.content, result);
+    } else if (event.type === "agent/inbox/spliced") {
+      if (event.data.kind === "enqueue") {
+        collectContentBlocks(event.data.item.content, result);
+      } else if (event.data.kind === "edit") {
+        collectContentBlocks(event.data.content, result);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * 收集会话已提交事件前缀（含 Fork 继承前缀与待发队列事件）中引用的全部 `attachmentId`。
+ * @param events - 会话事件列表。
+ * @returns 去重后的 `attachmentId` 集合。
+ */
+export function collectReferencedAttachmentIds(events: readonly SessionEvent[]): Set<string> {
+  return new Set(collectReferencedAttachments(events).keys());
+}
 
 /** 独立于事件日志的元数据。分支记录直接父会话，创建时间使用 Unix 毫秒。 */
 export type SessionHeader = Readonly<{

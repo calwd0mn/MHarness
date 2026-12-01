@@ -29,8 +29,32 @@ export type {
 } from "./submission.ts";
 export { rawSessionEventFrameSchema, rawSessionHistorySchema } from "./raw-history.ts";
 export type { RawSessionEventFrame, RawSessionHistory } from "./raw-history.ts";
-export { promptRequestSchema, promptResponseSchema } from "./prompt.ts";
-export type { PromptRequest, PromptResponse } from "./prompt.ts";
+export { promptContentPartSchema, promptRequestSchema, promptResponseSchema } from "./prompt.ts";
+export type { PromptContentPart, PromptRequest, PromptResponse } from "./prompt.ts";
+export {
+  attachmentDisplayNameSchema,
+  attachmentErrorCodeSchema,
+  attachmentIdSchema,
+  attachmentUploadResponseSchema,
+  fileAttachmentRefSchema,
+  fileBlockSchema,
+  imageAttachmentRefSchema,
+  imageBlockSchema,
+  imageMediaTypeSchema,
+  textContentBlockSchema,
+  userContentBlockSchema,
+} from "../attachments.ts";
+export type {
+  AttachmentErrorCode,
+  AttachmentId,
+  AttachmentUploadResponse,
+  FileAttachmentRef,
+  FileBlock,
+  ImageAttachmentRef,
+  ImageBlock,
+  ImageMediaType,
+  UserContentBlock,
+} from "../attachments.ts";
 export { approvalDecisionRequestSchema, approvalDecisionSchema } from "./approval.ts";
 export type { ApprovalReply, ApprovalOutcome } from "./approval.ts";
 export { inboxActionRequestSchema } from "./inbox.ts";

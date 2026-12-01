@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { InboxActionRequest, PromptRequest } from "@mharness/session/contracts";
+import type { InboxActionRequest, PromptRequest, UserContentBlock } from "@mharness/session/contracts";
 import type { Session, SessionHandle } from "@mharness/session/server";
+import { ReceiptInvalidError, type AttachmentReceiptStore, type StagedAttachment } from "../attachments/receipts.ts";
 import { TerminalCommitError, type ExecutionNotice, type ModelTurnContext } from "./model-turn.ts";
 import { CompactionTerminalCommitError, type CompactionAttemptContext } from "./compaction-lifecycle.ts";
 import type { CommitCompactionSummaryOptions } from "./commit-compaction-summary.ts";
@@ -21,9 +22,43 @@ type ActiveAttempt = { attemptId: string; turn: number; step: number; chunks: Ch
 /** 驱动一次已受理 Turn；驱动负责开启并结算执行范围。 */
 export type RunTurn = (context: ModelTurnContext) => Promise<void>;
 
+/** `AgentError` 可由 HTTP 层映射的命令失败代码联合类型。 */
+export type AgentErrorCode =
+  | "agent_busy"
+  | "session/not-found"
+  | "session/fork-unavailable"
+  | "agent_closed"
+  | "inbox/item-unavailable"
+  | "inbox/steer-unavailable"
+  | "inbox/edit-unsupported"
+  | "attachment/receipt-invalid"
+  | "attachment/limit-exceeded"
+  | "attachment/image-unsupported";
+
+/** 单条消息附件数量与图片总字节限额配置。 */
+export interface ReActAgentAttachmentLimits {
+  /** 单条消息允许的最大附件数（图片 + 通用文件合计），默认 10。 */
+  readonly maxAttachmentsPerMessage?: number;
+  /** 单条消息允许的图片总字节数上限，默认 20 MiB。 */
+  readonly maxImageBytesPerMessage?: number;
+}
+
+/** `ReActAgent` 可选依赖项，用于附件凭证消费与当前路由视觉能力前置校验。 */
+export interface ReActAgentOptions {
+  /** 进程内附件暂存凭证管理器。 */
+  readonly attachmentReceipts?: AttachmentReceiptStore;
+  /** 查询当前会话有效模型路由支持的输入模态；返回 `undefined` 表示未知并放行。 */
+  readonly resolveInputModalities?: (sessionId: string) => readonly ("text" | "image")[] | undefined | Promise<readonly ("text" | "image")[] | undefined>;
+  /** 单消息附件数量与图片总量限额配置。 */
+  readonly attachmentLimits?: ReActAgentAttachmentLimits;
+}
+
+const DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const DEFAULT_MAX_IMAGE_BYTES_PER_MESSAGE = 20 * 1024 * 1024;
+
 /** 可由 HTTP 层映射的命令失败代码。 */
 export class AgentError extends Error {
-  constructor(readonly code: "agent_busy" | "session/not-found" | "session/fork-unavailable" | "agent_closed" | "inbox/item-unavailable" | "inbox/steer-unavailable", options?: ErrorOptions) { super(code, options); }
+  constructor(readonly code: AgentErrorCode, options?: ErrorOptions) { super(code, options); }
 }
 
 /** 会话级执行占用和实时观察；运行对象跨 Turn 存活。 */
@@ -55,8 +90,16 @@ export class ReActAgent {
   readonly #stateListeners = new Set<(state: "idle" | "running" | "maintenance") => void>();
   readonly #stopListeners = new Set<() => void>();
   readonly #fatalFaultListeners = new Set<() => void>();
+  readonly #attachmentReceipts?: AttachmentReceiptStore;
+  readonly #resolveInputModalities?: ReActAgentOptions["resolveInputModalities"];
+  readonly #maxAttachmentsPerMessage: number;
+  readonly #maxImageBytesPerMessage: number;
 
-  constructor(readonly session: Session, private readonly runTurn: RunTurn, _handle?: SessionHandle) {
+  constructor(readonly session: Session, private readonly runTurn: RunTurn, _handle?: SessionHandle, options?: ReActAgentOptions) {
+    this.#attachmentReceipts = options?.attachmentReceipts;
+    this.#resolveInputModalities = options?.resolveInputModalities;
+    this.#maxAttachmentsPerMessage = options?.attachmentLimits?.maxAttachmentsPerMessage ?? DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE;
+    this.#maxImageBytesPerMessage = options?.attachmentLimits?.maxImageBytesPerMessage ?? DEFAULT_MAX_IMAGE_BYTES_PER_MESSAGE;
     this.#unsubscribe = session.on("session/event", (event) => {
       this.#emit({ type: "event", event });
       if (event.type === "turn/end" && event.data.reason.kind === "error") this.#reportDirectoryError(event.data.turn);
@@ -211,19 +254,93 @@ export class ReActAgent {
   }
 
   /**
-   * 提交普通输入到会话队列；相同编号只确认首次受理，不再次唤醒执行。
-   * @param request - 客户端编号和待受理文本。
+   * 提交普通输入到会话队列；相同编号优先命中幂等回执，不重复校验或消费已退休附件凭证。
+   * @param request - 客户端编号与待受理内容块（支持文本块与附件凭证块）。
    * @returns 提交成功或已存在回执时确认，不等待模型执行。
-   * @throws 运行对象关闭或存储提交失败时拒绝。
+   * @throws 运行对象关闭、凭证无效、超限、纯文本路由拒绝图片或存储提交失败时拒绝。
    */
   prompt(request: PromptRequest): Promise<{ accepted: true }> {
     this.#pendingAdmission++;
     return this.#serialize(async (): Promise<{ accepted: true }> => {
       if (this.#closing) throw new AgentError("agent_closed");
+      // 步骤 1：先按 requestId 查重，确保丢响应重试时不因已退休 receiptId 误报错。
       if (this.session.inbox.hasRequest(request.requestId)) return { accepted: true };
-      await this.session.commit({ type: "agent/inbox/spliced", data: { kind: "enqueue", item: {
-        id: randomUUID(), requestId: request.requestId, content: request.content,
-      } } });
+
+      const receiptIds = request.content
+        .filter((part): part is Extract<PromptRequest["content"][number], { type: "attachment" }> => part.type === "attachment")
+        .map((part) => part.receiptId);
+
+      if (receiptIds.length > this.#maxAttachmentsPerMessage) {
+        throw new AgentError("attachment/limit-exceeded");
+      }
+
+      let stagedByIndex: readonly StagedAttachment[] = [];
+      let locked = false;
+      if (receiptIds.length > 0) {
+        if (!this.#attachmentReceipts) throw new AgentError("attachment/receipt-invalid");
+        // 步骤 2：原子校验并锁定本请求全部暂存凭证。
+        try {
+          stagedByIndex = this.#attachmentReceipts.lockForCommit(
+            receiptIds,
+            this.session.header.sessionId,
+            request.requestId,
+          );
+          locked = true;
+        } catch (error) {
+          if (error instanceof ReceiptInvalidError) {
+            throw new AgentError("attachment/receipt-invalid", { cause: error });
+          }
+          throw error;
+        }
+      }
+
+      try {
+        let totalImageBytes = 0;
+        let hasImage = false;
+        for (const staged of stagedByIndex) {
+          if (staged.kind === "image") {
+            hasImage = true;
+            totalImageBytes += staged.attachment.bytes;
+          }
+        }
+        if (totalImageBytes > this.#maxImageBytesPerMessage) {
+          throw new AgentError("attachment/limit-exceeded");
+        }
+
+        // 步骤 3：仅在当前路由明确声明不支持 image 模态时前置拒绝；未知（undefined）放行。
+        if (hasImage && this.#resolveInputModalities) {
+          const modalities = await this.#resolveInputModalities(this.session.header.sessionId);
+          if (modalities !== undefined && !modalities.includes("image")) {
+            throw new AgentError("attachment/image-unsupported");
+          }
+        }
+
+        // 步骤 4：按原顺序组装持久 UserContentBlock[] 并提交落盘。
+        let attachmentCursor = 0;
+        const content: UserContentBlock[] = request.content.map((part) => {
+          if (part.type === "text") return { type: "text", text: part.text };
+          const staged = stagedByIndex[attachmentCursor++]!;
+          return staged.kind === "image"
+            ? { type: "image", attachment: staged.attachment }
+            : { type: "file", attachment: staged.attachment };
+        });
+
+        await this.session.commit({ type: "agent/inbox/spliced", data: { kind: "enqueue", item: {
+          id: randomUUID(), requestId: request.requestId, content,
+        } } });
+
+        // 步骤 5：落盘确认后正式退休全部凭证。
+        if (locked) {
+          this.#attachmentReceipts!.retire(receiptIds, request.requestId, this.session.header.sessionId);
+          locked = false;
+        }
+      } catch (error) {
+        if (locked) {
+          this.#attachmentReceipts!.releaseLocks(receiptIds, request.requestId, this.session.header.sessionId);
+        }
+        throw error;
+      }
+
       if (this.#state === "idle" && !this.#dispatching) this.#startDispatch();
       else if (this.#state === "maintenance" || this.#controller?.signal.aborted || (this.#state === "running" && !this.#steerOpen)) this.#wake = true;
       return { accepted: true };
@@ -232,24 +349,42 @@ export class ReActAgent {
 
   /**
    * 在会话顺序内查重并提交待发条目的变更；重复操作只返回原受理确认。
+   * 含附件项编辑仅允许修改文本并保留原附件块顺序，纯附件无文本项拒绝纯文本编辑。
    * @param itemId - 当前会话内待变更条目。
    * @param request - 已校验的操作编号及动作。
    * @returns 变更提交或原回执存在时确认。
-   * @throws 条目不可用、引导不被当前 Turn 接纳、会话关闭或提交失败时拒绝。
+   * @throws 条目不可用、纯附件项不支持纯文本编辑、引导不被当前 Turn 接纳、会话关闭或提交失败时拒绝。
    */
   inboxAction(itemId: string, request: InboxActionRequest): Promise<{ accepted: true }> {
     return this.#serialize(async () => {
       if (this.#closing) throw new AgentError("agent_closed");
       if (this.session.inbox.hasOperation(request.operationId)) return { accepted: true };
       const available = request.action === "steer" ? this.session.inbox.nextTurn : [...this.session.inbox.nextTurn, ...this.session.inbox.nextStep];
-      if (!available.some(item => item.id === itemId)) throw new AgentError("inbox/item-unavailable");
+      const target = available.find(item => item.id === itemId);
+      if (!target) throw new AgentError("inbox/item-unavailable");
       if (request.action === "steer" && (!this.#steerOpen || this.#state !== "running" || this.#turn === null || this.#controller?.signal.aborted)) {
         throw new AgentError("inbox/steer-unavailable");
       }
-      const data = request.action === "edit"
-        ? { kind: "edit" as const, itemId, operationId: request.operationId, content: [{ type: "text" as const, text: request.text }] }
-        : { kind: request.action, itemId, operationId: request.operationId };
-      await this.session.commit({ type: "agent/inbox/spliced", data });
+      if (request.action === "edit") {
+        const attachmentBlocks = target.content.filter((block) => block.type !== "text");
+        const hasTextBlock = target.content.some((block) => block.type === "text");
+        if (attachmentBlocks.length > 0 && !hasTextBlock) {
+          throw new AgentError("inbox/edit-unsupported");
+        }
+        const editedContent: UserContentBlock[] = [
+          { type: "text", text: request.text },
+          ...attachmentBlocks,
+        ];
+        await this.session.commit({
+          type: "agent/inbox/spliced",
+          data: { kind: "edit", itemId, operationId: request.operationId, content: editedContent },
+        });
+        return { accepted: true };
+      }
+      await this.session.commit({
+        type: "agent/inbox/spliced",
+        data: { kind: request.action, itemId, operationId: request.operationId },
+      });
       return { accepted: true };
     });
   }

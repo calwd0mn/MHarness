@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { userContentBlockSchema } from "./attachments.ts";
 
 /** 会话时间使用 Unix 毫秒，记录位置使用从零开始的安全整数。 */
 export const sessionPositionSchema = z.number().int().nonnegative();
@@ -32,7 +33,7 @@ function event<Type extends string, Data extends z.ZodType>(type: Type, data: Da
   return z.strictObject(record(type, data));
 }
 
-const userMessage = { id: z.string().min(1), role: z.literal("user"), content: z.array(textBlock) };
+const userMessageBase = { id: z.string().min(1), role: z.literal("user") };
 const turnsWithNoDetail = ["completed", "blocked", "max-tokens", "interrupted"] as const;
 const turnReason = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.enum(turnsWithNoDetail) }),
@@ -71,8 +72,8 @@ const toolResultMessage = z.strictObject({
 /** 内存日志与重放共用的事件外壳和载荷校验。Assistant 消息和压缩摘要的模型路由只允许可记录的字段。 */
 export const sessionEventSchema = z.discriminatedUnion("type", [
   event("agent/inbox/spliced", z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("enqueue"), item: z.strictObject({ id: z.string().min(1), requestId: z.string().min(1), content: z.array(textBlock).min(1) }) }),
-    z.strictObject({ kind: z.literal("edit"), operationId: z.string().min(1), itemId: z.string().min(1), content: z.array(textBlock).min(1) }),
+    z.strictObject({ kind: z.literal("enqueue"), item: z.strictObject({ id: z.string().min(1), requestId: z.string().min(1), content: z.array(userContentBlockSchema).min(1) }) }),
+    z.strictObject({ kind: z.literal("edit"), operationId: z.string().min(1), itemId: z.string().min(1), content: z.array(userContentBlockSchema).min(1) }),
     z.strictObject({ kind: z.literal("remove"), operationId: z.string().min(1), itemId: z.string().min(1) }),
     z.strictObject({ kind: z.literal("steer"), operationId: z.string().min(1), itemId: z.string().min(1) }),
     z.strictObject({ kind: z.literal("claim"), queue: z.enum(["next-turn", "next-step"]), itemIds: z.array(z.string().min(1)).min(1) }),
@@ -85,11 +86,15 @@ export const sessionEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     ...record("user/message", z.union([
       z.strictObject({
-        ...userMessage, source: z.strictObject({ kind: z.literal("user") }),
+        ...userMessageBase,
+        content: z.array(userContentBlockSchema),
+        source: z.strictObject({ kind: z.literal("user") }),
         turn: turnNumber, requestId: z.string().min(1),
       }),
       z.strictObject({
-        ...userMessage, source: z.strictObject({ kind: z.literal("compact"), compactionId: z.string() }), sourceCommandId: z.string().min(1).optional(),
+        ...userMessageBase,
+        content: z.array(textBlock),
+        source: z.strictObject({ kind: z.literal("compact"), compactionId: z.string() }), sourceCommandId: z.string().min(1).optional(),
       }),
     ])),
     surfaceOp: z.union([z.literal("append"), replacement]),

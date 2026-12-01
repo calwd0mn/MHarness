@@ -74,7 +74,9 @@ export function messages(state: FollowState): Message[] {
         key: `event-${event.seq}`,
         order: event.seq,
         role: "你",
-        text: event.data.content.map((block) => block.text).join(""),
+        text: event.data.content
+          .flatMap((block) => block.type === "text" ? [block.text] : [])
+          .join(""),
       });
     if (
       (event.type === "assistant/message" ||

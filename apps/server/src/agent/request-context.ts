@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { snapshotSessionJson, type Session } from "@mharness/session/server";
 import type { ModelInput, ModelMessage, ModelTool } from "../model/adapter.ts";
-import { projectModelMessages } from "../model/request-projection.ts";
+import { projectModelMessages, routeSupportsImages } from "../model/request-projection.ts";
 import type { LlmRuntime, ModelConfig, PreparedModel } from "../model/runtime.ts";
 
 type Event = ReturnType<Session["snapshot"]>["events"][number];
@@ -15,8 +15,8 @@ export type RequestContextOptions = {
   tools?: () => readonly ModelTool[];
 };
 
-function messages(session: Session): ModelMessage[] {
-  return projectModelMessages(session.deriveMessages());
+function messages(session: Session, supportsImages = true): ModelMessage[] {
+  return projectModelMessages(session.deriveMessages(), { supportsImages });
 }
 
 function freezeTree(value: unknown): void {
@@ -121,7 +121,11 @@ export function createRequestPreparer(options: RequestContextOptions):
       actualHeader = event.data.header;
     } else actualHeader = priorHeader ?? previous.header;
     seen.set(session, { header: actualHeader, generation: session.replaceGeneration });
-    const input: ModelInput = { systemPrompt: actualHeader.system ?? "", messages: messages(session), tools: modelTools(actualHeader) };
+    const input: ModelInput = {
+      systemPrompt: actualHeader.system ?? "",
+      messages: messages(session, routeSupportsImages(prepared.inputModalities)),
+      tools: modelTools(actualHeader),
+    };
     freezeTree(input);
     return { prepared, input };
   };

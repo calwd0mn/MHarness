@@ -1,22 +1,39 @@
+import type { FileAttachmentRef, ImageAttachmentRef } from "@mharness/session/contracts";
 import type { ModelTool } from "./adapter.ts";
-import { projectSurfaceMessage } from "./request-projection.ts";
-import type { SurfaceMessage } from "./request-projection.ts";
+import {
+  formatFileAttachmentHandle,
+  formatOmittedImagePlaceholder,
+  projectSurfaceMessage,
+  routeSupportsImages,
+  type SurfaceMessage,
+} from "./request-projection.ts";
 import type { PreparedModel } from "./runtime.ts";
 
 /** 计量输入使用当前 surface；调用期间调用方须保持输入不变。 */
 export type MeterInput = Readonly<{ systemPrompt?: string; tools?: readonly ModelTool[]; messages: readonly SurfaceMessage[] }>;
 
-function blockTokens(value: unknown): number {
+const VISION_IMAGE_BLOCK_TOKENS = 1024;
+
+function blockTokens(value: unknown, supportsImages: boolean): number {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const block = value as Record<string, unknown>;
     if ((block.type === "text" || block.type === "reasoning") && typeof block.text === "string") return 4 + Math.ceil(block.text.length / 4);
+    if (block.type === "file" && block.attachment && typeof block.attachment === "object") {
+      const handle = formatFileAttachmentHandle(block.attachment as FileAttachmentRef);
+      return 4 + Math.ceil(handle.length / 4);
+    }
+    if (block.type === "image" && block.attachment && typeof block.attachment === "object") {
+      if (supportsImages) return VISION_IMAGE_BLOCK_TOKENS;
+      const placeholder = formatOmittedImagePlaceholder(block.attachment as ImageAttachmentRef);
+      return 4 + Math.ceil(placeholder.length / 4);
+    }
     if (block.type === "tool-call" && typeof block.name === "string" && typeof block.arguments === "string") return 4 + Math.ceil(block.name.length / 4) + Math.ceil(block.arguments.length / 4);
-    if (block.type === "tool-result" && Array.isArray(block.content)) return 4 + block.content.reduce<number>((sum, child: unknown) => sum + blockTokens(child), 0);
+    if (block.type === "tool-result" && Array.isArray(block.content)) return 4 + block.content.reduce<number>((sum, child: unknown) => sum + blockTokens(child, supportsImages), 0);
   }
   return 4 + Math.ceil(JSON.stringify(value).length / 4);
 }
 
-/** 按原块估算一条 surface 消息，助手推理遵循已选 Adapter 的发送规则。
+/** 按原块估算一条 surface 消息，助手推理与图片/文件块均遵循已选路由的实际发送投影规则。
  * @param prepared - 本步固定的模型及其参数。
  * @param message - 当前 surface 中的一条消息。
  * @param tools - 本步实际使用的工具定义。
@@ -24,7 +41,11 @@ function blockTokens(value: unknown): number {
  */
 export function estimateSurfaceMessageTokens(prepared: PreparedModel, message: SurfaceMessage, tools: readonly ModelTool[]): number {
   const includeReasoning = prepared.includesAssistantReasoning?.(tools) ?? true;
-  return 4 + projectSurfaceMessage(message).content.reduce((sum, block) => sum + (block.type === "reasoning" && !includeReasoning ? 0 : blockTokens(block)), 0);
+  const supportsImages = routeSupportsImages(prepared.inputModalities);
+  return 4 + projectSurfaceMessage(message).content.reduce(
+    (sum, block) => sum + (block.type === "reasoning" && !includeReasoning ? 0 : blockTokens(block, supportsImages)),
+    0,
+  );
 }
 
 /** 估算请求输入，不包含输出预留；省略 system 与显式空字符串不同。

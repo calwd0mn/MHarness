@@ -1,6 +1,7 @@
 import type {
   AssistantMessage,
   Context as PiContext,
+  ImageContent,
   Message as PiMessage,
   TextContent,
   ThinkingContent,
@@ -8,7 +9,7 @@ import type {
   ToolCall,
   Usage as PiUsage,
 } from "@earendil-works/pi-ai";
-import type { ModelInput } from "../../adapter.ts";
+import { LlmError, type ModelInput } from "../../adapter.ts";
 
 interface MappedToolCall {
   readonly mappedId: string;
@@ -67,7 +68,22 @@ export function toPiContext(input: ModelInput): PiContext {
 
   for (const message of input.messages) {
     if (message.role === "user") {
-      messages.push({ role: "user", content: message.text, timestamp: 0 });
+      if (message.parts?.some((part) => part.type === "image")) {
+        const content: (TextContent | ImageContent)[] = message.parts.map((part) => {
+          if (part.type === "text") return { type: "text", text: part.text };
+          if (!part.data) {
+            throw new LlmError("PROTOCOL", {}, { cause: new Error(`图片块缺少已加载字节数据: ${part.attachment.attachmentId}`) });
+          }
+          return {
+            type: "image",
+            mimeType: part.attachment.mediaType,
+            data: Buffer.from(part.data).toString("base64"),
+          };
+        });
+        messages.push({ role: "user", content, timestamp: 0 });
+      } else {
+        messages.push({ role: "user", content: message.text, timestamp: 0 });
+      }
       continue;
     }
 

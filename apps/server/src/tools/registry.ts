@@ -1,3 +1,4 @@
+import type { Session } from "@mharness/session/server";
 import { localConfig } from "../../../../config/local.ts";
 import { STOP_OBSERVING_TOOL_RESULT } from "./dispatch.ts";
 import { z } from "zod";
@@ -15,9 +16,14 @@ export interface ToolGovernance {
   /** 等待时间以毫秒计，必须大于 0 且不超过 2_147_483_647。 */
   readonly timeoutMs: number;
 }
+/** 本地工具执行时的只读会话上下文（供内置只读工具校验会话作用域权限）。 */
+export type ToolExecutionContext = Readonly<{
+  readonly session?: Session;
+}>;
+
 type GovernanceOptions = Partial<Omit<ToolGovernance, "executionBoundary">>;
 type LocalOptions<S extends z.ZodType, V> = GovernanceOptions & {
-  name: string; version: string; description: string; input: S; handler: (args: z.output<S>, signal: AbortSignal) => V;
+  name: string; version: string; description: string; input: S; handler: (args: z.output<S>, signal: AbortSignal, context?: ToolExecutionContext) => V | Promise<V>;
   output?: LocalToolOutput<z.output<S>, Awaited<V>>; concludeTurn?: boolean;
 };
 /** 模型可见的工具定义，不包含治理策略或正文。 */
@@ -29,17 +35,19 @@ export interface PreparedToolCall {
    * 执行已绑定正文；兑现或拒绝表示正文返回或抛错。
    * @param signal - 传给正文的取消请求；省略时使用未取消的信号，不保证正文停止。
    * @param operationId - 已持久化的操作标识；需要注入标识的远程工具必须提供。
+   * @param context - 可选的只读执行上下文（含当前会话引用）。
    * @returns 正文的原始返回值。
    */
-  execute(signal?: AbortSignal, operationId?: string): Promise<unknown>;
+  execute(signal?: AbortSignal, operationId?: string, context?: ToolExecutionContext): Promise<unknown>;
   /**
    * 执行正文并规范化结局；本地工具未配置输出契约时返回契约失败，远端工具可返回 content-only 成功。
    * 本地正文抛错时拒绝，远端协议与传输故障会归一为失败结果。停止观察后不校验迟到值并拒绝，不代表副作用已撤销。
    * @param signal - 传给正文的取消请求，不保证正文已经停止。
    * @param operationId - 已持久化的操作标识；需要注入标识的远程工具必须提供。
+   * @param context - 可选的只读执行上下文（含当前会话引用）。
    * @returns 已校验的成功结果或规范化失败结果。
    */
-  executeNormalized(signal: AbortSignal, operationId?: string): Promise<ToolResult<unknown>>;
+  executeNormalized(signal: AbortSignal, operationId?: string, context?: ToolExecutionContext): Promise<ToolResult<unknown>>;
 }
 /** 准备失败不发起审批或执行。 */
 export type PrepareResult = { readonly ok: true; readonly call: PreparedToolCall } | { readonly ok: false; readonly code: "UNKNOWN_TOOL" | "INVALID_JSON" | "INVALID_INPUT" };
@@ -90,9 +98,10 @@ export function defineLocalTool<S extends z.ZodType, V>(options: LocalOptions<S,
       const parsed = input.safeParse(value);
       if (!parsed.success) return { ok: false, code: "INVALID_INPUT" };
       freezeJson(parsed.data);
-      return { ok: true, call: Object.freeze({ name, version, governance: policy, args: parsed.data, execute: async (signal = new AbortController().signal) => handler(parsed.data, signal),
-        executeNormalized: async (signal: AbortSignal) => {
-          const value = await handler(parsed.data, signal);
+      return { ok: true, call: Object.freeze({ name, version, governance: policy, args: parsed.data,
+        execute: async (signal = new AbortController().signal, _operationId?: string, context?: ToolExecutionContext) => handler(parsed.data, signal, context),
+        executeNormalized: async (signal: AbortSignal, _operationId?: string, context?: ToolExecutionContext) => {
+          const value = await handler(parsed.data, signal, context);
           if (signal.aborted && signal.reason === STOP_OBSERVING_TOOL_RESULT) throw new Error("工具结果已停止观察");
           if (!output) return { isError: true as const, error: { message: "工具未配置输出契约。", info: { name: "InvalidToolOutputError", code: "INVALID_TOOL_OUTPUT" } }, content: [{ type: "text", text: "工具未配置输出契约。" }] };
           return normalizeLocalToolResult(output, parsed.data, value, concludeTurn);
