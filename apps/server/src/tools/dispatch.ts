@@ -15,8 +15,8 @@ type Guarantee = "cooperative-exit" | "none";
 export interface DispatchPolicy {
   readonly executionBoundary: "local" | "remote";
   readonly cancellationGuarantee: Guarantee;
-  /** 从派发正文开始计算的等待时间，单位为毫秒，必须大于 0 且不超过 2_147_483_647。 */
-  readonly timeoutMs: number;
+  /** 从派发正文开始计算的等待时间，单位为毫秒，必须大于 0 且不超过 2_147_483_647；仅本地协作退出工具可省略。 */
+  readonly timeoutMs?: number;
 }
 
 /** 单次工具调用的取消与派发协调器；实例不能重复派发。 */
@@ -63,23 +63,32 @@ export class ToolDispatch<T> {
 
   /**
    * 同步竞争派发资格并调用正文；调用前由调用方完成审批和持久化检查点。
-   * 完整策略从派发开始计时，仅本地协作退出在取消或超时后等待正文和清理；远程调用停止等待。
+   * 完整策略在提供 timeoutMs 时从派发开始计时，仅本地协作退出工具可省略 timeoutMs 改为仅靠取消信号控制生命周期；
+   * 仅本地协作退出在取消或超时后等待正文和清理，远程调用停止等待。
    * 超时取得结算资格后，清理期间的结果不会改变超时结局；超时不证明执行端停止或副作用撤销。旧字符串参数不启用超时。
    * @param body - 接收取消信号的正文；同步抛错与返回的 Promise 拒绝分别结算。
    * @param policy - 可信执行策略，或兼容旧调用的取消退出保证。
    * @returns 本次调用的唯一结算；已结算后迟到的正文结果不会覆盖它。
-   * @throws 同一实例重复派发，或完整策略的超时无效时抛出错误。
+   * @throws 同一实例重复派发，或完整策略的超时无效、非本地协作退出工具省略超时时抛出错误。
    */
   dispatch(body: (signal: AbortSignal) => Promise<T>, policy: Guarantee): Promise<LegacyDispatchOutcome<T>>;
   dispatch(body: (signal: AbortSignal) => Promise<T>, policy: DispatchPolicy): Promise<DispatchOutcome<T>>;
   dispatch(body: (signal: AbortSignal) => Promise<T>, policy: Guarantee | DispatchPolicy): Promise<DispatchOutcome<T>> {
     if (this.dispatched) throw new Error("工具调用不能重复派发");
-    if (typeof policy !== "string" && (!Number.isFinite(policy.timeoutMs) || policy.timeoutMs <= 0 || policy.timeoutMs > 2_147_483_647)) throw new Error("timeoutMs 必须大于 0 且不超过 2_147_483_647 毫秒");
+    if (typeof policy !== "string") {
+      if (policy.timeoutMs === undefined) {
+        if (policy.executionBoundary !== "local" || policy.cancellationGuarantee !== "cooperative-exit") {
+          throw new Error("仅本地协作退出工具可省略 timeoutMs");
+        }
+      } else if (!Number.isFinite(policy.timeoutMs) || policy.timeoutMs <= 0 || policy.timeoutMs > 2_147_483_647) {
+        throw new Error("timeoutMs 必须大于 0 且不超过 2_147_483_647 毫秒");
+      }
+    }
     this.dispatched = true;
     if (this.state === "settled") return this.result;
     this.waitForExit = typeof policy === "string" ? policy === "cooperative-exit" : policy.executionBoundary === "local" && policy.cancellationGuarantee === "cooperative-exit";
     this.state = "running";
-    if (typeof policy !== "string") {
+    if (typeof policy !== "string" && policy.timeoutMs !== undefined) {
       this.timer = setTimeout(() => {
         this.timedOut = true;
         if (!this.waitForExit) this.settle({ kind: "timeout", code: "TOOL_TIMEOUT" });

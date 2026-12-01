@@ -348,3 +348,860 @@ test("模型可在下一 Step 修正参数，成功结束意向在批次结算�
   const results = session.snapshot().events.filter((e) => e.type === "tool/result");
   assert.deepEqual(results.map((e) => e.data.error?.code), ["INVALID_JSON", undefined]);
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+test("并发安全调用重叠派发正文并严格按模型声明顺序落盘", { timeout: 2000 }, async () => {
+  const parallelCalls = [1, 2, 3].map((n) => ({ id: `c${n}`, name: "parallel_read", arguments: JSON.stringify({ n }) }));
+  const session = preparedSession(parallelCalls);
+  const gates = new Map<number, ReturnType<typeof deferred<number>>>([
+    [1, deferred<number>()],
+    [2, deferred<number>()],
+    [3, deferred<number>()],
+  ]);
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const allEntered = deferred<void>();
+  let enteredCount = 0;
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "parallel_read",
+    version: "1",
+    description: "parallel read",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    isConcurrencySafe: () => true,
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      if (++enteredCount === 3) allEntered.resolve();
+      try {
+        return await gates.get(n)!.promise;
+      } finally {
+        inFlight--;
+      }
+    },
+  }));
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, parallelCalls, new AbortController().signal);
+  await allEntered.promise;
+  assert.equal(peakInFlight, 3);
+
+  // 乱序完成：先 2、再 3、最后 1；在 1 完成前，日志中不得提前落盘 2 或 3 的结果。
+  gates.get(2)!.resolve(20);
+  gates.get(3)!.resolve(30);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result"), []);
+
+  gates.get(1)!.resolve(10);
+  const outcome = await task;
+  assert.deepEqual(outcome, { kind: "completed", concludeTurn: false });
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["c1", "c2", "c3"]);
+  assert.deepEqual(
+    results.map((e) => {
+      const part = e.data.message.content[0];
+      const textPart = part?.type === "tool-result" ? part.content[0] : undefined;
+      return typeof textPart === "object" && textPart !== null && "type" in textPart && textPart.type === "text" && "text" in textPart && typeof textPart.text === "string"
+        ? textPart.text
+        : "";
+    }),
+    ["10", "20", "30"],
+  );
+});
+
+test("并发池严格受 maxParallelToolCalls 上限约束并按声明序落盘", async () => {
+  const fourCalls = [1, 2, 3, 4].map((n) => ({ id: `p${n}`, name: "parallel_read", arguments: JSON.stringify({ n }) }));
+  const session = preparedSession(fourCalls);
+  let inFlight = 0;
+  let peakInFlight = 0;
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "parallel_read",
+    version: "1",
+    description: "parallel read",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    isConcurrencySafe: () => true,
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, n % 2 === 0 ? 10 : 30));
+      inFlight--;
+      return n;
+    },
+  }));
+
+  const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, fourCalls, new AbortController().signal, undefined, undefined, 2);
+  assert.deepEqual(outcome, { kind: "completed", concludeTurn: false });
+  assert.equal(peakInFlight, 2);
+  assert.deepEqual(
+    session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId),
+    ["p1", "p2", "p3", "p4"],
+  );
+});
+
+test("独占调用形成屏障：先排空前序并发池并落盘，再单独执行独占调用", { timeout: 2000 }, async () => {
+  const mixedCalls = [
+    { id: "p1", name: "parallel_read", arguments: '{"n":1}' },
+    { id: "p2", name: "parallel_read", arguments: '{"n":2}' },
+    { id: "e3", name: "exclusive_op", arguments: '{"n":3}' },
+    { id: "p4", name: "parallel_read", arguments: '{"n":4}' },
+  ];
+  const session = preparedSession(mixedCalls);
+  const timeline: string[] = [];
+  const p1Gate = deferred<number>();
+  const p2Gate = deferred<number>();
+  const bothParallelEntered = deferred<void>();
+  let parallelEntered = 0;
+  let resultsBeforeExclusive: string[] = [];
+  let resultsBeforeP4: string[] = [];
+
+  const registry = new ToolRegistry();
+  registry.registerMany([
+    defineLocalTool({
+      name: "parallel_read",
+      version: "1",
+      description: "parallel",
+      input: z.strictObject({ n: z.number() }),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+      handler: async ({ n }) => {
+        timeline.push(`start:p${n}`);
+        if (n === 4) {
+          resultsBeforeP4 = session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId);
+          return 4;
+        }
+        if (++parallelEntered === 2) bothParallelEntered.resolve();
+        return n === 1 ? p1Gate.promise : p2Gate.promise;
+      },
+    }),
+    defineLocalTool({
+      name: "exclusive_op",
+      version: "1",
+      description: "exclusive",
+      input: z.strictObject({ n: z.number() }),
+      sideEffect: "read-only",
+      output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+      handler: ({ n }) => {
+        timeline.push(`start:e${n}`);
+        resultsBeforeExclusive = session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId);
+        return n;
+      },
+    }),
+  ]);
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, mixedCalls, new AbortController().signal);
+  await bothParallelEntered.promise;
+  assert.deepEqual(timeline, ["start:p1", "start:p2"]);
+  p2Gate.resolve(2);
+  p1Gate.resolve(1);
+
+  assert.deepEqual(await task, { kind: "completed", concludeTurn: false });
+  assert.deepEqual(resultsBeforeExclusive, ["p1", "p2"]);
+  assert.deepEqual(resultsBeforeP4, ["p1", "p2", "e3"]);
+  assert.deepEqual(timeline, ["start:p1", "start:p2", "start:e3", "start:p4"]);
+});
+
+test("fillPool 期间前序调用改变外部状态时，后续调用动态重分类为独占屏障", { timeout: 2000 }, async () => {
+  const dynamicCalls = [
+    { id: "d1", name: "dynamic_tool", arguments: '{"n":1}' },
+    { id: "d2", name: "dynamic_tool", arguments: '{"n":2}' },
+    { id: "d3", name: "dynamic_tool", arguments: '{"n":3}' },
+  ];
+  const session = preparedSession(dynamicCalls);
+  let allowD3Parallel = true;
+  const d1Gate = deferred<number>();
+  const d2Gate = deferred<number>();
+  const firstTwoStarted = deferred<void>();
+  let startedCount = 0;
+  let resultsBeforeD3: string[] = [];
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "dynamic_tool",
+    version: "1",
+    description: "dynamic",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    isConcurrencySafe: ({ n }) => n === 3 ? allowD3Parallel : true,
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }) => {
+      if (n === 1) {
+        if (++startedCount === 2) firstTwoStarted.resolve();
+        const res = await d1Gate.promise;
+        allowD3Parallel = false;
+        return res;
+      }
+      if (n === 2) {
+        if (++startedCount === 2) firstTwoStarted.resolve();
+        return d2Gate.promise;
+      }
+      resultsBeforeD3 = session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId);
+      return n;
+    },
+  }));
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, dynamicCalls, new AbortController().signal, undefined, undefined, 2);
+  await firstTwoStarted.promise;
+  // d1 先完成并将 d3 的并发安全判定翻转为 false；此时 d2 仍在途，d3 不得并发启动，必须等 d2 排空落盘后才作为独占执行。
+  d1Gate.resolve(1);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(resultsBeforeD3, []);
+  d2Gate.resolve(2);
+
+  assert.deepEqual(await task, { kind: "completed", concludeTurn: false });
+  assert.deepEqual(resultsBeforeD3, ["d1", "d2"]);
+});
+
+test("isConcurrencySafe 抛错时不崩溃并安全降级为独占屏障", async () => {
+  const declared = [
+    { id: "t1", name: "throwing_safe", arguments: '{"n":1}' },
+    { id: "t2", name: "throwing_safe", arguments: '{"n":2}' },
+  ];
+  const session = preparedSession(declared);
+  let inFlight = 0;
+  let peakInFlight = 0;
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "throwing_safe",
+    version: "1",
+    description: "throws in predicate",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    isConcurrencySafe: () => { throw new Error("predicate failure"); },
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      return n;
+    },
+  }));
+
+  const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal);
+  assert.deepEqual(outcome, { kind: "completed", concludeTurn: false });
+  assert.equal(peakInFlight, 1);
+  assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId), ["t1", "t2"]);
+});
+
+test("并发池内单个调用返回普通业务错误不强杀同池其他在途调用", { timeout: 2000 }, async () => {
+  for (const errorKind of ["harness-error", "result-is-error"] as const) {
+    const declared = [
+      { id: "b1", name: "biz_tool", arguments: '{"n":1}' },
+      { id: "b2", name: "biz_tool", arguments: '{"n":2}' },
+    ];
+    const session = preparedSession(declared);
+    const b1Gate = deferred<number>();
+    const b2Gate = deferred<number>();
+    const bothStarted = deferred<void>();
+    let started = 0;
+    let b1Signal: AbortSignal | undefined;
+
+    const registry = new ToolRegistry();
+    registry.register(defineLocalTool({
+      name: "biz_tool",
+      version: "1",
+      description: "biz",
+      input: z.strictObject({ n: z.number() }),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+      handler: async ({ n }, signal) => {
+        if (n === 1) b1Signal = signal;
+        if (++started === 2) bothStarted.resolve();
+        if (n === 2) {
+          await b2Gate.promise;
+          if (errorKind === "harness-error") throw new HarnessError("业务失败", "BusinessError", "BUSINESS");
+          return NaN;
+        }
+        return b1Gate.promise;
+      },
+    }));
+
+    const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal);
+    await bothStarted.promise;
+    // b2 先触发普通业务失败，b1 仍在途不得被取消。
+    b2Gate.resolve(2);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(b1Signal?.aborted, false);
+
+    b1Gate.resolve(1);
+    const outcome = await task;
+    assert.deepEqual(outcome, { kind: "completed", concludeTurn: false });
+    const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+    assert.deepEqual(results.map((e) => e.data.message.source.callId), ["b1", "b2"]);
+    assert.deepEqual(results.map((e) => e.data.error?.code), [undefined, errorKind === "harness-error" ? "BUSINESS" : "INVALID_TOOL_OUTPUT"]);
+  }
+});
+
+test("并发池运行期间触发取消：排空在途调用、停止填充并按声明序补齐 ABORTED_BEFORE_DISPATCH", { timeout: 2000 }, async () => {
+  const fourCalls = [1, 2, 3, 4].map((n) => ({ id: `a${n}`, name: "coop_read", arguments: JSON.stringify({ n }) }));
+  const session = preparedSession(fourCalls);
+  const controller = new AbortController();
+  const bothStarted = deferred<void>();
+  let started = 0;
+  const ran: number[] = [];
+  const abortSignals: AbortSignal[] = [];
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "coop_read",
+    version: "1",
+    description: "coop",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    cancellationGuarantee: "cooperative-exit",
+    timeoutMs: undefined,
+    isConcurrencySafe: () => true,
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }, signal) => {
+      ran.push(n);
+      abortSignals.push(signal);
+      if (++started === 2) bothStarted.resolve();
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      // 模拟清理后返回明确结果
+      return n * 10;
+    },
+  }));
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, fourCalls, controller.signal, undefined, undefined, 2);
+  await bothStarted.promise;
+  controller.abort();
+  const outcome = await task;
+  assert.deepEqual(outcome, { kind: "aborted" });
+  assert.deepEqual(ran, [1, 2]);
+  assert.equal(abortSignals.every((s) => s.aborted), true);
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["a1", "a2", "a3", "a4"]);
+  assert.deepEqual(results.map((e) => e.data.error?.code), [undefined, undefined, "ABORTED_BEFORE_DISPATCH", "ABORTED_BEFORE_DISPATCH"]);
+});
+
+test("并发池 fillPool 在 prepare 期间发生取消时仍保持声明序落盘", { timeout: 2000 }, async () => {
+  const twoCalls = [1, 2].map((n) => ({ id: `q${n}`, name: "parallel_read", arguments: JSON.stringify({ n }) }));
+  const session = preparedSession(twoCalls);
+  const controller = new AbortController();
+  const q1Gate = deferred<number>();
+  const q2OpEntered = deferred<void>();
+  const q2OpRelease = deferred<void>();
+  let opCount = 0;
+  const ran: number[] = [];
+
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "tool/operation") && ++opCount === 2) {
+        q2OpEntered.resolve();
+        await q2OpRelease.promise;
+      }
+    },
+  });
+
+  const registry = new ToolRegistry();
+  registry.register(defineLocalTool({
+    name: "parallel_read",
+    version: "1",
+    description: "parallel",
+    input: z.strictObject({ n: z.number() }),
+    sideEffect: "read-only",
+    cancellationGuarantee: "cooperative-exit",
+    timeoutMs: undefined,
+    isConcurrencySafe: () => true,
+    output: defineLocalToolOutput({ schema: z.number(), render: (_args, value) => [{ type: "text", text: String(value) }] }),
+    handler: async ({ n }) => {
+      ran.push(n);
+      return q1Gate.promise;
+    },
+  }));
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, twoCalls, controller.signal, undefined, undefined, 2);
+  await q2OpEntered.promise;
+  controller.abort();
+  q2OpRelease.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  // q1 尚未完成前，q2 的 ABORTED_BEFORE_DISPATCH 不得抢先落盘。
+  assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result"), []);
+  q1Gate.resolve(1);
+
+  assert.deepEqual(await task, { kind: "aborted" });
+  assert.deepEqual(ran, [1]);
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["q1", "q2"]);
+  assert.deepEqual(results.map((e) => e.data.error?.code), [undefined, "ABORTED_BEFORE_DISPATCH"]);
+});
+
+test("阻断级 stop 与存储提交故障均向在途无超时协作工具传播组级取消并等待排空", { timeout: 2000 }, async () => {
+  // 场景 1：未知非 HarnessError 异常触发阻断级 stop = "failed"
+  {
+    const declared = [
+      { id: "f1", name: "fail_fast", arguments: "{}" },
+      { id: "c2", name: "coop_long", arguments: "{}" },
+    ];
+    const session = preparedSession(declared);
+    const f1Gate = deferred<void>();
+    const bothStarted = deferred<void>();
+    let started = 0;
+    let coopDrained = false;
+
+    const registry = new ToolRegistry();
+    registry.registerMany([
+      defineLocalTool({
+        name: "fail_fast",
+        version: "1",
+        description: "fails with unknown error",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: async () => {
+          if (++started === 2) bothStarted.resolve();
+          await f1Gate.promise;
+          throw new Error("unexpected boom");
+        },
+      }),
+      defineLocalTool({
+        name: "coop_long",
+        version: "1",
+        description: "coop without timeout",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        cancellationGuarantee: "cooperative-exit",
+        timeoutMs: undefined,
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: async (_args, signal) => {
+          if (++started === 2) bothStarted.resolve();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          coopDrained = true;
+          return "drained";
+        },
+      }),
+    ]);
+
+    const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal);
+    await bothStarted.promise;
+    f1Gate.resolve();
+    const outcome = await task;
+    assert.equal(coopDrained, true);
+    assert.deepEqual(outcome, { kind: "failed" });
+    assert.deepEqual(
+      session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId),
+      ["f1", "c2"],
+    );
+  }
+
+  // 场景 2：tool/result 存储提交故障触发组级取消并排空在途无超时协作工具后再抛错
+  {
+    const declared = [
+      { id: "s1", name: "ok_fast", arguments: "{}" },
+      { id: "c2", name: "coop_long", arguments: "{}" },
+    ];
+    const session = preparedSession(declared);
+    const fault = new Error("sqlite disk full");
+    const reported: unknown[] = [];
+    session.bindCommitter({
+      async commit(events) {
+        if (events.some((e) => e.type === "tool/result")) throw fault;
+      },
+    });
+    const s1Gate = deferred<void>();
+    const bothStarted = deferred<void>();
+    let started = 0;
+    let coopDrained = false;
+
+    const registry = new ToolRegistry();
+    registry.registerMany([
+      defineLocalTool({
+        name: "ok_fast",
+        version: "1",
+        description: "fast",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: async () => {
+          if (++started === 2) bothStarted.resolve();
+          await s1Gate.promise;
+          return "ok";
+        },
+      }),
+      defineLocalTool({
+        name: "coop_long",
+        version: "1",
+        description: "coop without timeout",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        cancellationGuarantee: "cooperative-exit",
+        timeoutMs: undefined,
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: async (_args, signal) => {
+          if (++started === 2) bothStarted.resolve();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          coopDrained = true;
+          return "drained";
+        },
+      }),
+    ]);
+
+    const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, (err) => reported.push(err));
+    await bothStarted.promise;
+    s1Gate.resolve();
+    await assert.rejects(task, (err) => err === fault);
+    assert.equal(coopDrained, true);
+    assert.deepEqual(reported, [fault]);
+  }
+});
+
+test("非法 maxParallelToolCalls 立即抛出 RangeError", async () => {
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const session = preparedSession([]);
+    await assert.rejects(
+      runToolBatch(session, new ToolRegistry(), new ApprovalService(null), { turn: 1, step: 1 }, [], new AbortController().signal, undefined, undefined, invalid),
+      RangeError,
+    );
+  }
+});
+
+test("乱序阻断故障后立即进入 draining，不再向并发池填充后续调用", { timeout: 2000 }, async () => {
+  const declared = [
+    { id: "c0", name: "slow_coop", arguments: "{}" },
+    { id: "c1", name: "fail_fast", arguments: "{}" },
+    { id: "c2", name: "should_not_run", arguments: "{}" },
+  ];
+  const session = preparedSession(declared);
+  const c0Started = deferred<void>();
+  const c1Gate = deferred<void>();
+  const c1Started = deferred<void>();
+  let c2Ran = false;
+
+  const registry = new ToolRegistry();
+  registry.registerMany([
+    defineLocalTool({
+      name: "slow_coop",
+      version: "1",
+      description: "slow coop",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      cancellationGuarantee: "cooperative-exit",
+      timeoutMs: undefined,
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: async (_args, signal) => {
+        c0Started.resolve();
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return "c0-drained";
+      },
+    }),
+    defineLocalTool({
+      name: "fail_fast",
+      version: "1",
+      description: "fails",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: async () => {
+        c1Started.resolve();
+        await c1Gate.promise;
+        throw new Error("unexpected boom");
+      },
+    }),
+    defineLocalTool({
+      name: "should_not_run",
+      version: "1",
+      description: "must not run",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: () => {
+        c2Ran = true;
+        return "unexpected";
+      },
+    }),
+  ]);
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, undefined, undefined, 2);
+  await Promise.all([c0Started.promise, c1Started.promise]);
+  c1Gate.resolve();
+
+  const outcome = await task;
+  assert.equal(c2Ran, false);
+  assert.deepEqual(outcome, { kind: "failed" });
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["c0", "c1", "c2"]);
+  assert.equal(results[2]?.data.error?.code, "TOOL_NOT_STARTED");
+});
+
+test("内部组级连带取消（cancellationGuarantee=none）不覆写后续槽位的真实阻断原因", { timeout: 2000 }, async () => {
+  const declared = [
+    { id: "c0", name: "non_coop", arguments: "{}" },
+    { id: "c1", name: "fail_fast", arguments: "{}" },
+    { id: "c2", name: "trailing", arguments: "{}" },
+  ];
+  const session = preparedSession(declared);
+  const c0Gate = deferred<string>();
+  const c0Started = deferred<void>();
+  const c1Gate = deferred<void>();
+  const c1Started = deferred<void>();
+  let c2Ran = false;
+
+  const registry = new ToolRegistry();
+  registry.registerMany([
+    defineLocalTool({
+      name: "non_coop",
+      version: "1",
+      description: "non-cooperative",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      cancellationGuarantee: "none",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: () => {
+        c0Started.resolve();
+        return c0Gate.promise;
+      },
+    }),
+    defineLocalTool({
+      name: "fail_fast",
+      version: "1",
+      description: "fails",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: async () => {
+        c1Started.resolve();
+        await c1Gate.promise;
+        throw new Error("unexpected boom");
+      },
+    }),
+    defineLocalTool({
+      name: "trailing",
+      version: "1",
+      description: "trailing",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: () => {
+        c2Ran = true;
+        return "unexpected";
+      },
+    }),
+  ]);
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, undefined, undefined, 2);
+  await Promise.all([c0Started.promise, c1Started.promise]);
+  c1Gate.resolve();
+
+  const outcome = await task;
+  c0Gate.resolve("late");
+  assert.equal(c2Ran, false);
+  assert.deepEqual(outcome, { kind: "failed" });
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["c0", "c1", "c2"]);
+  assert.equal(results[0]?.data.error?.code, "ABORTED");
+  assert.equal(results[2]?.data.error?.code, "TOOL_NOT_STARTED");
+});
+
+test("fillPool 等待 prepare 提交期间前序在途调用触发阻断级故障时，不派发新调用并按序记为 TOOL_NOT_STARTED", { timeout: 2000 }, async () => {
+  const declared = [
+    { id: "c0", name: "fail_fast", arguments: "{}" },
+    { id: "c1", name: "should_not_run", arguments: "{}" },
+  ];
+  const session = preparedSession(declared);
+  const c0Gate = deferred<void>();
+  const c1OpEntered = deferred<void>();
+  const c1OpRelease = deferred<void>();
+  let opCount = 0;
+  let c1Ran = false;
+
+  session.bindCommitter({
+    async commit(events) {
+      if (events.some((e) => e.type === "tool/operation") && ++opCount === 2) {
+        c1OpEntered.resolve();
+        await c1OpRelease.promise;
+      }
+    },
+  });
+
+  const registry = new ToolRegistry();
+  registry.registerMany([
+    defineLocalTool({
+      name: "fail_fast",
+      version: "1",
+      description: "fails",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: async () => {
+        await c0Gate.promise;
+        throw new Error("unexpected boom");
+      },
+    }),
+    defineLocalTool({
+      name: "should_not_run",
+      version: "1",
+      description: "must not run",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => true,
+      output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+      handler: () => {
+        c1Ran = true;
+        return "unexpected";
+      },
+    }),
+  ]);
+
+  const task = runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, undefined, undefined, 2);
+  await c1OpEntered.promise;
+  // c1 正卡在 tool/operation 提交期间，c0 触发阻断级故障进入 draining。
+  c0Gate.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  c1OpRelease.resolve();
+
+  const outcome = await task;
+  assert.equal(c1Ran, false);
+  assert.deepEqual(outcome, { kind: "failed" });
+  const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+  assert.deepEqual(results.map((e) => e.data.message.source.callId), ["c0", "c1"]);
+  assert.equal(results[1]?.data.error?.code, "TOOL_NOT_STARTED");
+});
+
+test("并发池内乱序只读超时耗尽预算时提前排空停止填充，且 concludeTurn 正确传播不跳过同批剩余调用", { timeout: 2000 }, async () => {
+  // 子场景 1：乱序只读超时耗尽预算
+  {
+    const declared = [
+      { id: "c0", name: "slow_coop", arguments: "{}" },
+      { id: "c1", name: "fast_timeout", arguments: "{}" },
+      { id: "c2", name: "trailing", arguments: "{}" },
+    ];
+    const session = preparedSession(declared);
+    let c2Ran = false;
+    let c0Drained = false;
+
+    const registry = new ToolRegistry();
+    registry.registerMany([
+      defineLocalTool({
+        name: "slow_coop",
+        version: "1",
+        description: "slow coop",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        cancellationGuarantee: "cooperative-exit",
+        timeoutMs: undefined,
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: async (_args, signal) => {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          c0Drained = true;
+          return "drained";
+        },
+      }),
+      defineLocalTool({
+        name: "fast_timeout",
+        version: "1",
+        description: "times out quickly",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        timeoutMs: 20,
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: () => new Promise<string>(() => {}),
+      }),
+      defineLocalTool({
+        name: "trailing",
+        version: "1",
+        description: "trailing",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: () => {
+          c2Ran = true;
+          return "unexpected";
+        },
+      }),
+    ]);
+
+    const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, undefined, { count: 0, max: 1 }, 2);
+    assert.equal(c0Drained, true);
+    assert.equal(c2Ran, false);
+    assert.deepEqual(outcome, { kind: "read-only-timeout-budget" });
+    const results = session.snapshot().events.filter((e) => e.type === "tool/result");
+    assert.deepEqual(results.map((e) => e.data.message.source.callId), ["c0", "c1", "c2"]);
+    assert.equal(results[1]?.data.error?.code, "TOOL_TIMEOUT");
+    assert.equal(results[2]?.data.error?.code, "TOOL_NOT_STARTED");
+  }
+
+  // 子场景 2：并发池中 concludeTurn: true 正确传播且不跳过同批剩余调用
+  {
+    const declared = [
+      { id: "k0", name: "concluding", arguments: "{}" },
+      { id: "k1", name: "normal", arguments: "{}" },
+      { id: "k2", name: "normal", arguments: "{}" },
+    ];
+    const session = preparedSession(declared);
+    const ran: string[] = [];
+
+    const registry = new ToolRegistry();
+    registry.registerMany([
+      defineLocalTool({
+        name: "concluding",
+        version: "1",
+        description: "concludes turn",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        concludeTurn: true,
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: () => { ran.push("k0"); return "done"; },
+      }),
+      defineLocalTool({
+        name: "normal",
+        version: "1",
+        description: "normal",
+        input: z.strictObject({}),
+        sideEffect: "read-only",
+        isConcurrencySafe: () => true,
+        output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }),
+        handler: () => { ran.push("normal"); return "ok"; },
+      }),
+    ]);
+
+    const outcome = await runToolBatch(session, registry, new ApprovalService(null), { turn: 1, step: 1 }, declared, new AbortController().signal, undefined, undefined, 2);
+    assert.deepEqual(outcome, { kind: "completed", concludeTurn: true });
+    assert.equal(ran.length, 3);
+    assert.deepEqual(session.snapshot().events.filter((e) => e.type === "tool/result").map((e) => e.data.message.source.callId), ["k0", "k1", "k2"]);
+  }
+});

@@ -104,3 +104,118 @@ test("本地和远程注册拒绝超出计时器上界的超时并接受上界",
   assert.equal(registry.governance("local")?.timeoutMs, 2_147_483_647);
   assert.equal(registry.governance("remote")?.timeoutMs, 2_147_483_647);
 });
+
+test("仅本地协作退出工具允许显式省略 timeoutMs，未传键时仍采用集中默认值", () => {
+  const registry = new ToolRegistry();
+  const coopNoTimeout = defineLocalTool({
+    name: "coop-no-timeout",
+    version: "1",
+    description: "coop",
+    input: z.strictObject({}),
+    cancellationGuarantee: "cooperative-exit",
+    timeoutMs: undefined,
+    handler: () => 1,
+  });
+  const coopDefaultTimeout = defineLocalTool({
+    name: "coop-default-timeout",
+    version: "1",
+    description: "coop-default",
+    input: z.strictObject({}),
+    cancellationGuarantee: "cooperative-exit",
+    handler: () => 1,
+  });
+  registry.registerMany([coopNoTimeout, coopDefaultTimeout]);
+  assert.equal(coopNoTimeout.governance.timeoutMs, undefined);
+  assert.equal(registry.governance("coop-no-timeout")?.timeoutMs, undefined);
+  assert.equal(registry.governance("coop-default-timeout")?.timeoutMs, 30_000);
+
+  assert.throws(() => defineLocalTool({
+    name: "non-coop-no-timeout",
+    version: "1",
+    description: "bad",
+    input: z.strictObject({}),
+    cancellationGuarantee: "none",
+    timeoutMs: undefined,
+    handler: () => 1,
+  }));
+  assert.throws(() => registry.registerRemote({
+    name: "remote-no-timeout",
+    version: "1",
+    executionBoundary: "remote",
+    cancellationGuarantee: "cooperative-exit",
+    timeoutMs: undefined,
+    endpoint: "http://localhost",
+  }));
+});
+
+test("ToolRegistry.isConcurrencySafe 按 fail-closed 契约同步判断并发安全", () => {
+  const registry = new ToolRegistry();
+  registry.registerMany([
+    defineLocalTool({
+      name: "dynamic-read",
+      version: "1",
+      description: "dynamic",
+      input: z.strictObject({ mode: z.enum(["read", "write"]) }),
+      sideEffect: "read-only",
+      isConcurrencySafe: (args) => args.mode === "read",
+      handler: () => "ok",
+    }),
+    defineLocalTool({
+      name: "undeclared-read",
+      version: "1",
+      description: "undeclared",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      handler: () => "ok",
+    }),
+    defineLocalTool({
+      name: "throwing-check",
+      version: "1",
+      description: "throws",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => { throw new Error("boom"); },
+      handler: () => "ok",
+    }),
+    defineLocalTool({
+      name: "non-boolean-check",
+      version: "1",
+      description: "non-bool",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      isConcurrencySafe: () => ("yes" as unknown as boolean),
+      handler: () => "ok",
+    }),
+    defineLocalTool({
+      name: "ask-policy",
+      version: "1",
+      description: "ask",
+      input: z.strictObject({}),
+      sideEffect: "side-effect",
+      approvalPolicy: "ask",
+      isConcurrencySafe: () => true,
+      handler: () => "ok",
+    }),
+    defineLocalTool({
+      name: "deny-policy",
+      version: "1",
+      description: "deny",
+      input: z.strictObject({}),
+      sideEffect: "read-only",
+      approvalPolicy: "deny",
+      isConcurrencySafe: () => true,
+      handler: () => "ok",
+    }),
+  ]);
+
+  assert.equal(registry.isConcurrencySafe("dynamic-read", '{"mode":"read"}'), true);
+  assert.equal(registry.isConcurrencySafe("dynamic-read", '{"mode":"write"}'), false);
+  assert.equal(registry.isConcurrencySafe("undeclared-read", "{}"), false);
+  assert.equal(registry.isConcurrencySafe("throwing-check", "{}"), false);
+  assert.equal(registry.isConcurrencySafe("non-boolean-check", "{}"), false);
+  assert.equal(registry.isConcurrencySafe("dynamic-read", "{"), false);
+  assert.equal(registry.isConcurrencySafe("dynamic-read", '{"mode":"invalid"}'), false);
+  assert.equal(registry.isConcurrencySafe("missing-tool", "{}"), false);
+  assert.equal(registry.isConcurrencySafe("ask-policy", "{}"), false);
+  assert.equal(registry.isConcurrencySafe("deny-policy", "{}"), false);
+});

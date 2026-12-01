@@ -5,7 +5,7 @@ import { z } from "zod";
 import { toToolJsonSchema } from "./schema.ts";
 import { normalizeLocalToolResult, type LocalToolOutput, type ToolResult } from "./result.ts";
 
-/** 工具的可信治理信息，超时单位为毫秒。 */
+/** 工具的可信治理信息，超时单位为毫秒；仅本地协作退出工具可显式省略超时。 */
 export interface ToolGovernance {
   readonly executionBoundary: "local" | "remote";
   readonly cancellationGuarantee: "cooperative-exit" | "none";
@@ -13,8 +13,8 @@ export interface ToolGovernance {
   readonly supportsIdempotency: boolean;
   readonly supportsResultQuery: boolean;
   readonly approvalPolicy: "allow" | "deny" | "ask";
-  /** 等待时间以毫秒计，必须大于 0 且不超过 2_147_483_647。 */
-  readonly timeoutMs: number;
+  /** 等待时间以毫秒计，必须大于 0 且不超过 2_147_483_647；显式省略时为 undefined。 */
+  readonly timeoutMs?: number;
 }
 /** 本地工具执行时的只读会话上下文（供内置只读工具校验会话作用域权限）。 */
 export type ToolExecutionContext = Readonly<{
@@ -25,6 +25,8 @@ type GovernanceOptions = Partial<Omit<ToolGovernance, "executionBoundary">>;
 type LocalOptions<S extends z.ZodType, V> = GovernanceOptions & {
   name: string; version: string; description: string; input: S; handler: (args: z.output<S>, signal: AbortSignal, context?: ToolExecutionContext) => V | Promise<V>;
   output?: LocalToolOutput<z.output<S>, Awaited<V>>; concludeTurn?: boolean;
+  /** 纯同步并发安全判断；返回严格布尔值 true 且审批策略为 allow 时允许并发派发。 */
+  isConcurrencySafe?: (args: z.output<S>) => boolean;
 };
 /** 模型可见的工具定义，不包含治理策略或正文。 */
 export interface ToolDefinition { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown> }
@@ -55,19 +57,35 @@ export type PrepareResult = { readonly ok: true; readonly call: PreparedToolCall
 export interface RegisteredTool {
   readonly name: string; readonly definition: ToolDefinition; readonly governance: ToolGovernance;
   prepare(input: unknown): PrepareResult;
+  /** 可选的纯同步并发安全判断；接收已通过输入 Schema 校验的参数对象。 */
+  isConcurrencySafe?(args: unknown): boolean;
 }
 /**
- * 根据可信配置生成不可变治理策略，未指定超时时采用集中默认值。
+ * 根据可信配置生成不可变治理策略，未传 timeoutMs 键时采用集中默认值；
+ * 仅本地协作退出工具允许显式传入 timeoutMs: undefined 以省略硬截止超时。
  * @param options - 治理配置；超时以毫秒计且必须在计时器支持的范围内。
  * @param executionBoundary - 可信执行边界，不由模型指定。
  * @returns 已补全默认值的治理策略。
- * @throws 超时无效时抛错。
+ * @throws 超时无效，或非本地协作退出工具显式省略超时时抛错。
  */
 export function toolGovernance(options: GovernanceOptions, executionBoundary: "local" | "remote"): ToolGovernance {
-  const timeoutMs = options.timeoutMs ?? localConfig.tools.timeoutMs;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) throw new Error("timeoutMs 必须大于 0 且不超过 2_147_483_647 毫秒");
+  // 区分「未提供 timeoutMs 键」（沿用集中默认）与「显式传入 timeoutMs: undefined」（协作工具省略硬截止）。
+  const omitTimeout = Object.hasOwn(options, "timeoutMs") && options.timeoutMs === undefined;
+  const cancellationGuarantee = options.cancellationGuarantee ?? "none";
+  let timeoutMs: number | undefined;
+  if (omitTimeout) {
+    if (executionBoundary !== "local" || cancellationGuarantee !== "cooperative-exit") {
+      throw new Error("仅本地协作退出工具可省略 timeoutMs");
+    }
+    timeoutMs = undefined;
+  } else {
+    timeoutMs = options.timeoutMs ?? localConfig.tools.timeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+      throw new Error("timeoutMs 必须大于 0 且不超过 2_147_483_647 毫秒");
+    }
+  }
   const sideEffect = options.sideEffect ?? "unknown";
-  return Object.freeze({ executionBoundary, cancellationGuarantee: options.cancellationGuarantee ?? "none", sideEffect,
+  return Object.freeze({ executionBoundary, cancellationGuarantee, sideEffect,
     supportsIdempotency: options.supportsIdempotency ?? false, supportsResultQuery: options.supportsResultQuery ?? false,
     approvalPolicy: options.approvalPolicy ?? (sideEffect === "read-only" ? "allow" : "ask"), timeoutMs });
 }
@@ -83,17 +101,21 @@ function freezeJson(value: unknown): void {
 /**
  * 以同一 Zod 定义创建本地工具并推导正文参数类型，不调用正文。
  * 仅支持严格对象与可等价导出的 JSON 子集；转换、自定义校验和默认值会被拒绝。
- * @param options - 可信身份、输入与输出定义、治理配置、结束意向和正文；超时须大于 0 且不超过 2_147_483_647 毫秒，未提供时采用集中默认值；未提供输出定义时不能产生规范化成功结果。
+ * @param options - 可信身份、输入与输出定义、治理配置、并发安全判断、结束意向和正文；超时须大于 0 且不超过 2_147_483_647 毫秒，未传键时采用集中默认值，仅本地协作退出工具可显式传入 timeoutMs: undefined 省略硬截止超时；未提供输出定义时不能产生规范化成功结果。
  * @returns 可注册的本地工具。
- * @throws 输入定义不受支持或超时无效时抛出错误。
+ * @throws 输入定义不受支持、超时无效或非协作退出工具显式省略超时时抛出错误。
  */
 export function defineLocalTool<S extends z.ZodType, V>(options: LocalOptions<S, V>): RegisteredTool {
   const inputSchema = toToolJsonSchema(options.input);
   const policy = toolGovernance(options, "local");
-  const { name, version, handler, input, output, concludeTurn } = options;
+  const { name, version, handler, input, output, concludeTurn, isConcurrencySafe } = options;
   const definition = { name, description: options.description, inputSchema };
   freezeJson(definition);
+  const concurrencyCheck = isConcurrencySafe
+    ? (args: unknown) => isConcurrencySafe(args as z.output<S>)
+    : undefined;
   return Object.freeze({ name, definition, governance: policy,
+    ...(concurrencyCheck ? { isConcurrencySafe: concurrencyCheck } : {}),
     prepare(value: unknown): PrepareResult {
       const parsed = input.safeParse(value);
       if (!parsed.success) return { ok: false, code: "INVALID_INPUT" };
@@ -132,8 +154,8 @@ export class ToolRegistry {
   }
   /**
    * 保存远程治理信息，不提供远程输入校验或派发；地址不改变取消退出保证。
-   * @param options - 可信远程工具注册信息；超时须大于 0 且不超过 2_147_483_647 毫秒，未提供时采用集中默认值。
-   * @throws 名称重复或超时无效时抛出错误。
+   * @param options - 可信远程工具注册信息；超时须大于 0 且不超过 2_147_483_647 毫秒，未传键时采用集中默认值，不允许显式省略超时。
+   * @throws 名称重复、超时无效或显式省略超时时抛出错误。
    */
   registerRemote(options: GovernanceOptions & { name: string; version: string; executionBoundary: "remote"; endpoint: string }): void {
     if (this.policies.has(options.name)) throw new Error("工具名称已注册");
@@ -157,5 +179,23 @@ export class ToolRegistry {
     try { value = JSON.parse(argumentsJson); } catch { return { ok: false, code: "INVALID_JSON" }; }
     if (!isLosslessJson(value)) return { ok: false, code: "INVALID_INPUT" };
     return tool.prepare(value);
+  }
+  /**
+   * 以 fail-closed 方式纯同步判断指定调用是否允许在并发池内重叠派发正文。
+   * 工具未注册、审批策略不为 allow、未声明判断回调、入参解析或校验失败、回调抛错或返回非严格 true 时均返回 false。
+   * @param name - 模型选择的工具名称。
+   * @param argumentsJson - 完整的 JSON 参数文本。
+   * @returns 仅当满足并发安全且免审批条件时返回 true。
+   */
+  isConcurrencySafe(name: string, argumentsJson: string): boolean {
+    const tool = this.local.get(name);
+    if (!tool || tool.governance.approvalPolicy !== "allow" || !tool.isConcurrencySafe) return false;
+    const prepared = this.prepare(name, argumentsJson);
+    if (!prepared.ok) return false;
+    try {
+      return tool.isConcurrencySafe(prepared.call.args) === true;
+    } catch {
+      return false;
+    }
   }
 }

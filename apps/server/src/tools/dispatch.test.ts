@@ -232,3 +232,47 @@ test("派发拒绝超出计时器上界的超时并接受上界", async (t) => {
   work.resolve("完成");
   assert.deepEqual(await result, { kind: "completed", value: "完成" });
 });
+
+test("本地协作退出策略显式省略 timeoutMs 时不启动超时计时且仅通过取消协作退出", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const mode of ["resolve", "reject"] as const) {
+    const gate = new ToolDispatch<string>();
+    const work = deferred<string>();
+    let signal: AbortSignal | undefined;
+    let settled = false;
+    const result = gate.dispatch(
+      (received) => { signal = received; return work.promise; },
+      { executionBoundary: "local", cancellationGuarantee: "cooperative-exit", timeoutMs: undefined },
+    );
+    void result.then(() => { settled = true; });
+    t.mock.timers.tick(100_000);
+    await Promise.resolve();
+    assert.equal(signal?.aborted, false);
+    assert.equal(settled, false);
+
+    gate.cancel();
+    await Promise.resolve();
+    assert.equal(signal?.aborted, true);
+    assert.equal(settled, false);
+
+    if (mode === "resolve") {
+      work.resolve("cooperative-done");
+      assert.deepEqual(await result, { kind: "completed", value: "cooperative-done" });
+    } else {
+      const failure = new Error("cooperative-failed");
+      work.reject(failure);
+      assert.deepEqual(await result, { kind: "failed", error: failure });
+    }
+  }
+});
+
+test("非本地协作退出策略显式省略 timeoutMs 时立即拒绝派发", () => {
+  for (const policy of [
+    { executionBoundary: "local", cancellationGuarantee: "none", timeoutMs: undefined },
+    { executionBoundary: "remote", cancellationGuarantee: "cooperative-exit", timeoutMs: undefined },
+  ] as const) {
+    let called = false;
+    assert.throws(() => new ToolDispatch<string>().dispatch(async () => { called = true; return "unexpected"; }, policy));
+    assert.equal(called, false);
+  }
+});
