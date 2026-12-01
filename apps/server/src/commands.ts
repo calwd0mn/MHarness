@@ -33,6 +33,7 @@ export class SessionCommandController {
     if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) {
       throw new RangeError("分支锚点必须是非负安全整数");
     }
+    if (await this.agents.isSubagent(parentSession)) throw new AgentError("subagent_read_only");
     const sessionId = randomUUID();
     await this.agents.initializeFork({ sessionId, createdAt: Date.now(), parentSession, isSeeded: true }, async () => {
       const events = await this.agents.readForkSource(parentSession);
@@ -44,11 +45,13 @@ export class SessionCommandController {
   }
   /** 首次提交按需加载 Agent；原子落盘受理或重发命中均返回确认，不等待执行结束。 */
   async prompt(request: PromptRequest & { sessionId: string }): Promise<PromptResponse> {
+    if (await this.agents.isSubagent(request.sessionId)) throw new AgentError("subagent_read_only");
     const agent = await this.agents.load(request.sessionId);
     return agent.prompt(request);
   }
   /** 提交已校验的队列操作；冷会话只加载以取得写入权，不触发派发。 */
   async inboxAction(sessionId: string, itemId: string, request: InboxActionRequest): Promise<PromptResponse> {
+    if (await this.agents.isSubagent(sessionId)) throw new AgentError("subagent_read_only");
     const agent = await this.agents.load(sessionId);
     return agent.inboxAction(itemId, request);
   }
@@ -64,6 +67,7 @@ export class SessionCommandController {
     { sessionId, compactionId, args }: CompactRequest & { sessionId: string },
     prepare: () => CommitCompactionSummaryOptions,
   ): Promise<CompactCommandResult> {
+    if (await this.agents.isSubagent(sessionId)) throw new AgentError("subagent_read_only");
     const agent = await this.agents.load(sessionId);
     const { session } = agent;
     if (session.snapshot().events.some(event =>
@@ -108,8 +112,9 @@ export class SessionCommandController {
       return { compactionId, commandId, status: result.outcome };
     });
   }
-  /** 请求取消当前活动；未加载会话返回 session/not-found，不触发加载。 */
+  /** 请求取消当前活动；子会话直接拒绝，普通未加载会话返回 session/not-found 且不触发加载。 */
   async cancel(sessionId: string): Promise<{ accept: true }> {
+    if (await this.agents.isSubagent(sessionId)) throw new AgentError("subagent_read_only");
     const agent = this.agents.get(sessionId);
     if (!agent) throw new AgentError("session/not-found");
     agent.cancel(); return { accept: true };

@@ -68,7 +68,7 @@ export class SqliteSessionDatabase {
 
   /**
    * 打开并验证 WAL SQLite 会话数据库。
-   * 写模式先取实例锁并只读校验架构，确认全新或 v3 后才开启 WAL，绝不修改不兼容旧库。
+   * 写模式先取实例锁并只读校验架构，确认全新或 v4 后才开启 WAL，绝不修改不兼容旧库。
    */
   static async open(
     databasePath: string,
@@ -109,7 +109,7 @@ export class SqliteSessionDatabase {
       rawDb = new DatabaseSync(databasePath);
       rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA foreign_keys = ON;`);
 
-      // 先校验架构，确认是全新空库或合法 v3 后再执行 WAL 与建表，避免污染任何不兼容旧库
+      // 先校验架构，确认是全新空库或合法 v4 后再执行 WAL 与建表，避免污染任何不兼容旧库
       const schemaKind = verifyOrClassifySchema(rawDb);
       const journalRow = rawDb.prepare("PRAGMA journal_mode = WAL").get() as { journal_mode?: unknown } | undefined;
       if (typeof journalRow?.journal_mode !== "string" || journalRow.journal_mode.toLowerCase() !== "wal") {

@@ -108,7 +108,16 @@ export function createModelTurnDriver(
   const maxReadOnlyTimeouts = options.maxReadOnlyTimeouts ?? localConfig.tools.maxReadOnlyTimeouts;
   if (!Number.isSafeInteger(maxReadOnlyTimeouts) || maxReadOnlyTimeouts < 1)
     throw new RangeError("maxReadOnlyTimeouts must be a positive safe integer");
-  const prepareRequest = createRequestPreparer({ ...options, tools: options.tools ?? (options.toolRegistry ? () => options.toolRegistry!.definitions() : undefined) });
+  let lastRawConfig: ModelConfig | undefined;
+  const prepareRequest = createRequestPreparer({
+    ...options,
+    config: () => {
+      const cfg = options.config();
+      lastRawConfig = cfg;
+      return cfg;
+    },
+    tools: options.tools ?? (options.toolRegistry ? () => options.toolRegistry!.definitions() : undefined),
+  });
   const approvals = options.approvalService ?? new ApprovalService(null);
   return async ({
     session,
@@ -157,6 +166,7 @@ export function createModelTurnDriver(
           if (count > 0 && claimSteering) await commitEvent(claimSteering);
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
           const fixed = prepareRequest.snapshot();
+          const stepModelConfig = lastRawConfig;
           if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
           const hookContext: StepHookContext = Object.freeze({
             session, turn, step, signal, header: fixed.header,
@@ -313,7 +323,18 @@ export function createModelTurnDriver(
               const toolCalls = content.filter((part): part is Extract<Content[number], { type: "tool-call" }> => part.type === "tool-call");
               const canDispatch = finish.kind === "tool-calls" && options.toolRegistry && count + 1 < maxSteps && !signal.aborted;
               if (canDispatch) {
-                const batch = await runToolBatch(session, options.toolRegistry!, approvals, { turn, step }, toolCalls, signal, storageFailure, timeoutBudget);
+                const batch = await runToolBatch(
+                  session,
+                  options.toolRegistry!,
+                  approvals,
+                  { turn, step },
+                  toolCalls,
+                  signal,
+                  storageFailure,
+                  timeoutBudget,
+                  undefined,
+                  stepModelConfig,
+                );
                 if (batch.kind === "completed") {
                   if (batch.concludeTurn) turnReason = { kind: "completed" };
                   else continued = true;

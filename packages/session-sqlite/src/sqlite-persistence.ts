@@ -1,4 +1,6 @@
 import {
+  freezeSubagentHeader,
+  isSubagentSessionHeader,
   isValidSessionId,
   ManagedSessionHandle,
   OwnershipConflictError,
@@ -35,6 +37,9 @@ function assertValidSessionId(sessionId: string): void {
 function normalizeHeader(header: SessionHeader, validateParentId = true): SessionHeader {
   assertValidSessionId(header.sessionId);
   sessionPositionSchema.parse(header.createdAt);
+  if (isSubagentSessionHeader(header)) {
+    return freezeSubagentHeader(header);
+  }
   if (header.isSeeded === true) {
     if (validateParentId) {
       assertValidSessionId(header.parentSession);
@@ -238,6 +243,28 @@ export class SqliteSessionPersistence extends SessionPersistence {
     return rows.map((row) => snapshotFromRow(row, row.session_id));
   }
 
+  /**
+   * 按 `parent_session_id` 联合索引查询指定父会话的直接已提交子会话快照。
+   * @param parentSessionId - 直接父会话标识。
+   * @returns 按 `(createdAt ASC, sessionId ASC)` 排序的子会话快照列表。
+   */
+  async listChildren(parentSessionId: string): Promise<readonly SessionPersistenceSnapshot[]> {
+    assertValidSessionId(parentSessionId);
+    const rows = this.#database.reader
+      .prepare(
+        "SELECT session_id, header_json, inherited_count, event_count, commit_epoch FROM mh_sessions WHERE parent_session_id = ? ORDER BY created_at ASC, session_id ASC",
+      )
+      .all(parentSessionId) as unknown as Array<SessionRow & { readonly session_id: string }>;
+    const results: SessionPersistenceSnapshot[] = [];
+    for (const row of rows) {
+      const snapshot = snapshotFromRow(row, row.session_id);
+      if (isSubagentSessionHeader(snapshot.header) && snapshot.header.parentSessionId === parentSessionId) {
+        results.push(snapshot);
+      }
+    }
+    return results;
+  }
+
   async flush(): Promise<void> {
     const activeBoundHandles = [...this.#handles].filter((handle) => handle.isActiveBound);
     const failures: Array<Error & { readonly sessionId: string }> = [];
@@ -353,10 +380,12 @@ export class SqliteSessionPersistence extends SessionPersistence {
         }
 
         db.prepare(
-          "INSERT INTO mh_sessions (session_id, header_json, inherited_count, event_count, commit_epoch) VALUES (?, ?, ?, ?, 1)",
+          "INSERT INTO mh_sessions (session_id, header_json, parent_session_id, created_at, inherited_count, event_count, commit_epoch) VALUES (?, ?, ?, ?, ?, ?, 1)",
         ).run(
           handle.id,
           JSON.stringify(handle.header),
+          isSubagentSessionHeader(handle.header) ? handle.header.parentSessionId : null,
+          handle.header.createdAt,
           handle.inheritedEventCount,
           validated.length,
         );
@@ -417,8 +446,13 @@ export class SqliteSessionPersistence extends SessionPersistence {
 
     this.#database.runWriteTransaction((db) => {
       db.prepare(
-        "INSERT INTO mh_sessions (session_id, header_json, inherited_count, event_count, commit_epoch) VALUES (?, ?, 0, 0, 1)",
-      ).run(handle.id, JSON.stringify(handle.header));
+        "INSERT INTO mh_sessions (session_id, header_json, parent_session_id, created_at, inherited_count, event_count, commit_epoch) VALUES (?, ?, ?, ?, 0, 0, 1)",
+      ).run(
+        handle.id,
+        JSON.stringify(handle.header),
+        isSubagentSessionHeader(handle.header) ? handle.header.parentSessionId : null,
+        handle.header.createdAt,
+      );
     });
 
     handle.markMaterialized();

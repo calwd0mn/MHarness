@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Session } from "@mharness/session/server";
 import { ApprovalCheckpointError, ApprovalService } from "../approval/service.ts";
 import type { ApprovalOutcome } from "../approval/contracts.ts";
+import type { ModelConfig } from "../model/runtime.ts";
 import { ToolDispatch } from "./dispatch.ts";
 import type { DispatchOutcome } from "./dispatch.ts";
 import { prepareToolOperation } from "./operation.ts";
@@ -55,6 +56,7 @@ function isBlockingOutcome(outcome: DispatchOutcome<ToolResult<unknown>>, sideEf
  * @param onStorageFailure - 任意事件或审批提交失败时接收存储原始错误；审批渠道非存储失败不会调用。
  * @param timeoutBudget - 跨批次累计的只读超时预算；省略时仅在本批累计并使用集中默认上限。
  * @param maxParallelToolCalls - 并发池最大同时在途调用数，必须为正安全整数；省略时采用集中默认值。
+ * @param parentModelConfig - 当前步捕获的父会话原始模型配置，供内置委托工具继承。
  * @returns 批次终态及成功调用提出的结束意向；不自行推进模型。
  * @throws `maxParallelToolCalls` 非法时抛出 RangeError；存储提交失败或审批渠道异常时排空在途调用后拒绝并中止后续派发。
  */
@@ -68,6 +70,7 @@ export async function runToolBatch(
   onStorageFailure?: (error: unknown) => void,
   timeoutBudget: ReadOnlyTimeoutBudget = { count: 0, max: localConfig.tools.maxReadOnlyTimeouts },
   maxParallelToolCalls: number = localConfig.tools.maxParallelToolCalls,
+  parentModelConfig?: ModelConfig,
 ): Promise<ToolBatchOutcome> {
   if (!Number.isSafeInteger(maxParallelToolCalls) || maxParallelToolCalls <= 0) {
     throw new RangeError("maxParallelToolCalls 必须为正安全整数");
@@ -163,7 +166,11 @@ export async function runToolBatch(
     let outcome: DispatchOutcome<ToolResult<unknown>>;
     try {
       outcome = await gate.dispatch(
-        (toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId, { session }),
+        (toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId, {
+          session,
+          callId: call.id,
+          ...(parentModelConfig ? { parentModelConfig } : {}),
+        }),
         prepared.call.governance,
       );
     } finally {
@@ -259,7 +266,11 @@ export async function runToolBatch(
         if (stop || signal.aborted || draining) gate.cancel();
         const sideEffect = prepared.call.governance.sideEffect;
         const task = gate.dispatch(
-          (toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId, { session }),
+          (toolSignal) => prepared.call.executeNormalized(toolSignal, prepared.operation.data.operationId, {
+            session,
+            callId: call.id,
+            ...(parentModelConfig ? { parentModelConfig } : {}),
+          }),
           prepared.call.governance,
         ).then((outcome) => {
           activeDispatches.delete(gate);

@@ -110,7 +110,7 @@ runSessionProjectionStoreConformanceSuite("@mharness/session-sqlite", async () =
 });
 
 describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & schema", () => {
-  test("WAL 与 PRAGMA 配置：journal_mode=wal, synchronous=1(NORMAL), foreign_keys=1, user_version=3", async () => {
+  test("WAL 与 PRAGMA 配置：journal_mode=wal, synchronous=1(NORMAL), foreign_keys=1, user_version=4 且含联合索引", async () => {
     await withTempDir(async (dir) => {
       let capturedWriteDb: DatabaseSync | undefined;
       const db = await SqliteSessionDatabase.open(join(dir, "wal.sqlite"), {
@@ -125,12 +125,17 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         const synchronous = capturedWriteDb.prepare("PRAGMA synchronous").get() as { synchronous: number };
         const foreignKeys = capturedWriteDb.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
         const userVersion = capturedWriteDb.prepare("PRAGMA user_version").get() as { user_version: number };
+        const indexRow = capturedWriteDb
+          .prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_mh_sessions_parent_created'")
+          .get() as { name: string; tbl_name: string; sql: string } | undefined;
 
         assert.equal(journalMode.journal_mode.toLowerCase(), "wal");
         assert.equal(synchronous.synchronous, 1);
         assert.equal(foreignKeys.foreign_keys, 1);
         assert.equal(userVersion.user_version, SESSION_SQLITE_SCHEMA_VERSION);
-        assert.equal(SESSION_SQLITE_SCHEMA_VERSION, 3);
+        assert.equal(SESSION_SQLITE_SCHEMA_VERSION, 4);
+        assert.ok(indexRow, "应存在 idx_mh_sessions_parent_created 联合索引");
+        assert.equal(indexRow.tbl_name, "mh_sessions");
       } finally {
         await db.close();
       }
@@ -547,17 +552,50 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         },
       },
       {
-        name: "user_version=3 但表列结构被破坏",
+        name: "user_version=3 完整旧版 v3 数据库",
         expectedVersion: 3,
+        verifyTable: "mh_sessions",
+        setup: (db) => {
+          db.exec(`
+            CREATE TABLE mh_sessions (
+              session_id TEXT PRIMARY KEY NOT NULL,
+              header_json TEXT NOT NULL,
+              inherited_count INTEGER NOT NULL,
+              event_count INTEGER NOT NULL,
+              commit_epoch INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE mh_events (
+              session_id TEXT NOT NULL REFERENCES mh_sessions(session_id) ON DELETE CASCADE,
+              seq INTEGER NOT NULL,
+              event_json TEXT NOT NULL,
+              PRIMARY KEY (session_id, seq)
+            ) STRICT;
+            CREATE TABLE mh_session_projections (
+              session_id TEXT PRIMARY KEY NOT NULL,
+              event_count INTEGER NOT NULL,
+              inherited_count INTEGER NOT NULL,
+              blank INTEGER NOT NULL,
+              last_prompt_at INTEGER
+            ) STRICT;
+            PRAGMA user_version = 3;
+          `);
+          db.prepare(
+            "INSERT INTO mh_sessions (session_id, header_json, inherited_count, event_count, commit_epoch) VALUES (?, ?, 0, 0, 1)",
+          ).run("legacy-3", JSON.stringify({ sessionId: "legacy-3", createdAt: 100 }));
+        },
+      },
+      {
+        name: "user_version=4 但表列结构被破坏",
+        expectedVersion: 4,
         verifyTable: "mh_sessions",
         setup: (db) => {
           db.exec(`
             CREATE TABLE mh_sessions (session_id TEXT PRIMARY KEY, wrong_col TEXT NOT NULL) STRICT;
             CREATE TABLE mh_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL) STRICT;
             CREATE TABLE mh_session_projections (session_id TEXT PRIMARY KEY) STRICT;
-            PRAGMA user_version = 3;
+            PRAGMA user_version = 4;
           `);
-          db.prepare("INSERT INTO mh_sessions (session_id, wrong_col) VALUES (?, ?)").run("corrupt-3", "data");
+          db.prepare("INSERT INTO mh_sessions (session_id, wrong_col) VALUES (?, ?)").run("corrupt-4", "data");
         },
       },
     ];
@@ -575,7 +613,13 @@ describe("@mharness/session-sqlite — WAL, PRAGMAs, locking, transactions & sch
         await assert.rejects(
           SqliteSessionDatabase.open(dbPath),
           IncompatibleSchemaError,
-          `${testCase.name} 应抛出 IncompatibleSchemaError`,
+          `${testCase.name} 读写打开应抛出 IncompatibleSchemaError`,
+        );
+
+        await assert.rejects(
+          SqliteSessionDatabase.open(dbPath, { readOnly: true }),
+          IncompatibleSchemaError,
+          `${testCase.name} 只读打开应抛出 IncompatibleSchemaError`,
         );
 
         // 验证原库未被修改：user_version、journal_mode 与原表行数据均保持原样

@@ -11,6 +11,7 @@ import {
 import { SessionProjectionStore, type SessionProjectionRecord } from "./projection.ts";
 import type { SessionHeader } from "./session.ts";
 import { isValidSessionId } from "./session-id.ts";
+import { freezeSubagentHeader, isSubagentSessionHeader } from "./subagent-header.ts";
 
 interface MemorySessionRecord {
   readonly header: SessionHeader;
@@ -28,6 +29,9 @@ function assertValidSessionId(sessionId: string): void {
 function normalizeHeader(header: SessionHeader): SessionHeader {
   assertValidSessionId(header.sessionId);
   sessionPositionSchema.parse(header.createdAt);
+  if (isSubagentSessionHeader(header)) {
+    return freezeSubagentHeader(header);
+  }
   if (header.isSeeded === true) {
     assertValidSessionId(header.parentSession);
     return Object.freeze({
@@ -178,6 +182,20 @@ export class MemorySessionPersistence extends SessionPersistence {
 
   async list(): Promise<readonly SessionPersistenceSnapshot[]> {
     return Array.from(this.#sessions.values(), (record) => this.#snapshotOf(record));
+  }
+
+  async listChildren(parentSessionId: string): Promise<readonly SessionPersistenceSnapshot[]> {
+    assertValidSessionId(parentSessionId);
+    const children: MemorySessionRecord[] = [];
+    for (const record of this.#sessions.values()) {
+      if (isSubagentSessionHeader(record.header) && record.header.parentSessionId === parentSessionId) {
+        children.push(record);
+      }
+    }
+    children.sort((a, b) =>
+      a.header.createdAt - b.header.createdAt
+      || (a.header.sessionId < b.header.sessionId ? -1 : a.header.sessionId > b.header.sessionId ? 1 : 0));
+    return children.map((record) => this.#snapshotOf(record));
   }
 
   async flush(): Promise<void> {

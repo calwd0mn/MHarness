@@ -33,7 +33,8 @@ export type AgentErrorCode =
   | "inbox/edit-unsupported"
   | "attachment/receipt-invalid"
   | "attachment/limit-exceeded"
-  | "attachment/image-unsupported";
+  | "attachment/image-unsupported"
+  | "subagent_read_only";
 
 /** 单条消息附件数量与图片总字节限额配置。 */
 export interface ReActAgentAttachmentLimits {

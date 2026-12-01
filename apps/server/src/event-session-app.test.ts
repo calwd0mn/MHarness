@@ -638,3 +638,158 @@ test("真实 HTTP 列表包含实时摘要及其版本", async (t) => {
   assert.equal(snapshot.sessions[0].running, true);
   assert.ok(snapshot.sessions[0].updatedAt >= initial.sessions[0].createdAt);
 });
+
+test("子会话顶层目录隐藏且外部写入口 fail-closed 返回 409 subagent_read_only（未加载与已加载均生效），只读与审批入口放行", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "mh-subagent-http-guard-"));
+  const dbPath = join(dir, "events.sqlite");
+
+  const subHeader = {
+    sessionId: "sub-http-1",
+    createdAt: 1_700_000_000_100,
+    kind: "subagent" as const,
+    parentSessionId: "root-http-1",
+    parentCallId: "call-http-1",
+    agentProfile: "explore" as const,
+    title: "只读保护子会话",
+    delegationDepth: 1,
+  };
+
+  // 先写入父会话与子会话到 SQLite，随后关闭以模拟冷子会话
+  const seedDb = await openTestSqlite(dbPath);
+  try {
+    const rw = await seedDb.persistence.create({ sessionId: "root-http-1", createdAt: 1_700_000_000_000 });
+    await rw.flush();
+    await rw.close();
+
+    const sw = await seedDb.persistence.create(subHeader);
+    await sw.append([
+      { type: "turn/start", seq: 0, time: 1_700_000_000_101, data: { turn: 1 } },
+      { type: "turn/end", seq: 1, time: 1_700_000_000_102, data: { turn: 1, reason: { kind: "completed" } } },
+    ]);
+    await sw.close();
+  } finally {
+    await seedDb.close();
+  }
+
+  const app = await createEventSessionApp(dbPath, false, async ({ session, turn }) => {
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await app.ready();
+
+  // 1. 顶层目录隐藏子会话
+  const listRes = await app.inject({ method: "GET", url: "/api/sessions" });
+  assert.equal(listRes.statusCode, 200);
+  const listedIds = (listRes.json() as { sessions: Array<{ sessionId: string }> }).sessions.map((s) => s.sessionId);
+  assert.deepEqual(listedIds, ["root-http-1"]);
+
+  // 2. 未加载子会话的 5 个外部写入口全部 fail-closed 返回 409 subagent_read_only
+  const writeChecks = [
+    await app.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/messages`,
+      payload: { requestId: "req-sub-1", content: [{ type: "text", text: "nope" }] },
+    }),
+    await app.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/inbox/item-1/actions`,
+      payload: { operationId: "op-1", action: "remove" },
+    }),
+    await app.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/compact`,
+      headers: { "content-type": "application/json" },
+      payload: { compactionId: "11111111-1111-4111-8111-111111111111" },
+    }),
+    await app.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/fork`,
+      payload: {},
+    }),
+    await app.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/cancel`,
+    }),
+  ];
+
+  for (const res of writeChecks) {
+    assert.equal(res.statusCode, 409, `期望 409，实际 ${res.statusCode}: ${res.body}`);
+    assert.deepEqual(res.json(), { code: "subagent_read_only" });
+  }
+
+  // 3. 只读观察与导出接口正常放行，且子会话日志未被修改
+  const historyRes = await app.inject({ method: "GET", url: `/api/sessions/${subHeader.sessionId}` });
+  assert.equal(historyRes.statusCode, 200);
+  const parsedHistory = rawSessionHistorySchema.parse(historyRes.json());
+  assert.equal(parsedHistory.records.length, 2);
+
+  const exportRes = await app.inject({ method: "GET", url: `/api/sessions/${subHeader.sessionId}/export` });
+  assert.equal(exportRes.statusCode, 200);
+  assert.ok(exportRes.body.includes(`"kind":"subagent"`));
+
+  const approvalRes = await app.inject({
+    method: "POST",
+    url: `/api/sessions/${subHeader.sessionId}/approvals/missing-approval`,
+    payload: { decision: "approve" },
+  });
+  // 审批路由放行子会话（不存在该 approvalId 时返回既有 404，绝非 409 subagent_read_only）
+  assert.notEqual(approvalRes.statusCode, 409);
+
+  // 4. 直接测试已加载子会话：通过 registerSessionRoutes + AgentManager 验证加载态同样 409 且不触发额外 load
+  const { MemorySessionPersistence } = await import("@mharness/session/server");
+  const { AgentManager } = await import("./agent/manager.ts");
+  const { SessionCommandController } = await import("./commands.ts");
+  const { registerSessionRoutes } = await import("./session/routes.ts");
+  const { SessionDirectory } = await import("./session/directory.ts");
+  const { default: Fastify } = await import("fastify");
+
+  const mem = new MemorySessionPersistence();
+  const h = await mem.create(subHeader);
+  await h.flush();
+  await h.close();
+
+  const agents = new AgentManager(mem, async ({ session, turn }) => {
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+  });
+  const loadedSub = await agents.load(subHeader.sessionId);
+  assert.ok(loadedSub);
+
+  const miniApp = Fastify({ logger: false });
+  const cmds = new SessionCommandController(agents);
+  const miniDir = new SessionDirectory();
+  registerSessionRoutes(miniApp, "/api/sessions", mem, cmds, agents, () => miniDir);
+  t.after(async () => {
+    await miniApp.close();
+    await agents.close();
+    await mem.close();
+  });
+
+  const loadedChecks = [
+    await miniApp.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/messages`,
+      payload: { requestId: "req-loaded", content: [{ type: "text", text: "nope" }] },
+    }),
+    await miniApp.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/inbox/item-1/actions`,
+      payload: { operationId: "op-loaded", action: "remove" },
+    }),
+    await miniApp.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/fork`,
+      payload: {},
+    }),
+    await miniApp.inject({
+      method: "POST",
+      url: `/api/sessions/${subHeader.sessionId}/cancel`,
+    }),
+  ];
+  for (const res of loadedChecks) {
+    assert.equal(res.statusCode, 409, `已加载子会话期望 409，实际 ${res.statusCode}: ${res.body}`);
+    assert.deepEqual(res.json(), { code: "subagent_read_only" });
+  }
+});

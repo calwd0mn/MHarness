@@ -36,19 +36,29 @@ export function defineLocalToolOutput<Args, Value>(definition: {
   return Object.freeze({ schema, [outputValidator]: definition.schema, render: definition.render,
     ...(definition.presentationMeta ? { presentationMeta: definition.presentationMeta } : {}) });
 }
-/** 表示工具作者明确可公开的业务错误；消息、名称和代码不得包含秘密。 */
+/** 表示工具作者明确可公开的业务错误；消息、名称和代码不得包含秘密，可选携带无损展示元数据。 */
 export class HarnessError extends Error {
   readonly code: string;
+  readonly meta?: ToolJson;
   /**
    * 创建可向模型公开的工具业务错误。
    * @param message - 可公开的失败说明。
    * @param name - 稳定的错误名称。
    * @param code - 稳定的错误代码。
+   * @param options - 可选原因与无损 JSON 展示元数据。
    */
-  constructor(message: string, name: string, code: string) {
-    super(message);
+  constructor(
+    message: string,
+    name: string,
+    code: string,
+    options?: { readonly cause?: unknown; readonly meta?: ToolJson },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = name;
     this.code = code;
+    if (options?.meta !== undefined) {
+      this.meta = snapshotToolJson(options.meta);
+    }
   }
 }
 
@@ -87,19 +97,36 @@ function snapshotJson(value: unknown, ancestors: Set<object>): ToolJson {
   }
 }
 
-function failure(message: string, info?: { name: string; code: string }): Extract<ToolResult, { isError: true }> {
-  return { isError: true, error: { message, ...(info ? { info } : {}) }, content: [{ type: "text", text: message }] };
+function failure(
+  message: string,
+  info?: { name: string; code: string },
+  meta?: ToolJson,
+): Extract<ToolResult, { isError: true }> {
+  return {
+    isError: true,
+    error: { message, ...(info ? { info } : {}) },
+    content: [{ type: "text", text: message }],
+    ...(meta !== undefined ? { meta } : {}),
+  };
 }
 
 /**
  * 将工具正文抛出的异常转换为模型可见失败；普通异常不公开原始消息。
+ * `HarnessError` 携带可无损表示为 JSON 的 `meta` 时，附带其不可变快照。
  * @param error - 工具正文抛出的值；只有 HarnessError 被视为可公开的业务错误。
  * @returns 不含成功值和结束意向的失败结果。
  */
 export function normalizeToolError(error: unknown): Extract<ToolResult, { isError: true }> {
-  return error instanceof HarnessError
-    ? failure(error.message, { name: error.name, code: error.code })
-    : failure("工具执行失败。");
+  if (!(error instanceof HarnessError)) return failure("工具执行失败。");
+  let meta: ToolJson | undefined;
+  if (error.meta !== undefined) {
+    try {
+      meta = snapshotToolJson(error.meta);
+    } catch {
+      meta = undefined;
+    }
+  }
+  return failure(error.message, { name: error.name, code: error.code }, meta);
 }
 
 /**

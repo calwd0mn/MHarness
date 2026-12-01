@@ -11,6 +11,7 @@ import { healthPath, healthResponseSchema } from "../../../config/health.ts";
 import { localConfig } from "../../../config/local.ts";
 import { AgentManager } from "./agent/manager.ts";
 import { createModelTurnDriver, type StepHookContext } from "./agent/model-turn.ts";
+import { createDelegateTaskTool, DELEGATE_TASK_TOOL_NAME } from "./agent/subagent.ts";
 import { runPreStepPressure } from "./agent/pre-step-pressure.ts";
 import { recoverContextOverflow } from "./agent/context-overflow-recovery.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -243,6 +244,15 @@ export async function createEventSessionApp(
       attachmentReceipts,
       resolveInputModalities,
     });
+    if (!toolRegistry.governance(DELEGATE_TASK_TOOL_NAME)) {
+      toolRegistry.register(createDelegateTaskTool({
+        agents,
+        runtime,
+        toolRegistry,
+        approvalService,
+        fallbackConfig: () => configuredModel(modelsConfig),
+      }));
+    }
     let directory = new SessionDirectory();
     agents.onLoaded((agent) => directory.observeAgent(agent));
     agents.onSessionCreated((session) => directory.register(session));

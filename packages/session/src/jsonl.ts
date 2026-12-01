@@ -7,6 +7,7 @@ import { isValidSessionId } from "./session-id.ts";
 const DEFAULT_EXPORT_BATCH_SIZE = 500;
 
 const validSessionIdSchema = z.string().refine(isValidSessionId, "无效的会话标识");
+const nonEmptyTextSchema = z.string().refine((value) => value.trim().length > 0, "字段不能为空");
 
 const sessionHeaderSchema = z.union([
   z.strictObject({
@@ -19,6 +20,17 @@ const sessionHeaderSchema = z.union([
     createdAt: sessionPositionSchema,
     isSeeded: z.literal(true),
     parentSession: validSessionIdSchema,
+  }),
+  z.strictObject({
+    sessionId: validSessionIdSchema,
+    createdAt: sessionPositionSchema,
+    kind: z.literal("subagent"),
+    parentSessionId: validSessionIdSchema,
+    parentCallId: nonEmptyTextSchema,
+    agentProfile: z.union([z.literal("explore"), z.literal("general")]),
+    title: nonEmptyTextSchema,
+    delegationDepth: z.number().int().min(1).refine(Number.isSafeInteger, "delegationDepth 必须为安全整数"),
+    isSeeded: z.literal(false).optional(),
   }),
 ]);
 

@@ -544,3 +544,45 @@ test("exportSessionJsonlLines 在首次 yield 前校验非法 batchSize 与 tota
 
   await readHandle.close();
 });
+
+test("子会话头 JSONL 无损导出与解析往返，非法子会话头 JSONL 拒绝导入", async () => {
+  const subagentHeader = {
+    sessionId: "sub-jsonl-1",
+    createdAt: 10_000,
+    kind: "subagent",
+    parentSessionId: "parent-jsonl-1",
+    parentCallId: "call-jsonl-1",
+    agentProfile: "explore",
+    title: "检查 JSONL 子会话往返",
+    delegationDepth: 1,
+  } as SessionHeader;
+
+  const session = new Session(subagentHeader);
+  session.append({ type: "turn/start", time: 10_001, data: { turn: 1 } });
+  session.append({ type: "turn/end", time: 10_002, data: { turn: 1, reason: { kind: "completed" } } });
+
+  const source = new MemorySessionPersistence();
+  const w = await source.create(subagentHeader);
+  await w.append(session.snapshot().events);
+  await w.close();
+
+  const readHandle = await source.open(subagentHeader.sessionId, "read");
+  assert.ok(readHandle);
+  const jsonl = await exportSessionJsonl(readHandle);
+  await readHandle.close();
+
+  const target = new MemorySessionPersistence();
+  const imported = await importSessionJsonl(target, jsonl);
+  assert.deepEqual(imported.header, subagentHeader);
+  assert.equal(imported.inheritedEventCount, 0);
+  assert.equal(imported.eventCount, 2);
+
+  // 非法子会话头（delegationDepth = 0）必须拒绝解析
+  const badSubagentJsonl = `${JSON.stringify({
+    type: "session/header",
+    version: 1,
+    header: { ...subagentHeader, delegationDepth: 0 },
+    inheritedEventCount: 0,
+  })}\n`;
+  await assert.rejects(parseSessionJsonl(badSubagentJsonl));
+});

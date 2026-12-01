@@ -17,6 +17,7 @@ import {
 import {
   createPersistedSession,
   exportSessionJsonlLines,
+  isSubagentSessionHeader,
   readPersistedSessionHistory,
   type SessionHeader,
   type SessionPersistence,
@@ -25,6 +26,7 @@ import {
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
+import { z } from "zod";
 import type { AgentManager } from "../agent/manager.ts";
 import { AgentError } from "../agent/react-agent.ts";
 import type { SessionCommandController } from "../commands.ts";
@@ -34,6 +36,9 @@ import { SessionDirectory } from "./directory.ts";
 
 const jsonMediaType = /^[\t ]*application\/json[\t ]*(?:;[\t ]*(?:[!#$%&'*+.^_`|~\w-]+=(?:[!#$%&'*+.^_`|~\w-]+|"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*")[\t ]*)?)*$/i;
 const emptyProjectionStore: Pick<SessionProjectionStore, "list"> = { list: async () => new Map() };
+const forkRequestSchema = z.strictObject({
+  atSeq: z.number().int().min(0).refine(Number.isSafeInteger, "分支锚点必须是非负安全整数").optional(),
+});
 
 /** 压缩命令由调用方持有；冲突表示该标识已被使用且本次未受理。 */
 export interface CompactCommands {
@@ -62,7 +67,7 @@ export function registerSessionRoutes(
   app: FastifyInstance,
   path: string,
   persistence: SessionPersistence,
-  commands: Pick<SessionCommandController, "prompt" | "cancel"> & Partial<Pick<SessionCommandController, "inboxAction">> & CompactCommands,
+  commands: Pick<SessionCommandController, "prompt" | "cancel"> & Partial<Pick<SessionCommandController, "inboxAction" | "fork">> & CompactCommands,
   agents: Pick<AgentManager, "get" | "onLoaded"> & Partial<Pick<AgentManager, "publishCreatedEmptySession">>,
   directoryProvider: () => SessionDirectory,
   options?: RegisterSessionRoutesOptions,
@@ -73,6 +78,12 @@ export function registerSessionRoutes(
   const coldFollowCache = options?.coldFollowCache ?? new ColdFollowCache();
   const publishCreatedEmptySession = options?.publishCreatedEmptySession
     ?? (agents.publishCreatedEmptySession ? (header: SessionHeader) => agents.publishCreatedEmptySession!(header) : undefined);
+  const isSubagentTarget = async (sessionId: string): Promise<boolean> => {
+    const loaded = agents.get(sessionId);
+    if (loaded) return isSubagentSessionHeader(loaded.session.header);
+    const stat = await persistence.stat(sessionId);
+    return stat !== undefined && isSubagentSessionHeader(stat.header);
+  };
   const single = `${path}/:sessionId`;
   const connections = new Set<() => void>();
   app.addHook("preClose", async () => {
@@ -111,6 +122,7 @@ export function registerSessionRoutes(
     const body = promptRequestSchema.safeParse(request.body);
     if (!params.success || !body.success) return reply.code(400).send({ code: "invalid_request" });
     try {
+      if (await isSubagentTarget(params.data.sessionId)) return reply.code(409).send({ code: "subagent_read_only" });
       const result = await commands.prompt({ ...params.data, ...body.data });
       return reply.code(202).send(promptResponseSchema.parse(result));
     } catch (error: unknown) {
@@ -119,7 +131,7 @@ export function registerSessionRoutes(
         return reply.code(500).send({ code: "prompt_internal_error" });
       }
       if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
-      if (error.code === "agent_busy") return reply.code(409).send({ code: error.code });
+      if (error.code === "agent_busy" || error.code === "subagent_read_only") return reply.code(409).send({ code: error.code });
       if (
         error.code === "attachment/receipt-invalid" ||
         error.code === "attachment/limit-exceeded" ||
@@ -135,13 +147,15 @@ export function registerSessionRoutes(
     const params = sessionParamsSchema.extend({ itemId: sessionParamsSchema.shape.sessionId }).safeParse(request.params);
     const body = inboxActionRequestSchema.safeParse(request.body);
     if (!params.success || !body.success) return reply.code(400).send({ code: "invalid_request" });
-    if (!commands.inboxAction) return reply.code(503).send({ code: "inbox_unavailable" });
     try {
+      if (await isSubagentTarget(params.data.sessionId)) return reply.code(409).send({ code: "subagent_read_only" });
+      if (!commands.inboxAction) return reply.code(503).send({ code: "inbox_unavailable" });
       return reply.code(202).send(promptResponseSchema.parse(await commands.inboxAction(params.data.sessionId, params.data.itemId, body.data)));
     } catch (error: unknown) {
       if (!(error instanceof AgentError)) return reply.code(500).send({ code: "inbox_internal_error" });
       if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
       if (
+        error.code === "subagent_read_only" ||
         error.code === "inbox/item-unavailable" ||
         error.code === "inbox/steer-unavailable" ||
         error.code === "inbox/edit-unsupported"
@@ -172,8 +186,9 @@ export function registerSessionRoutes(
     const params = sessionParamsSchema.safeParse(request.params);
     const body = compactRequestSchema.safeParse(request.body);
     if (!params.success || !body.success) return reply.code(400).send({ commandId: null, result: { kind: "error", text: "压缩请求无效" } });
-    if (!commands.compact) return reply.code(503).send({ code: "compaction_unavailable" });
     try {
+      if (await isSubagentTarget(params.data.sessionId)) return reply.code(409).send({ code: "subagent_read_only" });
+      if (!commands.compact) return reply.code(503).send({ code: "compaction_unavailable" });
       const result = await commands.compact({ ...params.data, ...body.data });
       const rejection = compactErrorSchema.safeParse(result);
       if (rejection.success && rejection.data.code === "compaction_id_conflict") return reply.code(409).send(rejection.data);
@@ -185,9 +200,34 @@ export function registerSessionRoutes(
     } catch (error: unknown) {
       if (!(error instanceof AgentError)) return reply.code(500).send({ code: "compaction_internal_error" });
       if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
-      if (error.code === "agent_busy") return reply.code(409).send({ code: error.code });
+      if (error.code === "agent_busy" || error.code === "subagent_read_only") return reply.code(409).send({ code: error.code });
       if (error.code === "agent_closed") return reply.code(503).send({ code: error.code });
       return reply.code(500).send({ code: "compaction_internal_error" });
+    }
+  });
+
+  app.post(`${single}/fork`, async (request, reply) => {
+    const params = sessionParamsSchema.safeParse(request.params);
+    const body = forkRequestSchema.safeParse(request.body === undefined ? {} : request.body);
+    if (!params.success || !body.success) return reply.code(400).send({ code: "invalid_request" });
+    try {
+      if (await isSubagentTarget(params.data.sessionId)) return reply.code(409).send({ code: "subagent_read_only" });
+      if (!commands.fork) return reply.code(503).send({ code: "fork_unavailable" });
+      const result = await commands.fork({
+        sessionId: params.data.sessionId,
+        ...(body.data.atSeq !== undefined ? { atSeq: body.data.atSeq } : {}),
+      });
+      return reply.code(201).send(createSessionResponseSchema.parse(result));
+    } catch (error: unknown) {
+      if (!(error instanceof AgentError)) {
+        request.log.error({ err: error }, "分支创建失败");
+        return reply.code(500).send({ code: "fork_internal_error" });
+      }
+      if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
+      if (error.code === "subagent_read_only" || error.code === "session/fork-unavailable") {
+        return reply.code(409).send({ code: error.code });
+      }
+      return reply.code(503).send({ code: error.code });
     }
   });
 
@@ -195,10 +235,12 @@ export function registerSessionRoutes(
     const params = sessionParamsSchema.safeParse(request.params);
     if (!params.success) return reply.code(400).send({ code: "invalid_request" });
     try {
+      if (await isSubagentTarget(params.data.sessionId)) return reply.code(409).send({ code: "subagent_read_only" });
       return reply.code(202).send(await commands.cancel(params.data.sessionId));
     } catch (error: unknown) {
-      if (error instanceof AgentError && error.code === "session/not-found") {
-        return reply.code(404).send({ code: error.code });
+      if (error instanceof AgentError) {
+        if (error.code === "session/not-found") return reply.code(404).send({ code: error.code });
+        if (error.code === "subagent_read_only") return reply.code(409).send({ code: error.code });
       }
       throw error;
     }

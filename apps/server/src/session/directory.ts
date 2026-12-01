@@ -1,6 +1,7 @@
 import { sessionSummarySchema, type SessionDirectorySnapshot, type SessionSummary, type SessionDirectoryFrame } from "@mharness/session/contracts";
 import {
   isOwnInboxEnqueue,
+  isSubagentSessionHeader,
   Session,
   type SessionPersistence,
   type SessionPersistenceSnapshot,
@@ -110,7 +111,10 @@ export class SessionDirectory implements SessionDirectorySubscription {
   #confirmations = 0;
   /** @param initial - 已提交会话的完整日志快照。 */
   constructor(initial: readonly Session[] = []) {
-    for (const session of initial) this.#sessions.set(session.header.sessionId, summarize(session));
+    for (const session of initial) {
+      if (isSubagentSessionHeader(session.header)) continue;
+      this.#sessions.set(session.header.sessionId, summarize(session));
+    }
   }
   /**
    * 从已提交清单和独立目录投影存储建立初始投影，不读取事件正文。
@@ -126,6 +130,7 @@ export class SessionDirectory implements SessionDirectorySubscription {
     const records = await persistence.list();
     const projections = await readProjections(projectionStore);
     for (const item of records) {
+      if (isSubagentSessionHeader(item.header)) continue;
       directory.#sessions.set(item.header.sessionId, summarizeCold(item, projections.get(item.header.sessionId)));
     }
     return directory;
@@ -175,6 +180,7 @@ export class SessionDirectory implements SessionDirectorySubscription {
    * @param agent - 已完成加载且尚未受理新任务的 Agent。
    */
   observeAgent(agent: ReActAgent): void {
+    if (isSubagentSessionHeader(agent.session.header)) return;
     const id = agent.session.header.sessionId;
     let baseline = { ...summarize(agent.session), running: agent.state === "running" };
     this.#live.set(id, { header: agent.session.header, inheritedEventCount: agent.session.inheritedEventCount, summary: baseline, revision: this.#revision, fieldRevision: 0, fieldSeq: -1 });
@@ -235,6 +241,7 @@ export class SessionDirectory implements SessionDirectorySubscription {
       projections = await readProjections(projectionStore);
       if (before !== this.#confirmations) continue;
       const offlineChanged = records.some(record => {
+        if (isSubagentSessionHeader(record.header)) return false;
         const live = this.#live.get(record.header.sessionId);
         return live !== undefined && live.revision > readRevision && !getOnline(record.header.sessionId);
       });
@@ -243,6 +250,7 @@ export class SessionDirectory implements SessionDirectorySubscription {
     }
     const summaries = new Map<string, SessionSummary>();
     for (const record of records) {
+      if (isSubagentSessionHeader(record.header)) continue;
       const online = getOnline(record.header.sessionId);
       const a = record.header;
       const b = online?.session.header;
@@ -268,6 +276,7 @@ export class SessionDirectory implements SessionDirectorySubscription {
    * @returns 新增目录项时为 true，已有同 ID 条目时为 false。
    */
   register(session: Session): boolean {
+    if (isSubagentSessionHeader(session.header)) return false;
     const summary = summarize(session);
     if (this.#sessions.has(summary.sessionId)) return false;
     this.#sessions.set(summary.sessionId, summary);

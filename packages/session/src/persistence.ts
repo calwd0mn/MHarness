@@ -124,6 +124,15 @@ export abstract class SessionPersistence {
   abstract list(): Promise<readonly SessionPersistenceSnapshot[]>;
 
   /**
+   * 按父会话标识查询其直接派生的已提交子会话元数据，按 `(createdAt ASC, sessionId ASC)` 排序。
+   * 仅返回 `kind === "subagent"` 且 `parentSessionId` 匹配的已提交会话，不包含普通根会话、分支会话及准备中的子会话。
+   * @param parentSessionId - 直接父会话标识。
+   * @returns 匹配的直接子会话元数据快照数组。
+   * @throws `parentSessionId` 无效时拒绝。
+   */
+  abstract listChildren(parentSessionId: string): Promise<readonly SessionPersistenceSnapshot[]>;
+
+  /**
    * 捕获调用时的活跃已绑定写句柄，逐个等待在途提交完成并执行持久性屏障，不提交准备中的句柄。
    * 单个句柄失败后继续处理其余句柄，最终以 AggregateError 汇总失败；每项保留会话标识和原错误。
    * @returns 所有选定句柄成功完成后兑现。

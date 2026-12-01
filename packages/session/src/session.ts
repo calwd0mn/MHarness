@@ -10,6 +10,11 @@ import { indexSurfaceToolGroups, isCompleteSurfaceToolRange } from "./surface-to
 import { SessionToolCalls } from "./tool-calls.ts";
 import { projectListMetadata } from "./list-metadata.ts";
 import { SessionInbox, type SessionInboxView } from "./inbox.ts";
+import {
+  freezeSubagentHeader,
+  isSubagentSessionHeader,
+  type SubagentSessionHeader,
+} from "./subagent-header.ts";
 
 /** 会话事件中被引用的附件元数据条目（区分图片与通用文件）。 */
 export type ReferencedAttachment =
@@ -60,14 +65,16 @@ export function collectReferencedAttachmentIds(events: readonly SessionEvent[]):
   return new Set(collectReferencedAttachments(events).keys());
 }
 
-/** 独立于事件日志的元数据。分支记录直接父会话，创建时间使用 Unix 毫秒。 */
-export type SessionHeader = Readonly<{
-  sessionId: string;
-  createdAt: number;
-}> & (
-  | { readonly isSeeded?: false; readonly parentSession?: never }
-  | { readonly isSeeded: true; readonly parentSession: string }
-);
+/** 独立于事件日志的元数据。分支记录直接父会话，子会话记录委托身份与深度，创建时间使用 Unix 毫秒。 */
+export type SessionHeader =
+  | (Readonly<{
+    sessionId: string;
+    createdAt: number;
+  }> & (
+    | { readonly kind?: undefined; readonly isSeeded?: false; readonly parentSession?: never }
+    | { readonly kind?: undefined; readonly isSeeded: true; readonly parentSession: string }
+  ))
+  | SubagentSessionHeader;
 
 /** 分支复制已选好的完整前缀，恢复接收持久化原始值并保留既有继承标记。 */
 export type SessionSeed =
@@ -191,9 +198,11 @@ export class Session {
       throw new TypeError("会话标识和分支的父会话标识必须存在");
     }
     const { seed, reportError = reportListenerError } = options;
-    this.header = Object.freeze(header.isSeeded === true
-      ? { sessionId, createdAt, isSeeded: true, parentSession: header.parentSession }
-      : { sessionId, createdAt, ...(header.isSeeded === false ? { isSeeded: false as const } : {}) });
+    this.header = isSubagentSessionHeader(header)
+      ? freezeSubagentHeader(header)
+      : Object.freeze(header.isSeeded === true
+        ? { sessionId, createdAt, isSeeded: true, parentSession: header.parentSession }
+        : { sessionId, createdAt, ...(header.isSeeded === false ? { isSeeded: false as const } : {}) });
     this.#notifications = { "session/event": new Notifications<SessionEvent>(reportError) };
     this.inheritedEventCount = seed?.kind === "fork" ? seed.events.length : seed?.inheritedEventCount ?? 0;
     sessionPositionSchema.parse(this.inheritedEventCount);

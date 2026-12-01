@@ -37,5 +37,12 @@ export { selectForkCut } from "./fork.ts";
 export { isValidSessionId } from "./session-id.ts";
 export { sessionPositionSchema, snapshotSessionEvent, snapshotSessionJson } from "./events.ts";
 export type { SessionCommitBatchOptions, SessionCommitter, SessionHeader, SurfaceNode } from "./session.ts";
+export {
+  assertValidSubagentHeader,
+  freezeSubagentHeader,
+  isSubagentProfile,
+  isSubagentSessionHeader,
+} from "./subagent-header.ts";
+export type { SubagentProfile, SubagentSessionHeader } from "./subagent-header.ts";
 export type { SessionAppendInput, SessionEvent } from "./events.ts";
 export { fitSurfaceToolPrefix, indexSurfaceToolGroups, isCompleteSurfaceToolRange } from "./surface-tool-pairs.ts";

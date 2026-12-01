@@ -59,3 +59,5 @@ export { approvalDecisionRequestSchema, approvalDecisionSchema } from "./approva
 export type { ApprovalReply, ApprovalOutcome } from "./approval.ts";
 export { inboxActionRequestSchema } from "./inbox.ts";
 export type { InboxActionRequest } from "./inbox.ts";
+export { isSubagentProfile, isSubagentSessionHeader } from "../subagent-header.ts";
+export type { SubagentProfile, SubagentSessionHeader } from "../subagent-header.ts";

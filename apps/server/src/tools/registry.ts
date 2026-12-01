@@ -1,5 +1,6 @@
 import type { Session } from "@mharness/session/server";
 import { localConfig } from "../../../../config/local.ts";
+import type { ModelConfig } from "../model/runtime.ts";
 import { STOP_OBSERVING_TOOL_RESULT } from "./dispatch.ts";
 import { z } from "zod";
 import { toToolJsonSchema } from "./schema.ts";
@@ -16,9 +17,11 @@ export interface ToolGovernance {
   /** 等待时间以毫秒计，必须大于 0 且不超过 2_147_483_647；显式省略时为 undefined。 */
   readonly timeoutMs?: number;
 }
-/** 本地工具执行时的只读会话上下文（供内置只读工具校验会话作用域权限）。 */
+/** 本地工具执行时的只读会话上下文（供内置工具校验会话作用域、调用关联及继承模型配置）。 */
 export type ToolExecutionContext = Readonly<{
   readonly session?: Session;
+  readonly callId?: string;
+  readonly parentModelConfig?: ModelConfig;
 }>;
 
 type GovernanceOptions = Partial<Omit<ToolGovernance, "executionBoundary">>;
@@ -165,6 +168,18 @@ export class ToolRegistry {
   governance(name: string): ToolGovernance | undefined { return this.policies.get(name); }
   /** 返回已注册工具的模型可见定义副本。 */
   definitions(): ToolDefinition[] { return [...this.local.values()].map((tool) => structuredClone(tool.definition)); }
+  /**
+   * 按谓词派生新的独立工具注册表，仅包含满足条件的已注册本地工具，不修改原注册表。
+   * @param predicate - 判断工具是否保留的纯函数。
+   * @returns 仅注册匹配工具的新 `ToolRegistry`。
+   */
+  filter(predicate: (tool: RegisteredTool) => boolean): ToolRegistry {
+    const next = new ToolRegistry();
+    for (const tool of this.local.values()) {
+      if (predicate(tool)) next.register(tool);
+    }
+    return next;
+  }
   /**
    * 解析完整 arguments 并校验，不请求审批或执行正文。
    * 非有限数字和负零无法无损持久化，按输入校验失败处理。

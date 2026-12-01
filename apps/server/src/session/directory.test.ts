@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  MemorySessionPersistence,
   MemorySessionProjectionStore,
   Session,
   type SessionPersistence,
   type SessionPersistenceSnapshot,
   type SessionProjectionRecord,
   type SessionProjectionStore,
+  type SubagentSessionHeader,
 } from "@mharness/session/server";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { sessionDirectoryFrameSchema, sessionDirectorySnapshotSchema } from "@mharness/session/contracts";
+import { ReActAgent } from "../agent/react-agent.ts";
 import { openTestSqlite } from "../test-support/sqlite.ts";
 import { SessionDirectory } from "./directory.ts";
 
@@ -248,4 +251,71 @@ test("业务监听参数类型随事件收窄", () => {
     // @ts-expect-error 未定义的事件不可订阅。
     directory.on("api-session/unknown", () => {});
   }
+});
+
+test("SessionDirectory 全部 5 个入口均忽略 kind=subagent 子会话且不广播任何目录事件", async () => {
+  const rootHeader = { sessionId: "root-dir-1", createdAt: 100 };
+  const subHeader: SubagentSessionHeader = {
+    sessionId: "sub-dir-1",
+    createdAt: 200,
+    kind: "subagent",
+    parentSessionId: rootHeader.sessionId,
+    parentCallId: "call-dir-1",
+    agentProfile: "explore",
+    title: "子会话不应出现在目录中",
+    delegationDepth: 1,
+  };
+
+  // 1. constructor 过滤
+  const rootSession = new Session(rootHeader);
+  const subSession = new Session(subHeader);
+  const fromCtor = new SessionDirectory([rootSession, subSession]);
+  assert.deepEqual(fromCtor.snapshot().sessions.map((s) => s.sessionId), [rootHeader.sessionId]);
+
+  // 2. register 过滤且不广播
+  const directory = new SessionDirectory();
+  const observedFrames: unknown[] = [];
+  directory.onObservation((frame) => observedFrames.push(frame));
+  assert.equal(directory.register(subSession), false);
+  assert.deepEqual(directory.snapshot().sessions, []);
+  assert.equal(directory.snapshot().revision, 0);
+  assert.deepEqual(observedFrames, []);
+
+  // 3. restore 过滤
+  const persistence = new MemorySessionPersistence();
+  const projections = new MemorySessionProjectionStore();
+  const whRoot = await persistence.create(rootHeader);
+  await whRoot.flush();
+  await whRoot.close();
+  const whSub = await persistence.create(subHeader);
+  await whSub.flush();
+  await whSub.close();
+
+  const restored = await SessionDirectory.restore(persistence, projections);
+  assert.deepEqual(restored.snapshot().sessions.map((s) => s.sessionId), [rootHeader.sessionId]);
+
+  // 4. query 过滤
+  const queried = await restored.query(persistence, projections, () => undefined);
+  assert.deepEqual(queried.sessions.map((s) => s.sessionId), [rootHeader.sessionId]);
+
+  // 5. observeAgent 过滤且不广播 status/updated/activity/error
+  const liveSubHandle = await persistence.open(subHeader.sessionId, "write");
+  assert.ok(liveSubHandle);
+  const liveSubSession = new Session(subHeader);
+  liveSubHandle.bind(liveSubSession);
+  const subAgent = new ReActAgent(liveSubSession, async ({ session, turn }) => {
+    await session.commit({ type: "turn/end", data: { turn, reason: { kind: "completed" } } });
+  }, liveSubHandle);
+
+  const liveFrames: unknown[] = [];
+  restored.onObservation((frame) => liveFrames.push(frame));
+  restored.observeAgent(subAgent);
+
+  await subAgent.prompt({ requestId: "sub-req-1", content: [{ type: "text", text: "run sub" }] });
+  await subAgent.waitForIdle();
+  await subAgent.stop();
+  await liveSubHandle.close();
+
+  assert.deepEqual(liveFrames, []);
+  assert.deepEqual(restored.snapshot().sessions.map((s) => s.sessionId), [rootHeader.sessionId]);
 });

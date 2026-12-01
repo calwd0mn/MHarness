@@ -329,5 +329,165 @@ export function runSessionPersistenceConformanceSuite(
         assert.equal((await persistence.stat(header.sessionId))?.header.createdAt, 700);
       });
     });
+
+    test("子会话元数据完整持久化且 listChildren 按 (createdAt ASC, sessionId ASC) 仅返回指定父会话直接子会话", async () => {
+      await withPersistence(createPersistence, async (persistence) => {
+        const rootHeader: SessionHeader = { sessionId: "conf-root", createdAt: 100 };
+        const rootHandle = await persistence.create(rootHeader);
+        await rootHandle.flush();
+        await rootHandle.close();
+
+        const otherRootHeader: SessionHeader = { sessionId: "conf-other-root", createdAt: 105 };
+        const otherRootHandle = await persistence.create(otherRootHeader);
+        await otherRootHandle.flush();
+        await otherRootHandle.close();
+
+        // fork 会话不应出现在 listChildren 中
+        const parentForFork = new Session(rootHeader);
+        parentForFork.append(turnStart(1, 101));
+        const forkHeader: SessionHeader = {
+          sessionId: "conf-fork",
+          createdAt: 110,
+          isSeeded: true,
+          parentSession: rootHeader.sessionId,
+        };
+        const forked = new Session(forkHeader, {
+          seed: { kind: "fork", events: parentForFork.snapshot().events },
+        });
+        const forkHandle = await persistence.create(forkHeader, {
+          inheritedEventCount: forked.inheritedEventCount,
+        });
+        await forkHandle.append(forked.snapshot().events);
+        await forkHandle.close();
+
+        // 同一父会话下构造 3 个子会话（含相同 createdAt 验证按 sessionId ASC 二级排序）
+        const childB = {
+          sessionId: "sub-b",
+          createdAt: 200,
+          kind: "subagent",
+          parentSessionId: rootHeader.sessionId,
+          parentCallId: "call-b",
+          agentProfile: "explore",
+          title: "探索仓库结构",
+          delegationDepth: 1,
+        } as SessionHeader;
+        const childA = {
+          sessionId: "sub-a",
+          createdAt: 200,
+          kind: "subagent",
+          parentSessionId: rootHeader.sessionId,
+          parentCallId: "call-a",
+          agentProfile: "general",
+          title: "分析构建脚本",
+          delegationDepth: 1,
+        } as SessionHeader;
+        const childEarly = {
+          sessionId: "sub-early",
+          createdAt: 150,
+          kind: "subagent",
+          parentSessionId: rootHeader.sessionId,
+          parentCallId: "call-early",
+          agentProfile: "explore",
+          title: "早期检查",
+          delegationDepth: 1,
+        } as SessionHeader;
+        const otherChild = {
+          sessionId: "sub-other",
+          createdAt: 120,
+          kind: "subagent",
+          parentSessionId: otherRootHeader.sessionId,
+          parentCallId: "call-other",
+          agentProfile: "explore",
+          title: "其他父会话子任务",
+          delegationDepth: 1,
+        } as SessionHeader;
+        const uncommittedChild = {
+          sessionId: "sub-pending",
+          createdAt: 130,
+          kind: "subagent",
+          parentSessionId: rootHeader.sessionId,
+          parentCallId: "call-pending",
+          agentProfile: "explore",
+          title: "未提交子任务",
+          delegationDepth: 1,
+        } as SessionHeader;
+
+        for (const h of [childB, childA, childEarly, otherChild]) {
+          const wh = await persistence.create(h);
+          await wh.flush();
+          await wh.close();
+        }
+        const pendingHandle = await persistence.create(uncommittedChild);
+
+        try {
+          const readHandle = await persistence.open(childB.sessionId, "read");
+          assert.ok(readHandle);
+          assert.deepEqual(readHandle.header, childB);
+          await readHandle.close();
+
+          const statSnap = await persistence.stat(childB.sessionId);
+          assert.ok(statSnap);
+          assert.deepEqual(statSnap.header, childB);
+
+          const all = await persistence.list();
+          const listedChildB = all.find((snap) => snap.header.sessionId === childB.sessionId);
+          assert.ok(listedChildB);
+          assert.deepEqual(listedChildB.header, childB);
+
+          const children = await persistence.listChildren(rootHeader.sessionId);
+          assert.deepEqual(
+            children.map((snap) => snap.header.sessionId),
+            ["sub-early", "sub-a", "sub-b"],
+          );
+          assert.deepEqual(children.map((snap) => snap.header), [childEarly, childA, childB]);
+
+          const otherChildren = await persistence.listChildren(otherRootHeader.sessionId);
+          assert.deepEqual(otherChildren.map((snap) => snap.header.sessionId), ["sub-other"]);
+          assert.deepEqual(await persistence.listChildren("missing-parent"), []);
+
+          for (const badId of ["", "bad\0id", "bad\uD800id"]) {
+            await assert.rejects(persistence.listChildren(badId));
+          }
+        } finally {
+          await pendingHandle.close();
+        }
+      });
+    });
+
+    test("非法子会话头在 create 时被拒绝", async () => {
+      await withPersistence(createPersistence, async (persistence) => {
+        const base = {
+          sessionId: "sub-invalid",
+          createdAt: 300,
+          kind: "subagent" as const,
+          parentSessionId: "parent-1",
+          parentCallId: "call-1",
+          agentProfile: "explore" as const,
+          title: "合法标题",
+          delegationDepth: 1,
+        };
+
+        const invalidHeaders: unknown[] = [
+          { ...base, title: "" },
+          { ...base, title: "   " },
+          { ...base, parentCallId: "" },
+          { ...base, parentCallId: "   " },
+          { ...base, agentProfile: "unknown-profile" },
+          { ...base, delegationDepth: 0 },
+          { ...base, delegationDepth: -1 },
+          { ...base, delegationDepth: 1.5 },
+          { ...base, parentSessionId: "" },
+          { ...base, parentSessionId: "bad\0parent" },
+          { ...base, isSeeded: true, parentSession: "parent-1" },
+        ];
+
+        for (const candidate of invalidHeaders) {
+          await assert.rejects(
+            persistence.create(candidate as SessionHeader),
+            `非法子会话头应当被拒绝: ${JSON.stringify(candidate)}`,
+          );
+        }
+      });
+    });
   });
 }
