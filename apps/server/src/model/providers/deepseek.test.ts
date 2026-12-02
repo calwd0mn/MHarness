@@ -284,20 +284,33 @@ test("真实空推理块与缺省推理均发送空串但只为空块计费", as
   assert.deepEqual(costs, [4, 8]);
 });
 
-test("DeepSeek Adapter 声明纯文本模态，历史图片在请求准备阶段降级为占位文本", async () => {
+test("DeepSeek Adapter 默认声明支持图片，可显式覆盖为纯文本以降级历史图片", async () => {
   const { Session } = await import("@mharness/session/server");
   const { createRequestPreparer } = await import("../../agent/request-context.ts");
   const { routeSupportsImages } = await import("../request-projection.ts");
+
+  const defaultRuntime = new LlmRuntime({
+    deepseek: createDeepSeekAdapter({
+      apiKey: "fake",
+      fetch: async () => new Response('data: [DONE]\n\n'),
+    }),
+  });
+  const defaultPrepared = defaultRuntime.prepare({ provider: "deepseek", model: "deepseek-v4-pro" });
+  assert.deepEqual(defaultPrepared.inputModalities, ["text", "image"]);
+  assert.ok(Object.isFrozen(defaultPrepared.inputModalities));
+  assert.equal(routeSupportsImages(defaultPrepared.inputModalities), true);
+
   const wireMessages: unknown[] = [];
-  const adapter = createDeepSeekAdapter({
+  const textOnlyAdapter = createDeepSeekAdapter({
     apiKey: "fake",
+    inputModalities: ["text"],
     fetch: async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
       wireMessages.push(...body.messages);
       return new Response('data: {"choices":[{"delta":{"content":"收到"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
     },
   });
-  const runtime = new LlmRuntime({ deepseek: adapter });
+  const runtime = new LlmRuntime({ deepseek: textOnlyAdapter });
   const prepared = runtime.prepare({ provider: "deepseek", model: "deepseek-v4-pro" });
   assert.deepEqual(prepared.inputModalities, ["text"]);
   assert.ok(Object.isFrozen(prepared.inputModalities));
@@ -344,4 +357,234 @@ test("DeepSeek Adapter 声明纯文本模态，历史图片在请求准备阶段
   assert.equal(userWire.role, "user");
   assert.match(userWire.content, /分析一下/);
   assert.match(userWire.content, new RegExp(`\\[历史图片已省略 id=sha256:${"a".repeat(64)} name="diagram\\.png"`));
+});
+
+test("DeepSeek Adapter 从 AttachmentStore 加载图片字节并按 OpenAI image_url 格式发送", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { Readable } = await import("node:stream");
+  const { Session } = await import("@mharness/session/server");
+  const { createRequestPreparer } = await import("../../agent/request-context.ts");
+  const { LocalAttachmentStore } = await import("../../attachments/store.ts");
+
+  const dir = await mkdtemp(join(tmpdir(), "mharness-deepseek-img-"));
+  try {
+    const store = new LocalAttachmentStore({ rootDir: dir });
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const saved = await store.putStream(Readable.from([pngBytes]));
+    const wireMessages: unknown[] = [];
+    const runtime = new LlmRuntime({
+      deepseek: createDeepSeekAdapter({
+        apiKey: "fake",
+        attachmentStore: store,
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
+          wireMessages.push(...body.messages);
+          return new Response('data: {"choices":[{"delta":{"content":"图里是一个像素"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+        },
+      }),
+    });
+
+    const session = new Session({ sessionId: "deepseek-vision", createdAt: 1 });
+    session.append({ type: "turn/start", data: { turn: 1 } });
+    session.append({
+      type: "user/message",
+      surfaceOp: "append",
+      data: {
+        turn: 1,
+        id: "u1",
+        requestId: "r1",
+        role: "user",
+        source: { kind: "user" },
+        content: [
+          { type: "text", text: "分析一下这张图片" },
+          {
+            type: "image",
+            attachment: {
+              attachmentId: saved.attachmentId,
+              mediaType: "image/png",
+              bytes: saved.bytes,
+              width: 1,
+              height: 1,
+              name: "pixel.png",
+            },
+          },
+        ],
+      },
+    });
+
+    const { prepared, input } = await createRequestPreparer({
+      runtime,
+      config: () => ({ provider: "deepseek", model: "deepseek-v4-pro" }),
+      systemPrompt: () => "sys",
+      tools: () => [],
+    })(session);
+    const chunks = await collect(prepared.generate(input, new AbortController().signal));
+    assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+    assert.deepEqual(wireMessages, [
+      { role: "system", content: "sys" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "分析一下这张图片" },
+          { type: "image_url", image_url: { url: `data:image/png;base64,${pngBytes.toString("base64")}` } },
+        ],
+      },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("DeepSeek Adapter 图片加载取消或缺少 AttachmentStore 时不发网并显式报错", async () => {
+  const { LlmError } = await import("../adapter.ts");
+  let fetchCalls = 0;
+  const imgPart = {
+    type: "image" as const,
+    attachment: {
+      attachmentId: `sha256:${"c".repeat(64)}`,
+      mediaType: "image/png" as const,
+      bytes: 4,
+      width: 1,
+      height: 1,
+    },
+  };
+  const request = {
+    route: { provider: "deepseek", model: "deepseek-v4-pro" },
+    effectiveParams: { reasoningEffort: "none" },
+    timeouts: { requestTimeoutMs: 5_000, idleTimeoutMs: 5_000 },
+    systemPrompt: "sys",
+    tools: [],
+    messages: [{ role: "user" as const, text: "", parts: [imgPart] }],
+  };
+
+  // 1. 未配置 attachmentStore 且缺少 part.data 时，显式抛 LlmError 且不发网
+  const noStoreAdapter = createDeepSeekAdapter({
+    apiKey: "fake",
+    fetch: async () => {
+      fetchCalls++;
+      throw new Error("should not call fetch");
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of noStoreAdapter.generate(request, new AbortController().signal)) {
+        // consume
+      }
+    },
+    (err: unknown) => err instanceof LlmError,
+  );
+  assert.equal(fetchCalls, 0);
+
+  // 2. 加载字节期间被取消时，归一化为 ABORTED 且不发网
+  const abortController = new AbortController();
+  const abortingAdapter = createDeepSeekAdapter({
+    apiKey: "fake",
+    attachmentStore: {
+      putStream: async () => { throw new Error("unused"); },
+      has: async () => true,
+      readStream: () => { throw new Error("unused"); },
+      readBuffer: async () => {
+        abortController.abort(new Error("user cancelled"));
+        throw new Error("read aborted");
+      },
+    },
+    fetch: async () => {
+      fetchCalls++;
+      throw new Error("should not call fetch");
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of abortingAdapter.generate(request, abortController.signal)) {
+        // consume
+      }
+    },
+    (err: unknown) => err instanceof LlmError && err.code === "ABORTED",
+  );
+  assert.equal(fetchCalls, 0);
+});
+
+test("DeepSeek Adapter 显式覆盖为纯文本时直接拒绝图片块，且读存储挂起时响应立即取消", async () => {
+  const { LlmError } = await import("../adapter.ts");
+  let fetchCalls = 0;
+  let readCalls = 0;
+  const imgPart = {
+    type: "image" as const,
+    attachment: {
+      attachmentId: `sha256:${"d".repeat(64)}`,
+      mediaType: "image/png" as const,
+      bytes: 4,
+      width: 1,
+      height: 1,
+    },
+  };
+  const request = {
+    route: { provider: "deepseek", model: "deepseek-v4-pro" },
+    effectiveParams: { reasoningEffort: "none" },
+    timeouts: { requestTimeoutMs: 5_000, idleTimeoutMs: 5_000 },
+    systemPrompt: "sys",
+    tools: [],
+    messages: [{ role: "user" as const, text: "", parts: [imgPart] }],
+  };
+
+  // 1. 显式声明 inputModalities: ["text"] 时，即使配置了 attachmentStore 也不读盘、不发网，直接报 PROTOCOL
+  const textOnlyAdapter = createDeepSeekAdapter({
+    apiKey: "fake",
+    inputModalities: ["text"],
+    attachmentStore: {
+      putStream: async () => { throw new Error("unused"); },
+      has: async () => true,
+      readStream: () => { throw new Error("unused"); },
+      readBuffer: async () => {
+        readCalls++;
+        return Buffer.from([1, 2, 3, 4]);
+      },
+    },
+    fetch: async () => {
+      fetchCalls++;
+      throw new Error("should not call fetch");
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of textOnlyAdapter.generate(request, new AbortController().signal)) {
+        // consume
+      }
+    },
+    (err: unknown) => err instanceof LlmError && err.code === "PROTOCOL",
+  );
+  assert.equal(readCalls, 0);
+  assert.equal(fetchCalls, 0);
+
+  // 2. readBuffer 永不返回时，signal 触发取消必须立即以 ABORTED 结束而不阻塞
+  const abortController = new AbortController();
+  const hangingStoreAdapter = createDeepSeekAdapter({
+    apiKey: "fake",
+    attachmentStore: {
+      putStream: async () => { throw new Error("unused"); },
+      has: async () => true,
+      readStream: () => { throw new Error("unused"); },
+      readBuffer: () => new Promise<Buffer>(() => {
+        queueMicrotask(() => abortController.abort(new Error("cancel during read")));
+      }),
+    },
+    fetch: async () => {
+      fetchCalls++;
+      throw new Error("should not call fetch");
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of hangingStoreAdapter.generate(request, abortController.signal)) {
+        // consume
+      }
+    },
+    (err: unknown) => err instanceof LlmError && err.code === "ABORTED",
+  );
+  assert.equal(fetchCalls, 0);
 });

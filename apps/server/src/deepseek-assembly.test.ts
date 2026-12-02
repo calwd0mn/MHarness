@@ -336,7 +336,7 @@ test("真实配置的容量声明不改变生成上限", async () => {
   }
 });
 
-test("正式 DeepSeek 装配前置拒绝新图片提交并降级历史图片", async (t) => {
+test("正式 DeepSeek 装配支持上传图片并按 OpenAI image_url 格式发送给模型", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "mharness-deepseek-image-"));
   const database = join(dir, "events.sqlite");
   const keys = ["MHARNESS_MODEL_PROVIDER", "DEEPSEEK_API_KEY", "MHARNESS_MODEL_NAME"];
@@ -352,73 +352,19 @@ test("正式 DeepSeek 装配前置拒绝新图片提交并降级历史图片", a
     await rm(dir, { recursive: true, force: true });
   });
 
-  // 预置一条含历史图片块的会话，验证切换到直连 DeepSeek 后继续发纯文本消息时自动降级而非报 PROTOCOL。
-  const historySessionId = "deepseek-seeded-image";
-  const seeded = new Session({ sessionId: historySessionId, createdAt: 0 });
-  seeded.append({ type: "turn/start", data: { turn: 1 } });
-  seeded.append({
-    type: "user/message",
-    surfaceOp: "append",
-    data: {
-      turn: 1,
-      id: "u-img",
-      requestId: "r-img",
-      role: "user",
-      source: { kind: "user" },
-      content: [
-        { type: "text", text: "之前发的图" },
-        {
-          type: "image",
-          attachment: {
-            attachmentId: `sha256:${"b".repeat(64)}`,
-            mediaType: "image/png",
-            bytes: 67,
-            width: 1,
-            height: 1,
-            name: "old.png",
-          },
-        },
-      ],
-    },
-  });
-  seeded.append({ type: "step/start", data: { turn: 1, step: 1 } });
-  seeded.append({
-    type: "assistant/message",
-    surfaceOp: "append",
-    data: {
-      turn: 1,
-      step: 1,
-      message: { id: "a-1", role: "assistant", source: { provider: "vision", model: "v1" }, content: [{ type: "text", text: "已收到" }] },
-      finishReason: { kind: "stop" },
-      stream: [],
-      includeInModelContext: true,
-    },
-  });
-  seeded.append({ type: "step/end", data: { turn: 1, step: 1 } });
-  seeded.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-  const seedDb = await openTestSqlite(database);
-  try {
-    const writer = await seedDb.persistence.create({ sessionId: historySessionId, createdAt: 0 });
-    await writer.append(seeded.snapshot().events);
-    await writer.close();
-  } finally {
-    await seedDb.close();
-  }
-
   // 最小合法 1x1 PNG 字节
   const pngBytes = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     "base64",
   );
-  const requests: { messages: { role: string; content: string }[] }[] = [];
+  const requests: { messages: { role: string; content: unknown }[] }[] = [];
   const app = await createEventSessionApp(database, false, undefined, {
     modelFetch: async (_url, init) => {
-      requests.push(JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] });
-      return new Response('data: {"choices":[{"delta":{"content":"继续处理"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      requests.push(JSON.parse(String(init?.body)) as { messages: { role: string; content: unknown }[] });
+      return new Response('data: {"choices":[{"delta":{"content":"这是一张 1x1 图片"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
     },
   });
   try {
-    // 1. 新图片上传后提交，应被 DeepSeek 纯文本模态声明前置拒绝 400 且不触发模型请求
     const created = await app.inject({ method: "POST", url: "/api/sessions" });
     const { sessionId } = created.json() as { sessionId: string };
     const upload = await app.inject({
@@ -434,40 +380,32 @@ test("正式 DeepSeek 装配前置拒绝新图片提交并降级历史图片", a
     assert.equal(upload.statusCode, 201);
     const { receiptId } = upload.json() as { receiptId: string };
 
-    const blocked = await app.inject({
+    const accepted = await app.inject({
       method: "POST",
       url: `/api/sessions/${sessionId}/messages`,
       payload: {
-        requestId: "req-img-blocked",
+        requestId: "req-img-vision",
         content: [
           { type: "text", text: "分析一下这张图片" },
           { type: "attachment", receiptId },
         ],
       },
     });
-    assert.equal(blocked.statusCode, 400);
-    assert.equal((blocked.json() as { code?: string }).code, "attachment/image-unsupported");
-    assert.equal(requests.length, 0);
-    const blockedHistory = rawSessionHistorySchema.parse(
-      (await app.inject({ method: "GET", url: `/api/sessions/${sessionId}` })).json(),
-    ).records;
-    assert.deepEqual(blockedHistory, []);
-
-    // 2. 含历史图片的会话继续发纯文本消息，应自动降级历史图片并正常完成
-    const accepted = await app.inject({
-      method: "POST",
-      url: `/api/sessions/${historySessionId}/messages`,
-      payload: { requestId: "req-follow-up", content: [{ type: "text", text: "接着聊" }] },
-    });
     assert.equal(accepted.statusCode, 202);
-    let records = rawSessionHistorySchema.parse((await app.inject({ method: "GET", url: `/api/sessions/${historySessionId}` })).json()).records;
-    for (let i = 0; i < 100 && !records.some((r) => r.event.type === "turn/end" && r.event.data.turn === 2); i++) {
+    let records = rawSessionHistorySchema.parse((await app.inject({ method: "GET", url: `/api/sessions/${sessionId}` })).json()).records;
+    for (let i = 0; i < 100 && !records.some((r) => r.event.type === "turn/end" && r.event.data.turn === 1); i++) {
       await setTimeout(10);
-      records = rawSessionHistorySchema.parse((await app.inject({ method: "GET", url: `/api/sessions/${historySessionId}` })).json()).records;
+      records = rawSessionHistorySchema.parse((await app.inject({ method: "GET", url: `/api/sessions/${sessionId}` })).json()).records;
     }
-    assert.deepEqual(records.at(-1)?.event.data, { turn: 2, reason: { kind: "completed" } });
+    assert.deepEqual(records.at(-1)?.event.data, { turn: 1, reason: { kind: "completed" } });
     assert.equal(requests.length, 1);
-    assert.match(requests[0]?.messages[1]?.content ?? "", new RegExp(`\\[历史图片已省略 id=sha256:${"b".repeat(64)} name="old\\.png"`));
+    assert.deepEqual(requests[0]?.messages[1], {
+      role: "user",
+      content: [
+        { type: "text", text: "分析一下这张图片" },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${pngBytes.toString("base64")}` } },
+      ],
+    });
   } finally {
     await app.close();
   }

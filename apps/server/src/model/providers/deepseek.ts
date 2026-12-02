@@ -1,8 +1,17 @@
 import { z } from "zod";
-import { LlmError, type ModelAdapter, type ModelMessage, type ModelModality, type StreamChunk } from "../adapter.ts";
+import {
+  LlmError,
+  type ModelAdapter,
+  type ModelMessage,
+  type ModelModality,
+  type ModelRequest,
+  type ModelUserPart,
+  type StreamChunk,
+} from "../adapter.ts";
+import type { AttachmentStore } from "../../attachments/store.ts";
 
-/** 直连 DeepSeek Adapter 声明支持的输入模态。 */
-export const DEEPSEEK_INPUT_MODALITIES: readonly ModelModality[] = Object.freeze(["text"]);
+/** 直连 DeepSeek Adapter 默认声明支持的输入模态。 */
+export const DEEPSEEK_INPUT_MODALITIES: readonly ModelModality[] = Object.freeze(["text", "image"]);
 
 const eventSchema = z.object({
   choices: z.array(z.object({ delta: z.object({ content: z.string().nullable().optional(), reasoning_content: z.string().nullable().optional(), tool_calls: z.array(z.object({ index: z.number().int().nonnegative(), id: z.string().optional(), function: z.object({ name: z.string().optional(), arguments: z.string().optional() }).optional() })).optional() }).optional(),
@@ -49,10 +58,94 @@ function includesReasoning(params: import("../adapter.ts").GenerationParams, too
   return params.reasoningEffort !== "none" && tools.length > 0;
 }
 
+async function readBufferAbortable(
+  attachmentStore: AttachmentStore,
+  attachmentId: string,
+  expectedBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  if (signal.aborted) {
+    throw new LlmError("ABORTED", {}, { cause: signal.reason });
+  }
+  const readPromise = attachmentStore.readBuffer(attachmentId, { expectedBytes });
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new LlmError("ABORTED", {}, { cause: signal.reason }));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([readPromise, aborted]);
+  } catch (error: unknown) {
+    // 取消中断时抑制底层未完成读取的迟到拒绝，避免触发未处理拒绝。
+    void readPromise.catch(() => {});
+    if (error instanceof LlmError) throw error;
+    if (signal.aborted) {
+      throw new LlmError("ABORTED", {}, { cause: signal.reason ?? error });
+    }
+    throw new LlmError("UNKNOWN", {}, { cause: error });
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function hydrateImageParts(
+  request: ModelRequest,
+  attachmentStore: AttachmentStore | undefined,
+  supportsImages: boolean,
+  signal: AbortSignal,
+): Promise<ModelRequest> {
+  const hasImage = request.messages.some(
+    (msg) => msg.role === "user" && msg.parts?.some((part) => part.type === "image"),
+  );
+  if (!hasImage) return request;
+  if (!supportsImages) {
+    throw new LlmError("PROTOCOL", {}, { cause: new Error("DeepSeek 适配器当前未启用图片输入模态") });
+  }
+  const needsHydration = request.messages.some(
+    (msg) => msg.role === "user" && msg.parts?.some((part) => part.type === "image" && part.data === undefined),
+  );
+  if (!needsHydration) return request;
+  if (signal.aborted) {
+    throw new LlmError("ABORTED", {}, { cause: signal.reason });
+  }
+  if (!attachmentStore) {
+    throw new LlmError("PROTOCOL", {}, { cause: new Error("DeepSeek 适配器未配置附件存储，无法加载图片输入块") });
+  }
+
+  const messages: ModelMessage[] = [];
+  for (const msg of request.messages) {
+    if (msg.role !== "user" || !msg.parts?.some((part) => part.type === "image" && part.data === undefined)) {
+      messages.push(msg);
+      continue;
+    }
+    const hydratedParts: ModelUserPart[] = [];
+    for (const part of msg.parts) {
+      if (part.type !== "image" || part.data !== undefined) {
+        hydratedParts.push(part);
+        continue;
+      }
+      const data = await readBufferAbortable(attachmentStore, part.attachment.attachmentId, part.attachment.bytes, signal);
+      hydratedParts.push({ type: "image", attachment: part.attachment, data });
+    }
+    messages.push({ role: "user", text: msg.text, parts: hydratedParts });
+  }
+  return { ...request, messages };
+}
+
 function messageBody(message: ModelMessage, includeReasoning: boolean) {
   if (message.role === "user") {
     if (message.parts?.some((part) => part.type === "image")) {
-      throw new LlmError("PROTOCOL", {}, { cause: new Error("DeepSeek 适配器不支持图片输入块") });
+      const content = message.parts.map((part) => {
+        if (part.type === "text") return { type: "text", text: part.text };
+        if (!part.data) {
+          throw new LlmError("PROTOCOL", {}, { cause: new Error(`图片块缺少已加载字节数据: ${part.attachment.attachmentId}`) });
+        }
+        return {
+          type: "image_url",
+          image_url: { url: `data:${part.attachment.mediaType};base64,${Buffer.from(part.data).toString("base64")}` },
+        };
+      });
+      return { role: "user", content };
     }
     return { role: "user", content: message.text };
   }
@@ -64,15 +157,24 @@ function messageBody(message: ModelMessage, includeReasoning: boolean) {
 }
 
 /** DeepSeek 单次请求的连接配置；凭据不会进入可记录模型路由。 */
-export type DeepSeekOptions = Readonly<{ apiKey: string; baseUrl?: string; fetch?: typeof fetch }>;
+export type DeepSeekOptions = Readonly<{
+  apiKey: string;
+  baseUrl?: string;
+  fetch?: typeof fetch;
+  /** 可选附件二进制存储，用于在发送视觉请求前异步加载并校验图片字节。 */
+  attachmentStore?: AttachmentStore;
+  /** 可选覆盖声明的输入模态，缺省为 `DEEPSEEK_INPUT_MODALITIES`。 */
+  inputModalities?: readonly ModelModality[];
+}>;
 
 /**
  * 创建绑定连接凭据的 DeepSeek Chat Completions Adapter。
- * 静态声明 `inputModalities: ["text"]`（仅支持纯文本输入，调用方据此执行新图前置拦截与历史图片降级）。
+ * 默认静态声明 `inputModalities: ["text", "image"]`，可通过 `options.inputModalities` 显式覆盖为纯文本路由。
+ * 当消息包含图片块且未预加载字节时，发网前通过 `options.attachmentStore` 异步读取并编码为 OpenAI `image_url` data URI。
  * 不支持的显式结束原因在收到 DONE 后以 PROTOCOL 失败，不推断成功或调用方取消。
  * 每次生成至多发送一次请求；超时或取消会中止请求并释放本地 reader、计时器和监听器，
  * 不等待不合作的传输或取消回调完成。
- * @param options - 请求凭据、可选 API 基础地址及受控传输。基础地址缺省或为空时使用 DeepSeek 官方地址，
+ * @param options - 请求凭据、可选 API 基础地址、受控传输、附件存储及输入模态声明。基础地址缺省或为空时使用 DeepSeek 官方地址，
  * 保留路径前缀并追加 /chat/completions；传输缺省时使用全局 fetch。
  * @returns 可注册到 Runtime 的单次请求 Adapter。
  * @throws 基础地址不是 HTTP(S) URL，或包含用户信息、查询参数或片段时抛出 TypeError。
@@ -80,6 +182,8 @@ export type DeepSeekOptions = Readonly<{ apiKey: string; baseUrl?: string; fetch
 export function createDeepSeekAdapter(options: DeepSeekOptions): ModelAdapter {
   const apiKey = options.apiKey;
   const transport = options.fetch ?? globalThis.fetch;
+  const attachmentStore = options.attachmentStore;
+  const inputModalities = options.inputModalities ? Object.freeze([...options.inputModalities]) : DEEPSEEK_INPUT_MODALITIES;
   const baseUrl = options.baseUrl?.trim() || "https://api.deepseek.com";
   const endpoint = URL.parse(baseUrl);
   if (!endpoint || !/^https?:\/\//i.test(baseUrl) || endpoint.username || endpoint.password || /[?#]/.test(baseUrl)) {
@@ -90,13 +194,15 @@ export function createDeepSeekAdapter(options: DeepSeekOptions): ModelAdapter {
   return {
     includesAssistantReasoning: includesReasoning,
     modelInfo: { defaultReasoningEffort: "none", supportedReasoningEfforts: ["none", "low", "high", "max"] },
-    inputModalities: DEEPSEEK_INPUT_MODALITIES,
+    inputModalities,
     validateParams(params) {
       if (params.reasoningEffort !== "none" && (params.temperature !== undefined || params.topP !== undefined)) throw new RangeError("推理模式不支持采样参数");
       if (params.maxOutputTokens !== undefined && params.maxOutputTokens > 393216) throw new RangeError("maxOutputTokens 超出模型限制");
       if (params.stop && (params.stop.length > 16 || params.stop.some((value) => new TextEncoder().encode(value).length > 512))) throw new RangeError("stop 超出模型限制");
     },
     async *generate(request, signal) {
+      // 在注册上游 abort 监听之前完成图片字节加载，防止加载抛错时泄漏监听器。
+      const hydratedRequest = await hydrateImageParts(request, attachmentStore, inputModalities.includes("image"), signal);
       const controller = new AbortController();
       let terminal: LlmError | undefined;
       let phase: "request" | "idle" = "request";
@@ -143,8 +249,8 @@ export function createDeepSeekAdapter(options: DeepSeekOptions): ModelAdapter {
           response = await wait(transport(requestUrl, {
             method: "POST", redirect: "error", signal: controller.signal,
             headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-            body: JSON.stringify({ model: request.route.model, stream: true,
-              messages: [{ role: "system", content: request.systemPrompt }, ...request.messages.map((message) => messageBody(message, includesReasoning(request.effectiveParams, request.tools)))],
+            body: JSON.stringify({ model: hydratedRequest.route.model, stream: true,
+              messages: [{ role: "system", content: hydratedRequest.systemPrompt }, ...hydratedRequest.messages.map((message) => messageBody(message, includesReasoning(hydratedRequest.effectiveParams, hydratedRequest.tools)))],
               thinking: { type: request.effectiveParams.reasoningEffort === "none" ? "disabled" : "enabled" },
               ...(request.tools.length ? { tools: request.tools.map((tool) => ({ type: "function", function: {
                 name: tool.name, ...(tool.description === undefined ? {} : { description: tool.description }), parameters: tool.inputSchema,

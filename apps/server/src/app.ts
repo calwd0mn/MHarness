@@ -213,6 +213,7 @@ export async function createEventSessionApp(
         const contextWindow = configuredBudget("MHARNESS_MODEL_CONTEXT_WINDOW");
         const defaultOutputTokens = configuredBudget("MHARNESS_MODEL_DEFAULT_OUTPUT_TOKENS");
         return { ...createDeepSeekAdapter({ apiKey, ...(baseUrl === undefined ? {} : { baseUrl }),
+          attachmentStore,
           ...(options.modelFetch ? { fetch: options.modelFetch } : {}) }),
           modelBudgets: { [configuredDeepSeekModel(modelsConfig)]: { ...(contextWindow === undefined ? {} : { contextWindow }),
             ...(defaultOutputTokens === undefined ? {} : { defaultOutputTokens }) } } };
