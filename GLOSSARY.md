@@ -60,3 +60,14 @@ SQLite 写事务抛出异常后，若显式 `ROLLBACK` 失败或仍无法通过�
 
 **跨阶段模型快照冻结**：
 `LlmRuntime.prepare()` 调用动态 Adapter 的 `resolveModel(model)` 时一次性捕获不可变模型配置快照，并通过显式委派绑定将其贯通至本次 `PreparedModel.generate()` 与同路由派生 `prepareForSameRoute()`（含 `validateParams`、`includesAssistantReasoning` 与 `generate`），确保运行期间配置变更不影响在途步骤与同路由摘要请求。
+
+## 会话附件与多模态
+
+**双轨附件内容块（`ImageBlock` / `FileBlock`）**：
+会话事件日志与协议层显式区分图片引用块与通用文件引用块的数据模型。事件、Inbox 与诊断导出仅保存不透明内容寻址标识 `attachmentId`（`sha256:<hex>`）与轻量元数据，绝不内联原始二进制、base64、宿主机路径或易过期 URL。
+
+**附件暂存凭证（`receiptId`）**：
+两阶段流式上传落盘后在服务端内存签发的短期、单次消费且支持跨会话互斥锁定的不透明凭证，可绑定目标 `sessionId` 或在欢迎态签发为 `sessionId: null` 并在首条消息惰性建会话时完成归属绑定。消息提交时在 `requestId` 查重之后锁定、落盘确认后再退休，既防止客户端伪造任意 `attachmentId`，又兼容 ADR 0003 纯惰性会话创建与丢响应幂等重试。
+
+**无条件文件句柄投影（File Handle Projection）**：
+请求组装层在调用任何 LLM Adapter 之前无条件将每个 `FileBlock` 投影为确定性 handle 文本（包含 `attachmentId`、文件名、字节数与只读读取指引）的机制。`FileBlock` 永不进入任何 Provider Adapter，由模型经受控只读工具（`read_attachment`）或未来代码沙箱只读挂载按需读取。
