@@ -4,6 +4,8 @@ import {
   type FollowFrame,
   type AssistantChunk,
   type RawSessionEventFrame,
+  type SubagentPendingApproval,
+  type SubagentSummary,
 } from "@mharness/session/contracts";
 
 type Snapshot = Extract<FollowFrame, { type: "snapshot" }>;
@@ -39,6 +41,10 @@ export interface FollowState {
   revision: number;
   draft?: Draft;
   settledNodeIds: Readonly<Record<number, string>>;
+  /** 父会话聚合的关联子 Agent 摘要列表（按创建时间升序）。 */
+  subagents?: readonly SubagentSummary[];
+  /** 父会话聚合的活跃子会话未决审批列表。 */
+  subagentApprovals?: readonly SubagentPendingApproval[];
   error?: string;
   /** 当前 Turn 的即时执行错误；新 Turn 开始时清除。 */
   agentError?: string;
@@ -115,6 +121,29 @@ function countTurnStarts(records: readonly RawSessionEventFrame[]): number {
   return count;
 }
 
+function compareSubagents(a: SubagentSummary, b: SubagentSummary): number {
+  return (a.createdAt - b.createdAt) || a.subagentSessionId.localeCompare(b.subagentSessionId);
+}
+
+function upsertSubagent(list: readonly SubagentSummary[], next: SubagentSummary): SubagentSummary[] {
+  const filtered = list.filter((item) => item.subagentSessionId !== next.subagentSessionId);
+  filtered.push(next);
+  return filtered.sort(compareSubagents);
+}
+
+function upsertSubagentApproval(
+  list: readonly SubagentPendingApproval[],
+  next: SubagentPendingApproval,
+): SubagentPendingApproval[] {
+  const index = list.findIndex(
+    (item) => item.subagentSessionId === next.subagentSessionId && item.id === next.id,
+  );
+  if (index < 0) return [...list, next];
+  const copy = list.slice();
+  copy[index] = next;
+  return copy;
+}
+
 /** 串行消费 follow 帧并隔离失效订阅，释放时不会取消远端 Turn。 */
 export class FollowController {
   private generation = 0;
@@ -138,6 +167,8 @@ export class FollowController {
     cursor: -1,
     revision: 0,
     settledNodeIds: {},
+    subagents: [],
+    subagentApprovals: [],
   };
   private readonly options: FollowOptions;
   private readonly retryPolicy: FollowRetryPolicy;
@@ -181,6 +212,8 @@ export class FollowController {
       cursor: -1,
       revision: 0,
       settledNodeIds: {},
+      subagents: [],
+      subagentApprovals: [],
     };
     this.emit();
     if (sessionId) this.open(sessionId);
@@ -369,12 +402,37 @@ export class FollowController {
           ? { ...active, nodeId: active.attemptId, text: initial.text, reasoning: initial.reasoning }
           : undefined,
         settledNodeIds: {},
+        subagents: frame.subagents ? [...frame.subagents].sort(compareSubagents) : [],
+        subagentApprovals: frame.subagentApprovals ? [...frame.subagentApprovals] : [],
         ...(preservedAgentError ? { agentError: preservedAgentError } : {}),
       };
       this.emit();
       return;
     }
     if (frame.type === "snapshot") throw new Error("重复快照");
+    if (frame.type === "subagent/updated") {
+      this.state = {
+        ...this.state,
+        subagents: upsertSubagent(this.state.subagents ?? [], frame.subagent),
+      };
+      this.emit();
+      return;
+    }
+    if (frame.type === "subagent/approval") {
+      const currentApprovals = this.state.subagentApprovals ?? [];
+      const nextApprovals =
+        frame.action === "added"
+          ? upsertSubagentApproval(currentApprovals, frame.approval)
+          : currentApprovals.filter(
+              (item) => !(item.subagentSessionId === frame.subagentSessionId && item.id === frame.id),
+            );
+      this.state = {
+        ...this.state,
+        subagentApprovals: nextApprovals,
+      };
+      this.emit();
+      return;
+    }
     if (frame.type === "agent/error") {
       this.preTurnAgentError =
         frame.turn === null

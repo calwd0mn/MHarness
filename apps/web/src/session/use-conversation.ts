@@ -68,6 +68,8 @@ const initialState: FollowState = {
   cursor: -1,
   revision: 0,
   settledNodeIds: {},
+  subagents: [],
+  subagentApprovals: [],
 };
 const emptyProjectedInbox: ProjectedInbox = {
   nextTurn: [],
@@ -433,6 +435,26 @@ export function useConversation(options?: UseConversationOptions) {
   }
   const [notice, setNotice] = useState("");
   const [creating, setCreating] = useState(false);
+  /** 当前在右侧只读面板中钻取查看的子会话绑定；按 parentSessionId === selected 同步门控，消除切换父会话首帧闪现旧抽屉。 */
+  const [inspectedSubagent, setInspectedSubagent] = useState<{
+    parentSessionId: string;
+    subagentSessionId: string;
+  } | null>(null);
+  useEffect(() => {
+    setInspectedSubagent((current) => (current && current.parentSessionId === selected ? current : null));
+  }, [selected]);
+  const inspectedSubagentId =
+    selected !== null && inspectedSubagent?.parentSessionId === selected
+      ? inspectedSubagent.subagentSessionId
+      : null;
+  function openSubagent(subagentSessionId: string) {
+    const parentSessionId = selectedRef.current;
+    if (!parentSessionId) return;
+    setInspectedSubagent({ parentSessionId, subagentSessionId });
+  }
+  function closeSubagent() {
+    setInspectedSubagent(null);
+  }
   /** 本窗口每次发起发送时递增，供消息流自动置底并恢复跟随。 */
   const [sendScrollToken, setSendScrollToken] = useState(0);
   selectedRef.current = selected;
@@ -459,7 +481,10 @@ export function useConversation(options?: UseConversationOptions) {
           scheduler.push(next, "chunk");
           return;
         }
-        if (next.sessionId) approvals.observe(next.sessionId, next.records);
+        if (next.sessionId) {
+          approvals.observe(next.sessionId, next.records);
+          approvals.observeSubagentApprovals(next.subagents ?? [], next.subagentApprovals ?? [], next.status === "ready");
+        }
         if (next.sessionId && next.records.length > 0) {
           const derived = deriveTitleFromRecords(next.records, next.inheritedEventCount);
           if (derived) recordTitle(next.sessionId, derived.title, derived.source);
@@ -1170,5 +1195,7 @@ export function useConversation(options?: UseConversationOptions) {
                 : undefined,
           })),
       ];
-  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, attachments, addAttachments, removeAttachment, retryAttachment, attachmentBlockingReason, notifyAttachmentBlocked: setNotice, retrySubmission, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken, queueItems, queueMessage, editInboxItem, removeInboxItem, steerInboxItem };
+  const subagents = selected !== null && state.sessionId === selected ? (state.subagents ?? []) : [];
+  const subagentApprovals = selected !== null && state.sessionId === selected ? (state.subagentApprovals ?? []) : [];
+  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, attachments, addAttachments, removeAttachment, retryAttachment, attachmentBlockingReason, notifyAttachmentBlocked: setNotice, retrySubmission, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken, queueItems, queueMessage, editInboxItem, removeInboxItem, steerInboxItem, subagents, subagentApprovals, inspectedSubagentId, openSubagent, closeSubagent };
 }

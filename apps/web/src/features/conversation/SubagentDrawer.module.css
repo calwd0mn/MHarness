@@ -1,0 +1,78 @@
+.drawer {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 0.5px solid var(--mh-line);
+  background: var(--mh-surface);
+}
+
+.header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 10px 16px;
+  border-bottom: 0.5px solid var(--mh-line);
+}
+
+.headerInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.titleRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--mh-radius-detail);
+  background: var(--mh-surface-muted);
+  color: var(--mh-text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mh-text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.close {
+  flex: none;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--mh-radius-compact);
+  box-shadow: 0 0 0 0.5px var(--mh-stroke);
+  font-size: 12px;
+}
+
+.body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}

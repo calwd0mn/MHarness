@@ -1,4 +1,10 @@
-import type { RawSessionEventFrame } from "@mharness/session/contracts";
+import type {
+  RawSessionEventFrame,
+  SubagentPendingApproval,
+  SubagentProfile,
+  SubagentStatus,
+  SubagentSummary,
+} from "@mharness/session/contracts";
 
 type Event = RawSessionEventFrame["event"];
 type Operation = Extract<Event, { type: "tool/operation" }>;
@@ -238,6 +244,119 @@ export function selectPendingApprovals(
     if (req && (req.kind === "confirmed" || req.kind === "closed")) return false;
     return true;
   });
+}
+
+/** 底部审批瀑布流停靠项，统一表示父会话工具审批与跨会话子 Agent 审批。 */
+export interface DockApprovalItem {
+  readonly key: string;
+  readonly targetSessionId: string;
+  readonly approvalId: string;
+  readonly operationId: string;
+  readonly toolName: string;
+  readonly toolVersion?: string;
+  readonly validatedArgs?: unknown;
+  readonly reason: string;
+  readonly subagentSource?: Readonly<{
+    subagentSessionId: string;
+    profile: SubagentProfile;
+    title: string;
+  }>;
+}
+
+/**
+ * 合并父会话与活跃子会话的未决待审批项，供底部 `ApprovalDock` 统一按 `1 / N` 瀑布流展示。
+ * @param tools - 父会话工具投影列表。
+ * @param sessionId - 当前父会话标识。
+ * @param subagentApprovals - 父会话 follow 流聚合的活跃子会话未决审批列表。
+ * @param getRequest - 读取页面本地审批请求快照的回调，用于过滤已确认或已关闭项。
+ * @returns 携带真实 `targetSessionId` 与可选子 Agent 来源标注的合并待审批队列。
+ */
+export function selectDockApprovals(
+  tools: readonly ToolView[],
+  sessionId: string | null,
+  subagentApprovals: readonly SubagentPendingApproval[] = [],
+  getRequest?: (session: string, approvalId: string, operationId: string) => ApprovalRequestSnapshot | undefined,
+): DockApprovalItem[] {
+  if (sessionId === null) return [];
+  const parentItems: DockApprovalItem[] = selectPendingApprovals(tools, sessionId, getRequest).map((tool) => ({
+    key: `parent:${sessionId}:${tool.approval!.id}:${tool.operationId!}`,
+    targetSessionId: sessionId,
+    approvalId: tool.approval!.id,
+    operationId: tool.operationId!,
+    toolName: tool.name,
+    ...(tool.version ? { toolVersion: tool.version } : {}),
+    ...(tool.validatedArgs !== undefined ? { validatedArgs: tool.validatedArgs } : {}),
+    reason: tool.approval!.reason,
+  }));
+
+  const childItems: DockApprovalItem[] = [];
+  for (const item of subagentApprovals) {
+    const req = getRequest?.(item.subagentSessionId, item.id, item.operationId);
+    if (req && (req.kind === "confirmed" || req.kind === "closed")) continue;
+    childItems.push({
+      key: `subagent:${item.subagentSessionId}:${item.id}:${item.operationId}`,
+      targetSessionId: item.subagentSessionId,
+      approvalId: item.id,
+      operationId: item.operationId,
+      toolName: item.toolName,
+      ...(item.toolVersion ? { toolVersion: item.toolVersion } : {}),
+      ...(item.validatedArgs !== undefined ? { validatedArgs: item.validatedArgs } : {}),
+      reason: item.reason,
+      subagentSource: {
+        subagentSessionId: item.subagentSessionId,
+        profile: item.profile,
+        title: item.title,
+      },
+    });
+  }
+
+  return [...parentItems, ...childItems];
+}
+
+/**
+ * 为父会话消息流中的 `delegate_task` 工具调用匹配对应的子 Agent 摘要。
+ * 优先按 `parentCallId === tool.callId` 匹配；未命中时回退读取 `tool.result.meta.subagentSessionId`。
+ * @param tool - 父会话中的工具视图。
+ * @param subagents - 父会话聚合的子 Agent 摘要列表。
+ * @returns 匹配的子 Agent 摘要；未找到时返回 `undefined`。
+ */
+export function findSubagentForTool(
+  tool: ToolView,
+  subagents: readonly SubagentSummary[],
+): SubagentSummary | undefined {
+  const byCallId = subagents.find((item) => item.parentCallId === tool.callId);
+  if (byCallId) return byCallId;
+  const meta = tool.result?.meta;
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    const rawId = (meta as Record<string, unknown>).subagentSessionId;
+    if (typeof rawId === "string" && rawId.length > 0) {
+      return subagents.find((item) => item.subagentSessionId === rawId);
+    }
+  }
+  return undefined;
+}
+
+/** 将子 Agent 角色标识格式化为界面中文标签。 */
+export function formatSubagentProfile(profile: SubagentProfile): string {
+  return profile === "explore" ? "只读探索" : "通用执行";
+}
+
+/** 将子 Agent 聚合状态映射为中文展示文案与 `StateDot` 状态语义。 */
+export function resolveSubagentDisplayStatus(status: SubagentStatus): ToolDisplayStatus {
+  switch (status) {
+    case "running":
+      return { label: "运行中", state: "ongoing" };
+    case "waiting-approval":
+      return { label: "等待审批", state: "warning" };
+    case "completed":
+      return { label: "已完成", state: "done" };
+    case "aborted":
+      return { label: "已取消", state: "warning" };
+    case "interrupted":
+      return { label: "已中断", state: "warning" };
+    case "failed":
+      return { label: "执行失败", state: "error" };
+  }
 }
 
 /** 提取推理块摘要行：流式阶段取最新非空行，结算后取首行非空行，纯空白返回空串。 */

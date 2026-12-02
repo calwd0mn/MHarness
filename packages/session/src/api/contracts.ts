@@ -3,8 +3,21 @@ export { sessionSummarySchema, sessionDirectorySnapshotSchema, sessionDirectoryM
 export type { SessionSummary, SessionDirectorySnapshot, SessionDirectoryMutation, SessionDirectoryFrame } from "./directory.ts";
 export { compactRequestSchema, compactResponseSchema, compactErrorSchema, compactRejectionSchema } from "./compact.ts";
 export type { CompactRequest, CompactResponse, CompactError } from "./compact.ts";
-export { assistantChunkSchema, followFrameSchema } from "./follow.ts";
-export type { AssistantChunk, FollowFrame } from "./follow.ts";
+export {
+  assistantChunkSchema,
+  followFrameSchema,
+  subagentPendingApprovalSchema,
+  subagentProfileSchema,
+  subagentStatusSchema,
+  subagentSummarySchema,
+} from "./follow.ts";
+export type {
+  AssistantChunk,
+  FollowFrame,
+  SubagentPendingApproval,
+  SubagentStatus,
+  SubagentSummary,
+} from "./follow.ts";
 export {
   attemptIdentitySchema,
   attemptOutcomeSchema,

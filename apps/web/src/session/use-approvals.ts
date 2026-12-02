@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { decideApproval, type ApprovalOutcome, type ApprovalResponse } from "./approval.ts";
 import { projectTools } from "./tools.ts";
-import type { RawSessionEventFrame } from "@mharness/session/contracts";
+import type { RawSessionEventFrame, SubagentPendingApproval, SubagentSummary } from "@mharness/session/contracts";
 
 /** 当前页面保存的单个审批请求状态；unknown 只能重试原决定。 */
 export type ApprovalRequestState =
@@ -9,7 +9,7 @@ export type ApprovalRequestState =
   | { kind: "confirmed"; response: Exclude<ApprovalResponse, { kind: "unknown" }> }
   | { kind: "closed" };
 
-type Entry = { state: ApprovalRequestState; token: object };
+type Entry = { session: string; state: ApprovalRequestState; token: object };
 const identity = (session: string, approval: string, operation: string) => JSON.stringify([session, approval, operation]);
 
 /** 按会话和审批保存请求锁，页面卸载后不更新视图。
@@ -42,7 +42,35 @@ export function useApprovals() {
       const existing = entries.current.get(key);
       if (!existing || existing.state.kind === "closed") continue;
       if (tool.decision || tool.result || tool.status === "审批已失效") {
-        entries.current.set(key, { state: { kind: "closed" }, token: {} });
+        entries.current.set(key, { session, state: { kind: "closed" }, token: {} });
+        changed = true;
+      }
+    }
+    if (changed) publish();
+  }
+  /**
+   * 依据父会话权威聚合的子会话列表与未决审批集合，收口已移除或已解决子审批的本地 `unknown`/在途状态。
+   * 仅针对当前父会话已知子会话（`subagents`）执行闭世界对账，绝不误伤用户切换前其他顶层主会话的在途审批。
+   * @param subagents - 当前父会话关联的全部子 Agent 摘要列表。
+   * @param subagentApprovals - 父会话当前聚合的活跃子会话未决审批列表。
+   * @param ready - 父会话 follow 流是否已进入 `ready` 状态。
+   */
+  function observeSubagentApprovals(
+    subagents: readonly SubagentSummary[],
+    subagentApprovals: readonly SubagentPendingApproval[],
+    ready: boolean,
+  ) {
+    if (!ready || subagents.length === 0) return;
+    const childSessionIds = new Set(subagents.map((item) => item.subagentSessionId));
+    const activeKeys = new Set(
+      subagentApprovals.map((item) => identity(item.subagentSessionId, item.id, item.operationId)),
+    );
+    let changed = false;
+    for (const [key, entry] of entries.current.entries()) {
+      if (!childSessionIds.has(entry.session)) continue;
+      if (entry.state.kind === "closed") continue;
+      if (!activeKeys.has(key)) {
+        entries.current.set(key, { session: entry.session, state: { kind: "closed" }, token: {} });
         changed = true;
       }
     }
@@ -60,12 +88,12 @@ export function useApprovals() {
     const previous = entries.current.get(key)?.state;
     if (previous && (previous.kind === "pending" || previous.kind === "confirmed" || previous.kind === "closed" || (previous.kind === "unknown" && previous.outcome !== outcome))) return;
     const token = {};
-    entries.current.set(key, { state: { kind: "pending", outcome }, token });
+    entries.current.set(key, { session, state: { kind: "pending", outcome }, token });
     publish();
     const response = await decideApproval(session, approval, outcome);
     if (entries.current.get(key)?.token !== token) return;
-    entries.current.set(key, { state: response.kind === "unknown" ? { kind: "unknown", outcome } : { kind: "confirmed", response }, token });
+    entries.current.set(key, { session, state: response.kind === "unknown" ? { kind: "unknown", outcome } : { kind: "confirmed", response }, token });
     publish();
   }
-  return { get, observe, submit };
+  return { get, observe, observeSubagentApprovals, submit };
 }

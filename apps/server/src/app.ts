@@ -31,6 +31,7 @@ import { ColdFollowCache } from "./session/cold-follow-cache.ts";
 import { registerSessionRoutes } from "./session/routes.ts";
 import { SessionDirectory } from "./session/directory.ts";
 import { registerDirectoryEvents } from "./session/directory-events.ts";
+import { SubagentRuntimeTracker } from "./session/subagent-tracker.ts";
 import { ApprovalService } from "./approval/service.ts";
 import { registerApprovalRoutes } from "./approval/routes.ts";
 import { createReadAttachmentTool } from "./attachments/read-tool.ts";
@@ -253,6 +254,7 @@ export async function createEventSessionApp(
         fallbackConfig: () => configuredModel(modelsConfig),
       }));
     }
+    const subagentTracker = new SubagentRuntimeTracker(agents, activePersistence);
     let directory = new SessionDirectory();
     agents.onLoaded((agent) => directory.observeAgent(agent));
     agents.onSessionCreated((session) => directory.register(session));
@@ -272,10 +274,12 @@ export async function createEventSessionApp(
       recovered = true;
     });
     app.addHook("preClose", async () => {
+      subagentTracker.close();
       // 活动 /compact 要先收到取消才能结束 HTTP 请求，关闭错误由 onClose 汇总。
       void agents.close().catch(() => {});
     });
     app.addHook("onClose", async () => {
+      subagentTracker.close();
       try {
         try {
           await agents.close();
@@ -287,7 +291,11 @@ export async function createEventSessionApp(
       }
     });
     const coldFollowCache = new ColdFollowCache();
-    registerSessionRoutes(app, sessionsPath, activePersistence, commands, agents, () => directory, { projectionStore, coldFollowCache });
+    registerSessionRoutes(app, sessionsPath, activePersistence, commands, agents, () => directory, {
+      projectionStore,
+      coldFollowCache,
+      subagentTracker,
+    });
     registerAttachmentRoutes(app, {
       store: attachmentStore,
       receipts: attachmentReceipts,

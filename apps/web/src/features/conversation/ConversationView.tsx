@@ -1,6 +1,8 @@
 import styles from "./ConversationView.module.css";
+import type { SubagentSummary } from "@mharness/session/contracts";
 import { latestReasoningLine, projectTools, type ToolView } from "../../session/tools.ts";
 import { ToolCard } from "./ToolCard.tsx";
+import { SubagentCatalogAction } from "./SubagentCatalogAction.tsx";
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type Ref } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
 import { DraftAttachmentBar, MessageAttachments, type LightboxImage } from "./AttachmentViews.tsx";
@@ -97,7 +99,7 @@ export function SessionNavigation({
   );
 }
 
-/** 显示所选会话标题、自然中文轮次状态及收起态侧栏展开入口。 */
+/** 显示所选会话标题、自然中文轮次状态、子 Agent 目录入口及收起态侧栏展开入口。 */
 export function ConversationHeader({
   selected,
   titles,
@@ -109,10 +111,23 @@ export function ConversationHeader({
   sidebarOpen,
   onOpenSidebar,
   toggleRef,
+  subagents,
+  inspectedSubagentId,
+  onOpenSubagent,
 }: Pick<
   ReturnType<typeof useConversation>,
   "selected" | "titles" | "state" | "compaction" | "selectionClearPending" | "directoryFailed" | "retryDirectory"
-> & { sidebarOpen: boolean; onOpenSidebar: () => void; toggleRef?: Ref<HTMLButtonElement> }) {
+> & {
+  sidebarOpen: boolean;
+  onOpenSidebar: () => void;
+  toggleRef?: Ref<HTMLButtonElement>;
+  /** 当前父会话关联的子 Agent 摘要列表。 */
+  subagents?: readonly SubagentSummary[];
+  /** 当前右侧面板正在查看的子会话标识。 */
+  inspectedSubagentId?: string | null;
+  /** 点击子 Agent 目录项后打开右侧只读面板。 */
+  onOpenSubagent?: (subagentSessionId: string) => void;
+}) {
   return (
     <header className={"conversation-header " + styles["conversation-header"]}>
       <div className={styles["header-main"]}>
@@ -141,9 +156,19 @@ export function ConversationHeader({
           <p role="status">正在清除恢复提示</p>
         ) : null}
       </div>
-      {!sidebarOpen && directoryFailed && <p role="alert">目录读取失败 <Button onClick={retryDirectory}>重试目录</Button></p>}
-      {compaction.label && <p role="status">{compaction.label}</p>}
-      {compaction.activityLabel && <p role="status">{compaction.activityLabel}</p>}
+      <div className={styles["header-actions"]}>
+        {!sidebarOpen && directoryFailed && <p role="alert">目录读取失败 <Button onClick={retryDirectory}>重试目录</Button></p>}
+        {compaction.label && <p role="status">{compaction.label}</p>}
+        {compaction.activityLabel && <p role="status">{compaction.activityLabel}</p>}
+        {selected && subagents && subagents.length > 0 && onOpenSubagent && (
+          <SubagentCatalogAction
+            key={selected ?? "none"}
+            subagents={subagents}
+            inspectedSubagentId={inspectedSubagentId}
+            onSelect={onOpenSubagent}
+          />
+        )}
+      </div>
     </header>
   );
 }
@@ -172,8 +197,53 @@ function TurnRunningFooter({ label, eventTime }: { label: string; eventTime?: nu
 
 type ScrollLedger = { top: number; maxTop: number; matchMaxTop: boolean };
 
-/** 显示当前会话消息与同步反馈；单一持久 ResizeObserver 驱动跟随置底，程序滚动账本避免误判用户上滚。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction, hasQueuedItems, retrySubmission, onPreviewImage }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[]; /** 当前会话存在待发队列项时隐藏空会话引导文案。 */ hasQueuedItems?: boolean; /** 重试处于 `uncertain` 态的空闲提交（沿用原 `requestId` 与完整载荷）。 */ retrySubmission?: () => void | Promise<void>; /** 单击图片缩略图时的原图预览回调。 */ onPreviewImage?: (image: LightboxImage) => void }) {
+/** 显示当前会话消息与同步反馈；单一持久 ResizeObserver 驱动跟随置底，程序滚动账本避免误判用户上滚；支持只读模式供子会话面板复用。 */
+export function MessageStream({
+  visibleMessages,
+  submission,
+  state,
+  selected,
+  confirmedRecord,
+  notice,
+  controller,
+  setText,
+  approvals,
+  isTurnRunning,
+  cancel,
+  tools,
+  sendScrollToken,
+  compaction,
+  hasQueuedItems,
+  retrySubmission,
+  onPreviewImage,
+  readOnly = false,
+  subagents,
+  onOpenSubagent,
+}: Pick<
+  ReturnType<typeof useConversation>,
+  "visibleMessages" | "state" | "selected" | "controller" | "isTurnRunning"
+> &
+  Partial<
+    Pick<
+      ReturnType<typeof useConversation>,
+      "submission" | "confirmedRecord" | "notice" | "setText" | "cancel" | "sendScrollToken" | "compaction"
+    >
+  > & {
+    approvals: Pick<ReturnType<typeof useConversation>["approvals"], "get">;
+    tools?: readonly ToolView[];
+    /** 当前会话存在待发队列项时隐藏空会话引导文案。 */
+    hasQueuedItems?: boolean;
+    /** 重试处于 `uncertain` 态的空闲提交（沿用原 `requestId` 与完整载荷）。 */
+    retrySubmission?: () => void | Promise<void>;
+    /** 单击图片缩略图时的原图预览回调。 */
+    onPreviewImage?: (image: LightboxImage) => void;
+    /** 只读观察模式（如子 Agent 钻取面板），隐藏父交互空态与重试/取消控件。 */
+    readOnly?: boolean;
+    /** 当前父会话聚合的子 Agent 摘要列表，供 `delegate_task` 委托卡使用。 */
+    subagents?: readonly SubagentSummary[];
+    /** 点击 `delegate_task` 委托卡时打开右侧只读面板的回调。 */
+    onOpenSubagent?: (subagentSessionId: string) => void;
+  }) {
   const area = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
@@ -261,7 +331,8 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
   return (
     <div className={"messages " + styles["messages"]} aria-live="polite" ref={area} onScroll={onScroll}>
       <div className={"messages-column " + styles["messages-column"]} ref={column}>
-          {visibleMessages.length === 0 &&
+          {!readOnly &&
+            visibleMessages.length === 0 &&
             !submission &&
             !hasQueuedItems &&
             !state.agentError &&
@@ -315,7 +386,16 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                 );
               }
               if (entry.kind === "tool") {
-                return <ToolCard key={`${selected}:${entry.tool.key}`} tool={entry.tool} approvals={approvals} sessionId={selected ?? ""} />;
+                return (
+                  <ToolCard
+                    key={`${selected}:${entry.tool.key}`}
+                    tool={entry.tool}
+                    approvals={approvals}
+                    sessionId={selected ?? ""}
+                    subagents={subagents}
+                    onOpenSubagent={onOpenSubagent}
+                  />
+                );
               }
               const message = entry.message;
               if (message.role === "系统") return <p key={message.key} role="status">{message.text}</p>;
@@ -354,7 +434,7 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                 </article>
               );
             })}
-          {submission && !confirmedRecord && (
+          {!readOnly && submission && !confirmedRecord && (
             <article className={"user " + styles["user"]} aria-label="用户消息">
               {submission.text && <p>{submission.text}</p>}
               {submission.attachments && submission.attachments.length > 0 && (
@@ -380,25 +460,25 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                     if (submission.status === "uncertain" && retrySubmission) {
                       void retrySubmission();
                     } else {
-                      setText(submission.text);
+                      setText?.(submission.text);
                     }
                   }}
                 >
                   重试此消息
                 </Button>
               )}
-              {submission.status === "busy" && !isTurnRunning && (
+              {submission.status === "busy" && !isTurnRunning && cancel && (
                 <Button onClick={() => void cancel()}>
                   取消任务
                 </Button>
               )}
             </article>
           )}
-          {notice && <p role="status">{notice}</p>}
+          {!readOnly && notice && <p role="status">{notice}</p>}
           {selected && isTurnRunning && (
             <TurnRunningFooter
-              key={`${selected}:${turnInfo?.turn ?? "pending"}:${compaction.isCompacting ? "compact" : "turn"}`}
-              label={compaction.isCompacting ? "正在压缩上下文…" : "正在思考…"}
+              key={`${selected}:${turnInfo?.turn ?? "pending"}:${compaction?.isCompacting ? "compact" : "turn"}`}
+              label={compaction?.isCompacting ? "正在压缩上下文…" : "正在思考…"}
               eventTime={turnInfo?.time}
             />
           )}

@@ -33,6 +33,7 @@ import type { SessionCommandController } from "../commands.ts";
 import { ColdFollowCache } from "./cold-follow-cache.ts";
 import { followSession } from "./follow.ts";
 import { SessionDirectory } from "./directory.ts";
+import type { SubagentRuntimeTracker } from "./subagent-tracker.ts";
 
 const jsonMediaType = /^[\t ]*application\/json[\t ]*(?:;[\t ]*(?:[!#$%&'*+.^_`|~\w-]+=(?:[!#$%&'*+.^_`|~\w-]+|"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*")[\t ]*)?)*$/i;
 const emptyProjectionStore: Pick<SessionProjectionStore, "list"> = { list: async () => new Map() };
@@ -46,10 +47,11 @@ export interface CompactCommands {
   compact?(request: CompactRequest & { sessionId: string }): Promise<CompactResponse | { code: "compaction_id_conflict" } | { commandId: string; result: { kind: "error"; text: string } }>;
 }
 
-/** 会话路由可选装配项：提供独立目录投影存储、冷观察缓存及空会话发布回调。 */
+/** 会话路由可选装配项：提供独立目录投影存储、冷观察缓存、子会话聚合器及空会话发布回调。 */
 export interface RegisterSessionRoutesOptions {
   readonly projectionStore?: SessionProjectionStore;
   readonly coldFollowCache?: ColdFollowCache;
+  readonly subagentTracker?: Pick<SubagentRuntimeTracker, "snapshotForParent" | "subscribe">;
   readonly publishCreatedEmptySession?: (header: SessionHeader) => void;
 }
 
@@ -61,7 +63,7 @@ export interface RegisterSessionRoutesOptions {
  * @param commands - 接收已校验的提交、队列操作和取消命令；可选命令未装配时返回不可用。
  * @param agents - 供 follow 观察已加载 Agent 及广播空会话创建，订阅不触发加载。
  * @param directoryProvider - 提供当前实例的目录投影，必须在装配时提供。
- * @param options - 可选目录投影存储、冷观察缓存与空会话创建发布回调。
+ * @param options - 可选目录投影存储、冷观察缓存、子会话聚合器与空会话创建发布回调。
  */
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -320,6 +322,10 @@ export function registerSessionRoutes(
     const params = sessionParamsSchema.safeParse(request.params);
     if (!params.success) return reply.code(400).send({ code: "invalid_request" });
     const { sessionId } = params.data;
+    // 子会话自身不具备下级聚合视图，仅对非子会话传入 subagentTracker。
+    const trackerForFollow = options?.subagentTracker && !(await isSubagentTarget(sessionId))
+      ? options.subagentTracker
+      : undefined;
     const connection = new AbortController();
     const release = () => {
       connections.delete(close);
@@ -332,6 +338,7 @@ export function registerSessionRoutes(
       sessionId,
       connection.signal,
       (error) => app.log.error({ err: error }, "会话订阅失败"),
+      trackerForFollow,
     ));
     const close = () => {
       connection.abort();

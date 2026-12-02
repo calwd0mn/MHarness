@@ -57,6 +57,15 @@
   line-height: 16px;
 }
 
+.source {
+  padding: 1px 6px;
+  border-radius: var(--mh-radius-detail);
+  background: var(--mh-surface);
+  color: var(--mh-text);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .counter {
   flex: none;
   padding: 1px 8px;

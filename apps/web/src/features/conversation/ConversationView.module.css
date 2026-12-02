@@ -11,6 +11,18 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
+.shell-with-drawer {
+  grid-template-columns: 256px minmax(0, 1fr) minmax(320px, 440px);
+}
+.shell-collapsed-with-drawer {
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 440px);
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
 .sidebar {
   display: flex;
   flex-direction: column;
