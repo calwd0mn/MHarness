@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { LlmError, type ModelAdapter, type ModelMessage, type StreamChunk } from "../adapter.ts";
+import { LlmError, type ModelAdapter, type ModelMessage, type ModelModality, type StreamChunk } from "../adapter.ts";
+
+/** 直连 DeepSeek Adapter 声明支持的输入模态。 */
+export const DEEPSEEK_INPUT_MODALITIES: readonly ModelModality[] = Object.freeze(["text"]);
 
 const eventSchema = z.object({
   choices: z.array(z.object({ delta: z.object({ content: z.string().nullable().optional(), reasoning_content: z.string().nullable().optional(), tool_calls: z.array(z.object({ index: z.number().int().nonnegative(), id: z.string().optional(), function: z.object({ name: z.string().optional(), arguments: z.string().optional() }).optional() })).optional() }).optional(),
@@ -65,6 +68,7 @@ export type DeepSeekOptions = Readonly<{ apiKey: string; baseUrl?: string; fetch
 
 /**
  * 创建绑定连接凭据的 DeepSeek Chat Completions Adapter。
+ * 静态声明 `inputModalities: ["text"]`（仅支持纯文本输入，调用方据此执行新图前置拦截与历史图片降级）。
  * 不支持的显式结束原因在收到 DONE 后以 PROTOCOL 失败，不推断成功或调用方取消。
  * 每次生成至多发送一次请求；超时或取消会中止请求并释放本地 reader、计时器和监听器，
  * 不等待不合作的传输或取消回调完成。
@@ -86,6 +90,7 @@ export function createDeepSeekAdapter(options: DeepSeekOptions): ModelAdapter {
   return {
     includesAssistantReasoning: includesReasoning,
     modelInfo: { defaultReasoningEffort: "none", supportedReasoningEfforts: ["none", "low", "high", "max"] },
+    inputModalities: DEEPSEEK_INPUT_MODALITIES,
     validateParams(params) {
       if (params.reasoningEffort !== "none" && (params.temperature !== undefined || params.topP !== undefined)) throw new RangeError("推理模式不支持采样参数");
       if (params.maxOutputTokens !== undefined && params.maxOutputTokens > 393216) throw new RangeError("maxOutputTokens 超出模型限制");

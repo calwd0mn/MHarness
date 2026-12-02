@@ -189,6 +189,8 @@ export interface ModelAdapter {
   readonly defaultParams?: Omit<GenerationParams, "stop">;
   /** 当前 Adapter 模型的能力和可记录默认值。 */
   readonly modelInfo?: ModelInfo;
+  /** 当前 Adapter 静态声明的可接受输入模态；实现 `resolveModel` 时不回退此字段。 */
+  readonly inputModalities?: readonly ModelModality[];
 
   /**
    * 按模型标识动态解析单模型能力；实现此方法后 Runtime 以该方法返回值作为单模型能力的完整来源，不再跨字段回退静态 modelBudgets 或 modelInfo。

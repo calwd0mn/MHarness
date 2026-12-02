@@ -283,3 +283,65 @@ test("真实空推理块与缺省推理均发送空串但只为空块计费", as
   assert.deepEqual(wireMessages, [{ role: "assistant", content: "", reasoning_content: "" }, { role: "assistant", content: "", reasoning_content: "" }]);
   assert.deepEqual(costs, [4, 8]);
 });
+
+test("DeepSeek Adapter 声明纯文本模态，历史图片在请求准备阶段降级为占位文本", async () => {
+  const { Session } = await import("@mharness/session/server");
+  const { createRequestPreparer } = await import("../../agent/request-context.ts");
+  const { routeSupportsImages } = await import("../request-projection.ts");
+  const wireMessages: unknown[] = [];
+  const adapter = createDeepSeekAdapter({
+    apiKey: "fake",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
+      wireMessages.push(...body.messages);
+      return new Response('data: {"choices":[{"delta":{"content":"收到"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    },
+  });
+  const runtime = new LlmRuntime({ deepseek: adapter });
+  const prepared = runtime.prepare({ provider: "deepseek", model: "deepseek-v4-pro" });
+  assert.deepEqual(prepared.inputModalities, ["text"]);
+  assert.ok(Object.isFrozen(prepared.inputModalities));
+  assert.equal(routeSupportsImages(prepared.inputModalities), false);
+
+  const session = new Session({ sessionId: "deepseek-history-image", createdAt: 1 });
+  session.append({ type: "turn/start", data: { turn: 1 } });
+  session.append({
+    type: "user/message",
+    surfaceOp: "append",
+    data: {
+      turn: 1,
+      id: "u1",
+      requestId: "r1",
+      role: "user",
+      source: { kind: "user" },
+      content: [
+        { type: "text", text: "分析一下" },
+        {
+          type: "image",
+          attachment: {
+            attachmentId: `sha256:${"a".repeat(64)}`,
+            mediaType: "image/png",
+            bytes: 128,
+            width: 100,
+            height: 80,
+            name: "diagram.png",
+          },
+        },
+      ],
+    },
+  });
+
+  const { prepared: reqPrepared, input } = await createRequestPreparer({
+    runtime,
+    config: () => ({ provider: "deepseek", model: "deepseek-v4-pro" }),
+    systemPrompt: () => "sys",
+    tools: () => [],
+  })(session);
+  const chunks = await collect(reqPrepared.generate(input, new AbortController().signal));
+  assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "stop" } });
+  assert.equal(wireMessages.length, 2);
+  const userWire = wireMessages[1] as { role: string; content: string };
+  assert.equal(userWire.role, "user");
+  assert.match(userWire.content, /分析一下/);
+  assert.match(userWire.content, new RegExp(`\\[历史图片已省略 id=sha256:${"a".repeat(64)} name="diagram\\.png"`));
+});

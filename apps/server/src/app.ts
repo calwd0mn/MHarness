@@ -18,7 +18,7 @@ import { ToolRegistry } from "./tools/registry.ts";
 import type { RunTurn } from "./agent/react-agent.ts";
 import { SessionCommandController } from "./commands.ts";
 import { createMockAdapter } from "./model/providers/mock.ts";
-import { createDeepSeekAdapter } from "./model/providers/deepseek.ts";
+import { createDeepSeekAdapter, DEEPSEEK_INPUT_MODALITIES } from "./model/providers/deepseek.ts";
 import {
   MODELS_CONFIG_ENV,
   createPiAiAdapters,
@@ -233,6 +233,8 @@ export async function createEventSessionApp(
     const resolveInputModalities = () => {
       try {
         const cfg = configuredModel(modelsConfig);
+        // deepseek 以工厂函数注册以便按次读取环境变量，静态查表直接复用其固定模态声明。
+        if (cfg.provider === "deepseek") return DEEPSEEK_INPUT_MODALITIES;
         // 经 listModels 静态查表解析模态，避免无 API Key 时调用 prepare() 抛错。
         return runtime.listModels(cfg.provider).find((item) => item.id === cfg.model)?.inputModalities;
       } catch {

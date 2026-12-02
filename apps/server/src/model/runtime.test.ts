@@ -456,3 +456,34 @@ test("ResolvedModelDescriptor 绑定快照的 validateParams 与 generate 在 pr
   // 新的 prepare() 读取新快照 v2
   assert.throws(() => runtime.prepare({ provider: "dyn", model: "m1" }), /快照 v2 已移除模型/);
 });
+
+test("静态 Adapter 可声明 inputModalities 并冻结快照，动态 resolveModel 不回退静态 inputModalities", () => {
+  const mutable: ("text" | "image")[] = ["text"];
+  const runtime = new LlmRuntime({
+    staticText: {
+      ...createMockAdapter(() => [{ chunk: stopChunk }]),
+      inputModalities: mutable,
+    },
+    dynamicNoModalities: {
+      ...createMockAdapter(() => [{ chunk: stopChunk }]),
+      inputModalities: ["text"],
+      resolveModel(model) {
+        return { id: model, name: model };
+      },
+    },
+  });
+
+  const prepared = runtime.prepare({ provider: "staticText", model: "m1" });
+  const derived = runtime.prepareForSameRoute(prepared, { provider: "staticText", model: "m1" });
+  assert.deepEqual(prepared.inputModalities, ["text"]);
+  assert.deepEqual(derived.inputModalities, ["text"]);
+  assert.ok(Object.isFrozen(prepared.inputModalities));
+  assert.ok(Object.isFrozen(derived.inputModalities));
+  mutable.push("image");
+  assert.deepEqual(prepared.inputModalities, ["text"]);
+  assert.deepEqual(derived.inputModalities, ["text"]);
+
+  // 实现 resolveModel 时整体走动态边界，不跨字段回退静态 inputModalities
+  const dynamicPrepared = runtime.prepare({ provider: "dynamicNoModalities", model: "m1" });
+  assert.equal("inputModalities" in dynamicPrepared, false);
+});

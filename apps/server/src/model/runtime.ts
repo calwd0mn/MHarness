@@ -28,7 +28,7 @@ export type ModelConfig = ModelRoute & Readonly<{
 export interface PreparedModel {
   /** 当前模型的本地容量快照，缺省表示没有声明。 */
   readonly modelBudget?: ModelBudget;
-  /** 当前模型可接受的输入模态快照，静态 Adapter 未声明时省略。 */
+  /** 当前模型可接受的输入模态快照，未声明时省略。 */
   readonly inputModalities?: readonly ModelModality[];
   /** Adapter 明确支持关闭推理时，可作为摘要推理设置使用的值。 */
   readonly disableReasoningEffort?: "none";
@@ -208,7 +208,8 @@ export class LlmRuntime {
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(defaultOutputTokens === undefined ? {} : { defaultOutputTokens }),
     }) : undefined;
-    const inputModalities = resolved?.inputModalities ? Object.freeze([...resolved.inputModalities]) : undefined;
+    const rawModalities = dynamic ? resolved?.inputModalities : adapter.inputModalities;
+    const inputModalities = rawModalities ? Object.freeze([...rawModalities]) : undefined;
     if (options.recordable && config.params?.temperature === undefined && adapter.defaultParams?.temperature !== undefined) {
       throw new TypeError("当前日志不能记录未显式覆盖的模型默认温度");
     }
@@ -254,6 +255,7 @@ export class LlmRuntime {
           ...(adapter.defaultParams === undefined ? {} : { defaultParams: adapter.defaultParams }),
           ...(adapter.modelBudgets === undefined ? {} : { modelBudgets: adapter.modelBudgets }),
           ...(adapter.modelInfo === undefined ? {} : { modelInfo: adapter.modelInfo }),
+          ...(adapter.inputModalities === undefined ? {} : { inputModalities: adapter.inputModalities }),
           ...(adapter.listModels ? { listModels: () => adapter.listModels!() } : {}),
           ...(adapterIncludes ? { includesAssistantReasoning: adapterIncludes } : {}),
           resolveModel: () => resolved,
