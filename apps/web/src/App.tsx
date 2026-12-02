@@ -75,6 +75,7 @@ export function App() {
           canQueueWhenRunning={true}
           onQueue={conversation.queueMessage}
           onAttachmentBlocked={conversation.notifyAttachmentBlocked}
+          onPreviewImage={setLightboxImage}
         />
       </section>
       {drawerOpen && conversation.inspectedSubagentId && (

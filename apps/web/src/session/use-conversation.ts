@@ -43,6 +43,7 @@ import {
   getAttachmentBlockingReason,
   serializePromptContent,
   toPendingAttachmentViews,
+  validateDraftFile,
   type AttachmentUploadTransport,
   type AttachmentUploader,
   type DraftAttachment,
@@ -177,6 +178,7 @@ export function useConversation(options?: UseConversationOptions) {
   const [draftAttachments, setDraftAttachments] = useState<Record<string, DraftAttachment[]>>({});
   const draftAttachmentsRef = useRef<Record<string, DraftAttachment[]>>(draftAttachments);
   draftAttachmentsRef.current = draftAttachments;
+  const lastAttachmentNoticeRef = useRef<string | null>(null);
   const objectUrlsRef = useRef(new Set<string>());
   const uploaderRef = useRef<AttachmentUploader | null>(null);
   if (!uploaderRef.current) {
@@ -353,13 +355,35 @@ export function useConversation(options?: UseConversationOptions) {
       });
   }
 
-  /** 向当前会话（或欢迎态）添加待上传附件并自动加入并发上传队列。 */
+  /** 向当前会话（或欢迎态）添加待上传附件并自动加入并发上传队列；不合规文件在上传前拦截并给出提示。 */
   function addAttachments(files: FileList | readonly File[]) {
     const fileArray = Array.from(files);
     if (fileArray.length === 0) return;
     const targetSessionId = selectedRef.current;
-    const created: DraftAttachment[] = fileArray.map((file) => {
-      const isImage = file.type.startsWith("image/");
+    if (creatingRef.current && targetSessionId === null) return;
+    const validFiles: File[] = [];
+    const rejections: string[] = [];
+    for (const file of fileArray) {
+      const reason = validateDraftFile(file);
+      if (reason) {
+        rejections.push(reason);
+      } else {
+        validFiles.push(file);
+      }
+    }
+    if (rejections.length > 0) {
+      const message = rejections.join("；");
+      lastAttachmentNoticeRef.current = message;
+      setNotice(message);
+    } else if (lastAttachmentNoticeRef.current !== null) {
+      const prevAttachmentNotice = lastAttachmentNoticeRef.current;
+      lastAttachmentNoticeRef.current = null;
+      setNotice((current) => (current === prevAttachmentNotice ? "" : current));
+    }
+    if (validFiles.length === 0) return;
+    const created: DraftAttachment[] = validFiles.map((file) => {
+      const normalizedMime = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+      const isImage = normalizedMime.startsWith("image/");
       let previewUrl: string | undefined;
       if (isImage) {
         previewUrl = URL.createObjectURL(file);
@@ -370,7 +394,7 @@ export function useConversation(options?: UseConversationOptions) {
         file,
         name: file.name || (isImage ? "image.png" : "attachment.bin"),
         size: file.size,
-        mediaType: file.type || "application/octet-stream",
+        mediaType: normalizedMime || "application/octet-stream",
         isImage,
         ...(previewUrl ? { previewUrl } : {}),
         status: "queued",

@@ -545,6 +545,8 @@ type ComposerProps = Pick<
   attachmentBlockingReason?: string;
   /** 处于阻断态时按 Enter 触发的可选提示回调。 */
   onAttachmentBlocked?: (reason: string) => void;
+  /** 单击草稿区图片缩略图时的原图预览回调。 */
+  onPreviewImage?: (image: LightboxImage) => void;
 };
 
 /** 显示当前会话的受控输入区，支持自动增高、IME 守卫、附件选择/粘贴/拖拽、提交门禁与发送/取消合一主按钮。 */
@@ -566,6 +568,7 @@ export function Composer({
   retryAttachment,
   attachmentBlockingReason,
   onAttachmentBlocked,
+  onPreviewImage,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -698,6 +701,7 @@ export function Composer({
           disabled={creating}
           onRemove={(id) => removeAttachment?.(id)}
           onRetry={(id) => retryAttachment?.(id)}
+          onPreviewImage={onPreviewImage}
         />
       )}
       <div className={styles["composer-row"]}>
@@ -747,7 +751,7 @@ export function Composer({
         {showCancel ? (
           <Button
             type="button"
-            className={"composer-action " + styles["composer-action"]}
+            className={`composer-action ${styles["composer-action"]} ${styles["composer-action-cancel"]}`}
             aria-label="取消任务"
             title="取消任务"
             disabled={!selected}

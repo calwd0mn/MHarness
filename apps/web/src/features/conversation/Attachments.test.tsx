@@ -164,6 +164,42 @@ describe("useConversation 附件上传、提交门禁、错误恢复与队列投
     });
   }
 
+  test("addAttachments 在触发上传前拦截超限图片/文件与 SVG 并放行同批次合规文件，后续全合规批次仅清除旧预检提示", async () => {
+    const uploadedNames: string[] = [];
+    const harness = mountConversation((req) => {
+      const url = new URL(req.url, "http://localhost");
+      uploadedNames.push(url.searchParams.get("filename") ?? "");
+      return Promise.resolve(makeImageReceipt(`rcpt_${uploadedNames.length}`, url.searchParams.get("filename") ?? "ok.png"));
+    });
+
+    const oversizedImg = makeFile("huge.png", "image/png", "x");
+    Object.defineProperty(oversizedImg, "size", { value: 10 * 1024 * 1024 + 1 });
+    const oversizedFile = makeFile("archive.zip", "application/zip", "x");
+    Object.defineProperty(oversizedFile, "size", { value: 50 * 1024 * 1024 + 1 });
+    const svg = makeFile("icon.svg", "image/svg+xml", "<svg></svg>");
+    const validFirst = makeFile("ok1.png", "image/png", "png");
+
+    // 同批次混合投放：不合规项拦截并提示原因，合规项正常上传
+    await act(async () => {
+      harness.current.addAttachments([oversizedImg, validFirst, oversizedFile, svg]);
+    });
+    expect(uploadedNames).toEqual(["ok1.png"]);
+    expect(harness.current.attachments).toHaveLength(1);
+    expect(harness.current.attachments[0]?.name).toBe("ok1.png");
+    expect(harness.current.notice).toContain("huge.png");
+    expect(harness.current.notice).toContain("archive.zip");
+    expect(harness.current.notice).toContain("icon.svg");
+
+    // 后续全合规批次正常上传并清除旧预检提示
+    const validSecond = makeFile("ok2.png", "image/png", "png");
+    await act(async () => {
+      harness.current.addAttachments([validSecond]);
+    });
+    expect(uploadedNames).toEqual(["ok1.png", "ok2.png"]);
+    expect(harness.current.attachments).toHaveLength(2);
+    expect(harness.current.notice).toBe("");
+  });
+
   test("欢迎态添加图片自动无 sessionId 上传、上传中拦截提交、就绪后纯附件建会话提交并立即缓存 [图片] 标题", async () => {
     const uploadDeferred = makeDeferred<AttachmentUploadResponse>();
     const uploadRequests: AttachmentUploadRequest[] = [];
@@ -784,6 +820,7 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
     const removeAttachment = vi.fn();
     const retryAttachment = vi.fn();
     const onAttachmentBlocked = vi.fn();
+    const onPreviewImage = vi.fn();
 
     const uploadingDraft: DraftAttachment = {
       id: "d1",
@@ -808,6 +845,30 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
       error: "附件大小超过允许上限",
     };
 
+    const queuedDraft: DraftAttachment = {
+      id: "d3",
+      file: makeFile("wait.png", "image/png"),
+      name: "wait.png",
+      size: 512,
+      mediaType: "image/png",
+      isImage: true,
+      previewUrl: "blob:draft-3",
+      status: "queued",
+      progress: 0,
+    };
+    const errorImgDraft: DraftAttachment = {
+      id: "d4",
+      file: makeFile("broken.png", "image/png"),
+      name: "broken.png",
+      size: 768,
+      mediaType: "image/png",
+      isImage: true,
+      previewUrl: "blob:draft-4",
+      status: "error",
+      progress: 0,
+      error: "网络异常，附件上传失败",
+    };
+
     act(() => {
       root.render(
         <Composer
@@ -821,7 +882,7 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
           isTurnRunning={true}
           canQueueWhenRunning={true}
           onQueue={vi.fn()}
-          attachments={[uploadingDraft, errorDraft]}
+          attachments={[uploadingDraft, errorDraft, queuedDraft, errorImgDraft]}
           addAttachments={vi.fn()}
           removeAttachment={removeAttachment}
           retryAttachment={retryAttachment}
@@ -831,13 +892,24 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
       );
     });
 
-    // 内联阻断提示 + 运行态不误切回「取消任务」+ 主按钮禁用
-    const status = container.querySelector('[role="status"]');
-    expect(status?.textContent).toContain("存在上传失败的附件");
+    // 不渲染底部阻断提示文案 + 运行态不误切回「取消任务」+ 主按钮禁用
+    expect(container.querySelector('[role="status"]')).toBeNull();
     const submitBtn = container.querySelector<HTMLButtonElement>('button[aria-label="发送"]');
     expect(submitBtn).not.toBeNull();
     expect(submitBtn?.disabled).toBe(true);
     expect(container.querySelector('button[aria-label="取消任务"]')).toBeNull();
+
+    // 上传中/排队图片展示圆形进度条蒙版、aria-describedby 关联仅含文件名的上方气泡且不展示字节大小
+    const progressBars = Array.from(container.querySelectorAll('[role="progressbar"]'));
+    expect(progressBars.map((node) => node.getAttribute("aria-valuenow"))).toEqual(["45", "0"]);
+    const tooltips = Array.from(container.querySelectorAll('[role="tooltip"]')).map((node) => node.textContent);
+    expect(tooltips).toContain("shot.png");
+    expect(tooltips).toContain("附件大小超过允许上限");
+    expect(tooltips).toContain("网络异常，附件上传失败");
+    const described = container.querySelector('[aria-describedby="draft-tooltip-d1"]');
+    expect(described).not.toBeNull();
+    expect(container.textContent).not.toContain("1.0 KB");
+    expect(container.textContent).not.toContain("2.0 KB");
 
     // Enter 被拦截并触发提示回调
     const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
@@ -847,17 +919,20 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
     expect(send).not.toHaveBeenCalled();
     expect(onAttachmentBlocked).toHaveBeenCalledWith("存在上传失败的附件，请重试或移除后再发送");
 
-    // 失败重试与移除按钮可用
+    // 失败重试（通用文件与图片蒙版重试图标）与移除按钮可用
     const retryBtn = container.querySelector<HTMLButtonElement>('button[aria-label="重试 bad.csv"]');
+    const retryImgBtn = container.querySelector<HTMLButtonElement>('button[aria-label="重试 broken.png"]');
     const removeBtn = container.querySelector<HTMLButtonElement>('button[aria-label="移除 shot.png"]');
     act(() => {
       retryBtn?.click();
+      retryImgBtn?.click();
       removeBtn?.click();
     });
     expect(retryAttachment).toHaveBeenCalledWith("d2");
+    expect(retryAttachment).toHaveBeenCalledWith("d4");
     expect(removeAttachment).toHaveBeenCalledWith("d1");
 
-    // 全部就绪时允许无文本提交
+    // 全部就绪时移除上传进度蒙版并允许无文本提交
     const readyDraft: DraftAttachment = {
       ...uploadingDraft,
       status: "ready",
@@ -880,9 +955,17 @@ describe("附件 UI 交互：Composer、MessageStream、QueueDock 与 ImageLight
           addAttachments={vi.fn()}
           removeAttachment={removeAttachment}
           retryAttachment={retryAttachment}
+          onPreviewImage={onPreviewImage}
         />,
       );
     });
+    expect(container.querySelector('[role="progressbar"]')).toBeNull();
+    const previewBtn = container.querySelector<HTMLButtonElement>('button[aria-label="预览图片 shot.png"]');
+    expect(previewBtn).not.toBeNull();
+    act(() => {
+      previewBtn?.click();
+    });
+    expect(onPreviewImage).toHaveBeenCalledWith({ src: "blob:draft-1", alt: "shot.png" });
     const enabledSubmit = container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
     expect(enabledSubmit.disabled).toBe(false);
     act(() => {

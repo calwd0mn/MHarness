@@ -186,6 +186,45 @@ export function attachmentDownloadUrl(sessionId: string, attachmentId: string, a
   return `${api}/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`;
 }
 
+/** 默认单张图片上传字节上限：10 MiB，与服务端默认限额保持一致。 */
+export const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** 默认单个通用文件上传字节上限：50 MiB，与服务端默认限额保持一致。 */
+export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+/** 待预检的草稿文件最小元数据形状。 */
+export interface DraftFileDescriptor {
+  readonly name: string;
+  readonly size: number;
+  readonly type: string;
+}
+
+/**
+ * 在发起网络上传前预检单个文件的格式与大小限制（单图 10 MiB、单文件 50 MiB、拒绝 SVG）。
+ * @param file - 待上传文件或其最小元数据对象。
+ * @param limits - 可选覆盖的单图/单文件字节上限。
+ * @returns 不合规时返回面向用户的可读中文原因；合规时返回 `undefined`。
+ */
+export function validateDraftFile(
+  file: DraftFileDescriptor,
+  limits: { readonly maxImageBytes?: number; readonly maxFileBytes?: number } = {},
+): string | undefined {
+  const mime = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+  const isImage = mime.startsWith("image/");
+  const displayName = file.name.trim() || (isImage ? "图片" : "文件");
+  if (mime === "image/svg+xml" || (!mime && displayName.toLowerCase().endsWith(".svg"))) {
+    return `${displayName}：不支持 SVG 格式作为图片附件`;
+  }
+  const maxImageBytes = limits.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  const maxFileBytes = limits.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  if (isImage && file.size > maxImageBytes) {
+    return `${displayName} 超过单张图片上限（${formatAttachmentBytes(maxImageBytes)}）`;
+  }
+  if (!isImage && file.size > maxFileBytes) {
+    return `${displayName} 超过单个文件上限（${formatAttachmentBytes(maxFileBytes)}）`;
+  }
+  return undefined;
+}
+
 /**
  * 将字节长度格式化为紧凑可读大小文本（B / KB / MB）。
  * @param bytes - 非负字节数。

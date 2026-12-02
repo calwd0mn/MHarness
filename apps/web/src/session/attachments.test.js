@@ -4,11 +4,14 @@ import {
   attachmentDownloadUrl,
   buildPromptContent,
   createAttachmentUploader,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_IMAGE_BYTES,
   deriveAttachmentFallbackTitle,
   extractErrorCode,
   formatAttachmentBytes,
   formatAttachmentError,
   serializePromptContent,
+  validateDraftFile,
 } from "./attachments.ts";
 
 function makeDeferred() {
@@ -249,4 +252,29 @@ test("deriveAttachmentFallbackTitle、attachmentDownloadUrl 与 formatAttachment
   assert.equal(formatAttachmentBytes(512), "512 B");
   assert.equal(formatAttachmentBytes(1536), "1.5 KB");
   assert.equal(formatAttachmentBytes(2 * 1024 * 1024), "2.0 MB");
+});
+
+test("validateDraftFile 在触发上传前拦截超限图片、超限文件与 SVG 并放行合规文件", () => {
+  assert.equal(validateDraftFile({ name: "ok.png", size: DEFAULT_MAX_IMAGE_BYTES, type: "image/png" }), undefined);
+  assert.equal(validateDraftFile({ name: "ok.pdf", size: DEFAULT_MAX_FILE_BYTES, type: "application/pdf" }), undefined);
+  assert.equal(validateDraftFile({ name: "empty.txt", size: 0, type: "text/plain" }), undefined);
+  assert.equal(validateDraftFile({ name: "upper.png", size: 512, type: "IMAGE/PNG; charset=binary" }), undefined);
+
+  const svgReason = validateDraftFile({ name: "vector.svg", size: 128, type: "image/svg+xml" });
+  assert.match(svgReason ?? "", /SVG/i);
+
+  const svgExtReason = validateDraftFile({ name: "no-mime.SVG", size: 128, type: "" });
+  assert.match(svgExtReason ?? "", /SVG/i);
+
+  const bigImgReason = validateDraftFile({ name: "   ", size: DEFAULT_MAX_IMAGE_BYTES + 1, type: "IMAGE/PNG" });
+  assert.match(bigImgReason ?? "", /图片.*10\.0 MB/);
+
+  const bigFileReason = validateDraftFile({ name: "", size: DEFAULT_MAX_FILE_BYTES + 1, type: "application/zip" });
+  assert.match(bigFileReason ?? "", /文件.*50\.0 MB/);
+
+  const customLimitReason = validateDraftFile(
+    { name: "small.png", size: 2048, type: "image/png" },
+    { maxImageBytes: 1024 },
+  );
+  assert.match(customLimitReason ?? "", /1\.0 KB/);
 });

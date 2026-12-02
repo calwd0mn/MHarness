@@ -137,7 +137,7 @@
   box-shadow: 0 0 0 0.5px var(--mh-stroke), var(--mh-shadow-soft);
   transition: box-shadow var(--mh-duration) var(--mh-ease);
 }
-.composer:focus-within,
+.composer:focus-within { box-shadow: 0 0 0 1px var(--mh-stroke-strong), var(--mh-shadow-soft); }
 .composer-dragging { box-shadow: 0 0 0 1.5px var(--mh-focus), var(--mh-shadow-soft); }
 .composer-row {
   display: flex;
@@ -176,7 +176,8 @@
 }
 .composer textarea::placeholder { color: var(--mh-text-muted); opacity: 1; }
 .composer textarea:disabled { cursor: not-allowed; }
-.composer-action {
+/* 显式限定在 .composer 下以高于 Button.module.css 的 .button 权重，避免通用透明底覆盖圆形发送按钮。 */
+.composer .composer-action {
   flex: none;
   width: 34px;
   height: 34px;
@@ -184,12 +185,24 @@
   min-height: 34px;
   padding: 0;
   border-radius: 50%;
+  background: var(--mh-send-bg);
+  color: var(--mh-send-fg);
+}
+.composer .composer-action svg { display: block; width: 16px; height: 16px; }
+@media (hover: hover) { .composer .composer-action:hover:not(:disabled) { background: var(--mh-send-hover); } }
+.composer .composer-action:active:not(:disabled) { background: var(--mh-send-hover); }
+.composer .composer-action:disabled {
+  opacity: 1;
+  background: var(--mh-send-disabled-bg);
+  color: var(--mh-send-disabled-fg);
+  cursor: not-allowed;
+}
+.composer .composer-action-cancel {
   background: var(--mh-primary);
   color: var(--mh-on-primary);
 }
-.composer-action svg { display: block; width: 16px; height: 16px; }
-@media (hover: hover) { .composer-action:hover:not(:disabled) { background: var(--mh-primary-hover); } }
-.composer-action:active:not(:disabled) { background: var(--mh-primary-hover); }
+@media (hover: hover) { .composer .composer-action-cancel:hover:not(:disabled) { background: var(--mh-primary-hover); } }
+.composer .composer-action-cancel:active:not(:disabled) { background: var(--mh-primary-hover); }
 
 @keyframes enter {
   from { opacity: 0; transform: translateY(6px); }

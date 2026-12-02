@@ -101,6 +101,7 @@ test("POST /api/attachments 拒绝超限文件、SVG 与伪造 PNG 头且不签�
       payload: Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
     });
     assert.equal(svgRes.statusCode, 400);
+    assert.equal(svgRes.headers.connection, "close");
     assert.equal(svgRes.json().error.code, "attachment/invalid-image");
     assert.equal(svgRes.json().receiptId, undefined);
 
@@ -122,6 +123,7 @@ test("POST /api/attachments 拒绝超限文件、SVG 与伪造 PNG 头且不签�
       payload: Buffer.alloc(2048, 0x55),
     });
     assert.equal(tooLargeRes.statusCode, 413);
+    assert.equal(tooLargeRes.headers.connection, "close");
     assert.equal(tooLargeRes.json().error.code, "attachment/too-large");
   }, { maxImageBytes: 512, maxFileBytes: 1024 });
 });

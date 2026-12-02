@@ -132,6 +132,8 @@ export function registerAttachmentRoutes(
         "code" in error &&
         (error as { code?: unknown }).code === "FST_ERR_CTP_BODY_TOO_LARGE"
       ) {
+        // 提前拒绝未消费完的二进制上传流时显式关闭 HTTP/1.1 复用连接，防止残留请求体污染后续请求。
+        reply.header("Connection", "close");
         return reply.code(413).send({
           error: { code: "attachment/too-large", message: "附件大小超过允许上限" },
         });
@@ -148,6 +150,7 @@ export function registerAttachmentRoutes(
           ? query.sessionId
           : null;
         if (rawSessionId !== null && !isValidSessionId(rawSessionId)) {
+          reply.header("Connection", "close");
           return reply.code(400).send({
             error: { code: "attachment/invalid-session", message: "会话标识格式无效" },
           });
@@ -167,6 +170,7 @@ export function registerAttachmentRoutes(
         const isImageCandidate = query.kind === "image" || (contentType?.startsWith("image/") ?? false);
 
         if (isImageCandidate && contentType === "image/svg+xml") {
+          reply.header("Connection", "close");
           return reply.code(400).send({
             error: { code: "attachment/invalid-image", message: "不支持 SVG 格式作为图片附件" },
           });
@@ -186,6 +190,7 @@ export function registerAttachmentRoutes(
             bytes = await readBoundedStream(bodyStream, maxImageBytes);
           } catch (error) {
             if (error instanceof AttachmentLimitError) {
+              reply.header("Connection", "close");
               return reply.code(413).send({
                 error: { code: error.code, message: error.message },
               });
@@ -232,6 +237,7 @@ export function registerAttachmentRoutes(
           saved = { attachmentId: result.attachmentId as `sha256:${string}`, bytes: result.bytes };
         } catch (error) {
           if (error instanceof AttachmentLimitError) {
+            reply.header("Connection", "close");
             return reply.code(413).send({
               error: { code: error.code, message: error.message },
             });
