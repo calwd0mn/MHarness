@@ -1,8 +1,10 @@
 import styles from "./ConversationView.module.css";
 import { latestReasoningLine, projectTools, type ToolView } from "../../session/tools.ts";
 import { ToolCard } from "./ToolCard.tsx";
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type Ref } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
+import { DraftAttachmentBar, MessageAttachments, type LightboxImage } from "./AttachmentViews.tsx";
+import type { DraftAttachment } from "../../session/attachments.ts";
 import { Button } from "../../components/ui/Button.tsx";
 import { DisclosureRow } from "../../components/ui/DisclosureRow.tsx";
 import { StateDot } from "../../components/ui/StateDot.tsx";
@@ -171,7 +173,7 @@ function TurnRunningFooter({ label, eventTime }: { label: string; eventTime?: nu
 type ScrollLedger = { top: number; maxTop: number; matchMaxTop: boolean };
 
 /** 显示当前会话消息与同步反馈；单一持久 ResizeObserver 驱动跟随置底，程序滚动账本避免误判用户上滚。 */
-export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction, hasQueuedItems }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[]; /** 当前会话存在待发队列项时隐藏空会话引导文案。 */ hasQueuedItems?: boolean }) {
+export function MessageStream({ visibleMessages, submission, state, selected, confirmedRecord, notice, controller, setText, approvals, isTurnRunning, cancel, tools, sendScrollToken, compaction, hasQueuedItems, retrySubmission, onPreviewImage }: Pick<ReturnType<typeof useConversation>, "visibleMessages" | "submission" | "state" | "selected" | "confirmedRecord" | "notice" | "controller" | "setText" | "approvals" | "isTurnRunning" | "cancel" | "sendScrollToken" | "compaction"> & { tools?: readonly ToolView[]; /** 当前会话存在待发队列项时隐藏空会话引导文案。 */ hasQueuedItems?: boolean; /** 重试处于 `uncertain` 态的空闲提交（沿用原 `requestId` 与完整载荷）。 */ retrySubmission?: () => void | Promise<void>; /** 单击图片缩略图时的原图预览回调。 */ onPreviewImage?: (image: LightboxImage) => void }) {
   const area = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);
   const positions = useRef<Record<string, { top: number; following: boolean }>>({});
@@ -334,14 +336,34 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
                       <p className={styles["reasoning-body"]}>{message.reasoning}</p>
                     </DisclosureRow>
                   )}
-                  {message.role === "助手" ? <AssistantMarkdown text={message.text} streaming={message.note === "正在生成"} /> : <p>{message.text}</p>}
+                  {message.role === "助手" ? (
+                    <AssistantMarkdown text={message.text} streaming={message.note === "正在生成"} />
+                  ) : (
+                    <>
+                      {message.text && <p>{message.text}</p>}
+                      {message.attachments && message.attachments.length > 0 && (
+                        <MessageAttachments
+                          sessionId={selected}
+                          attachments={message.attachments}
+                          onPreviewImage={onPreviewImage}
+                        />
+                      )}
+                    </>
+                  )}
                   {message.note && <small>{message.note}</small>}
                 </article>
               );
             })}
           {submission && !confirmedRecord && (
             <article className={"user " + styles["user"]} aria-label="用户消息">
-              <p>{submission.text}</p>
+              {submission.text && <p>{submission.text}</p>}
+              {submission.attachments && submission.attachments.length > 0 && (
+                <MessageAttachments
+                  sessionId={selected}
+                  attachments={submission.attachments}
+                  onPreviewImage={onPreviewImage}
+                />
+              )}
               <small>
                 {submission.status === "busy"
                   ? "未受理，请等待后重试"
@@ -353,7 +375,15 @@ export function MessageStream({ visibleMessages, submission, state, selected, co
               </small>
               {(submission.status === "uncertain" ||
                 submission.status === "busy") && (
-                <Button onClick={() => setText(submission.text)}>
+                <Button
+                  onClick={() => {
+                    if (submission.status === "uncertain" && retrySubmission) {
+                      void retrySubmission();
+                    } else {
+                      setText(submission.text);
+                    }
+                  }}
+                >
                   重试此消息
                 </Button>
               )}
@@ -400,6 +430,20 @@ function StopIcon() {
   );
 }
 
+function AttachIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M11.5 5.5l-4.6 4.6a1.75 1.75 0 0 1-2.48-2.48l5.3-5.3a2.75 2.75 0 0 1 3.9 3.9l-5.3 5.3a3.75 3.75 0 0 1-5.3-5.3l4.6-4.6"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 type ComposerProps = Pick<
   ReturnType<typeof useConversation>,
   "text" | "setText" | "selected" | "submission" | "send" | "cancel" | "creating" | "isTurnRunning"
@@ -409,9 +453,21 @@ type ComposerProps = Pick<
   /** 运行期间允许非空草稿通过队列提交。 */
   canQueueWhenRunning?: boolean;
   onQueue?: (text: string) => void;
+  /** 当前草稿附件列表。 */
+  attachments?: readonly DraftAttachment[];
+  /** 添加待上传附件回调（支持选文件、粘贴与拖拽）。 */
+  addAttachments?: (files: FileList | readonly File[]) => void;
+  /** 移除指定草稿附件回调。 */
+  removeAttachment?: (id: string) => void;
+  /** 重试上传失败的草稿附件回调。 */
+  retryAttachment?: (id: string) => void;
+  /** 存在上传中或失败附件时的阻断提示文案。 */
+  attachmentBlockingReason?: string;
+  /** 处于阻断态时按 Enter 触发的可选提示回调。 */
+  onAttachmentBlocked?: (reason: string) => void;
 };
 
-/** 显示当前会话的受控输入区，支持自动增高、IME 守卫、欢迎态惰性发送与发送/取消合一主按钮。 */
+/** 显示当前会话的受控输入区，支持自动增高、IME 守卫、附件选择/粘贴/拖拽、提交门禁与发送/取消合一主按钮。 */
 export function Composer({
   text,
   setText,
@@ -424,8 +480,16 @@ export function Composer({
   focusToken,
   canQueueWhenRunning,
   onQueue,
+  attachments,
+  addAttachments,
+  removeAttachment,
+  retryAttachment,
+  attachmentBlockingReason,
+  onAttachmentBlocked,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
   const ime = useImeGuard();
 
   useEffect(() => {
@@ -447,15 +511,23 @@ export function Composer({
     }
   }, [text, selected]);
 
-  const hasDraft = Boolean(text.trim());
-  const isCompactCommand = text.trim() === "/compact";
+  const draftAttachments = attachments ?? [];
+  const hasAttachments = draftAttachments.length > 0;
+  // 运行态只要存在任一草稿附件（即使尚在上传或失败）也视为有草稿，避免误切回「取消任务」。
+  const hasDraft = Boolean(text.trim() || hasAttachments);
+  const isCompactCommand = text.trim() === "/compact" && !hasAttachments;
+  const blocked = Boolean(attachmentBlockingReason);
   const canQueue = Boolean(canQueueWhenRunning && onQueue);
-  // 运行态下若不允许入队或草稿为空则显示停止按钮；有可提交草稿且允许入队时切换为发送按钮。
+  // 运行态下若不允许入队或草稿为空则显示停止按钮；有草稿且允许入队时切换为发送按钮。
   const showCancel = isTurnRunning && (!canQueue || !hasDraft);
-  const canSubmit = Boolean(hasDraft && !creating && (isTurnRunning && canQueue ? true : submission?.status !== "sending"));
+  const canSubmit = Boolean(hasDraft && !blocked && !creating && (isTurnRunning && canQueue ? true : submission?.status !== "sending"));
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (blocked) {
+      onAttachmentBlocked?.(attachmentBlockingReason!);
+      return;
+    }
     if (!canSubmit) return;
     // 运行态下拦截普通消息的表单提交以保护草稿，仅放行 /compact 兼容活动压缩期间的拒绝反馈。
     if (showCancel && !isCompactCommand) return;
@@ -470,6 +542,10 @@ export function Composer({
     if (event.key !== "Enter" || event.shiftKey || ime.isImeEnter(event)) return;
     event.preventDefault();
     if (!ime.isCommitEnter(event)) return;
+    if (blocked) {
+      onAttachmentBlocked?.(attachmentBlockingReason!);
+      return;
+    }
     if (showCancel || !canSubmit) return;
     if (isTurnRunning && canQueue && !isCompactCommand) {
       onQueue!(text);
@@ -478,43 +554,139 @@ export function Composer({
     void send();
   }
 
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!addAttachments || creating) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const files: File[] = [];
+    if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    } else if (clipboard.files && clipboard.files.length > 0) {
+      files.push(...Array.from(clipboard.files));
+    }
+    if (files.length === 0) return;
+    addAttachments(files);
+    const plainText = clipboard.getData("text/plain");
+    // 仅在纯文件粘贴时阻止默认行为；混合剪贴板放行文本粘贴同时添加文件。
+    if (!plainText) {
+      event.preventDefault();
+    }
+  }
+
+  function onDragOver(event: DragEvent<HTMLFormElement>) {
+    if (!addAttachments || creating) return;
+    const types = event.dataTransfer?.types;
+    if (types && !Array.from(types).includes("Files")) return;
+    event.preventDefault();
+    setDragging(true);
+  }
+
+  function onDragLeave(event: DragEvent<HTMLFormElement>) {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setDragging(false);
+    }
+  }
+
+  function onDrop(event: DragEvent<HTMLFormElement>) {
+    if (!addAttachments || creating) return;
+    setDragging(false);
+    const files = event.dataTransfer?.files;
+    if (files && files.length > 0) {
+      event.preventDefault();
+      addAttachments(files);
+    }
+  }
+
   return (
-    <form className={"composer " + styles["composer"]} onSubmit={onSubmit}>
-      <label htmlFor="prompt">消息</label>
-      <textarea
-        ref={textareaRef}
-        id="prompt"
-        rows={1}
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        onCompositionStart={ime.onCompositionStart}
-        onCompositionEnd={ime.onCompositionEnd}
-        onKeyDown={onKeyDown}
-        readOnly={creating}
-        placeholder="输入消息…"
-      />
-      {showCancel ? (
-        <Button
-          type="button"
-          className={"composer-action " + styles["composer-action"]}
-          aria-label="取消任务"
-          title="取消任务"
-          disabled={!selected}
-          onClick={() => void cancel()}
-        >
-          <StopIcon />
-        </Button>
-      ) : (
-        <Button
-          type="submit"
-          className={"composer-action " + styles["composer-action"]}
-          aria-label="发送"
-          title="发送"
-          disabled={!canSubmit}
-        >
-          <SendIcon />
-        </Button>
+    <form
+      className={dragging ? `composer ${styles["composer"]} ${styles["composer-dragging"]}` : "composer " + styles["composer"]}
+      data-dragging={dragging ? "true" : undefined}
+      onSubmit={onSubmit}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {hasAttachments && (
+        <DraftAttachmentBar
+          attachments={draftAttachments}
+          blockingReason={attachmentBlockingReason}
+          disabled={creating}
+          onRemove={(id) => removeAttachment?.(id)}
+          onRetry={(id) => retryAttachment?.(id)}
+        />
       )}
+      <div className={styles["composer-row"]}>
+        {addAttachments && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className={styles["file-input"]}
+              aria-hidden="true"
+              tabIndex={-1}
+              onChange={(event) => {
+                const files = event.target.files;
+                if (files && files.length > 0) {
+                  addAttachments(files);
+                }
+                event.target.value = "";
+              }}
+            />
+            <Button
+              type="button"
+              className={styles["attach-button"]}
+              aria-label="添加附件"
+              title="添加附件"
+              disabled={creating}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <AttachIcon />
+            </Button>
+          </>
+        )}
+        <label htmlFor="prompt">消息</label>
+        <textarea
+          ref={textareaRef}
+          id="prompt"
+          rows={1}
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onKeyDown={onKeyDown}
+          onPaste={onPaste}
+          readOnly={creating}
+          placeholder="输入消息…"
+        />
+        {showCancel ? (
+          <Button
+            type="button"
+            className={"composer-action " + styles["composer-action"]}
+            aria-label="取消任务"
+            title="取消任务"
+            disabled={!selected}
+            onClick={() => void cancel()}
+          >
+            <StopIcon />
+          </Button>
+        ) : (
+          <Button
+            type="submit"
+            className={"composer-action " + styles["composer-action"]}
+            aria-label="发送"
+            title="发送"
+            disabled={!canSubmit}
+          >
+            <SendIcon />
+          </Button>
+        )}
+      </div>
     </form>
   );
 }

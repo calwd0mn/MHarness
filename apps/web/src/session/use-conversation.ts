@@ -33,6 +33,22 @@ import {
 import type { QueuedMessage } from "../features/conversation/QueueDock.tsx";
 import { compareDirectoryEntries, DirectoryController, type DirectoryEntry, type DirectoryState } from "./directory-controller.ts";
 import {
+  AttachmentUploadError,
+  buildPromptContent,
+  createAttachmentUploader,
+  deriveAttachmentFallbackTitle,
+  extractErrorCode,
+  extractErrorMessage,
+  formatAttachmentError,
+  getAttachmentBlockingReason,
+  serializePromptContent,
+  toPendingAttachmentViews,
+  type AttachmentUploadTransport,
+  type AttachmentUploader,
+  type DraftAttachment,
+  type PendingAttachmentView,
+} from "./attachments.ts";
+import {
   deriveTitleFromRecords,
   loadTitles,
   mergeTitle,
@@ -61,25 +77,32 @@ const emptyProjectedInbox: ProjectedInbox = {
   operations: new Set<string>(),
 };
 
-async function readErrorCode(response: Response): Promise<string | undefined> {
+async function readErrorPayload(response: Response): Promise<{ code?: string; message?: string }> {
   try {
     const data: unknown = await response.json();
-    if (data && typeof data === "object" && "code" in data && typeof data.code === "string") {
-      return data.code;
-    }
+    return {
+      code: extractErrorCode(data),
+      message: extractErrorMessage(data),
+    };
   } catch {
     /* 响应正文非 JSON 时忽略错误码 */
   }
-  return undefined;
+  return {};
+}
+
+/** `useConversation` 可选依赖注入配置，主要用于测试替换附件上传传输层。 */
+export interface UseConversationOptions {
+  readonly attachmentTransport?: AttachmentUploadTransport;
 }
 
 /**
- * 管理会话目录、选中会话、渐进标题缓存及草稿。点击新建会话切回欢迎态并释放 follow，提交首条消息时惰性创建。
+ * 管理会话目录、选中会话、渐进标题缓存、草稿文本与并发附件上传队列。点击新建会话切回欢迎态并释放 follow，提交首条消息时惰性创建。
  * 本页选择需要保存时，follow 等待该次保存完成或失败后再打开。清空共享提示尚未完成时提供等待状态。
- * 目录同步失败时保留已展示目录和恢复提示，卸载时释放两条订阅。
- * @returns 页面状态和动作；目录重试独立于选中会话的 follow，草稿在页面存活期间按会话保存。
+ * 目录同步失败时保留已展示目录和恢复提示，卸载时释放两条订阅与全部暂态预览 URL。
+ * @param options - 可选上传传输层注入配置。
+ * @returns 页面状态和动作；目录重试独立于选中会话的 follow，草稿与附件在页面存活期间按会话保存。
  */
-export function useConversation() {
+export function useConversation(options?: UseConversationOptions) {
   const approvals = useApprovals();
   const [initialHint] = useState(() => loadSelection(browserStorage()));
   const [directory, setDirectory] = useState<{
@@ -146,6 +169,255 @@ export function useConversation() {
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const draftRevisions = useRef<Record<string, number>>({});
+  const [welcomeAttachments, setWelcomeAttachments] = useState<DraftAttachment[]>([]);
+  const welcomeAttachmentsRef = useRef<DraftAttachment[]>(welcomeAttachments);
+  welcomeAttachmentsRef.current = welcomeAttachments;
+  const [draftAttachments, setDraftAttachments] = useState<Record<string, DraftAttachment[]>>({});
+  const draftAttachmentsRef = useRef<Record<string, DraftAttachment[]>>(draftAttachments);
+  draftAttachmentsRef.current = draftAttachments;
+  const objectUrlsRef = useRef(new Set<string>());
+  const uploaderRef = useRef<AttachmentUploader | null>(null);
+  if (!uploaderRef.current) {
+    uploaderRef.current = createAttachmentUploader({
+      concurrency: 3,
+      api,
+      transport: options?.attachmentTransport,
+    });
+  }
+  useEffect(() => {
+    return () => {
+      uploaderRef.current?.cancelAll();
+      for (const url of objectUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      objectUrlsRef.current.clear();
+    };
+  }, []);
+
+  function isPreviewUrlInUse(url: string): boolean {
+    if (welcomeAttachmentsRef.current.some((item) => item.previewUrl === url)) return true;
+    for (const list of Object.values(draftAttachmentsRef.current)) {
+      if (list.some((item) => item.previewUrl === url)) return true;
+    }
+    for (const sub of Object.values(submissionsRef.current)) {
+      if (sub.attachments?.some((item) => item.type === "image" && item.previewUrl === url)) return true;
+    }
+    for (const list of Object.values(pendingQueueSubmissionsRef.current)) {
+      if (list.some((sub) => sub.attachments?.some((item) => item.type === "image" && item.previewUrl === url))) return true;
+    }
+    return false;
+  }
+
+  function revokePreviewUrlIfUnused(url: string | undefined) {
+    if (!url || !objectUrlsRef.current.has(url)) return;
+    if (isPreviewUrlInUse(url)) return;
+    objectUrlsRef.current.delete(url);
+    URL.revokeObjectURL(url);
+  }
+
+  function revokePendingViews(views: readonly PendingAttachmentView[] | undefined) {
+    if (!views) return;
+    for (const view of views) {
+      if (view.type === "image" && view.previewUrl) {
+        revokePreviewUrlIfUnused(view.previewUrl);
+      }
+    }
+  }
+
+  function setSessionSubmission(sessionId: string, next: Submission | undefined) {
+    const previous = submissionsRef.current;
+    const replaced = previous[sessionId];
+    if (replaced === next) return;
+    const updated = next
+      ? { ...previous, [sessionId]: next }
+      : Object.fromEntries(Object.entries(previous).filter(([key]) => key !== sessionId));
+    submissionsRef.current = updated;
+    setSubmissions(updated);
+    if (replaced?.attachments && replaced.attachments.length > 0) {
+      revokePendingViews(replaced.attachments);
+    }
+  }
+
+  function getDraftAttachments(sessionId: string | null): DraftAttachment[] {
+    return sessionId === null
+      ? welcomeAttachmentsRef.current
+      : (draftAttachmentsRef.current[sessionId] ?? []);
+  }
+
+  function updateDraftAttachmentsFor(
+    sessionId: string | null,
+    updater: (list: readonly DraftAttachment[]) => DraftAttachment[],
+    bumpRevision = true,
+  ) {
+    if (sessionId === null) {
+      const next = updater(welcomeAttachmentsRef.current);
+      welcomeAttachmentsRef.current = next;
+      setWelcomeAttachments(next);
+      return;
+    }
+    if (bumpRevision) {
+      draftRevisions.current[sessionId] = (draftRevisions.current[sessionId] ?? 0) + 1;
+    }
+    const current = draftAttachmentsRef.current[sessionId] ?? [];
+    const next = updater(current);
+    const nextMap = next.length > 0
+      ? { ...draftAttachmentsRef.current, [sessionId]: next }
+      : Object.fromEntries(Object.entries(draftAttachmentsRef.current).filter(([key]) => key !== sessionId));
+    draftAttachmentsRef.current = nextMap;
+    setDraftAttachments(nextMap);
+  }
+
+  function startAttachmentUpload(targetSessionId: string | null, item: DraftAttachment) {
+    const uploader = uploaderRef.current;
+    if (!uploader) return;
+    void uploader
+      .enqueue({
+        id: item.id,
+        file: item.file,
+        filename: item.name,
+        contentType: item.mediaType || item.file.type || "application/octet-stream",
+        sessionId: targetSessionId,
+        onStart() {
+          if (!mounted.current) return;
+          updateDraftAttachmentsFor(
+            targetSessionId,
+            (list) => list.map((entry) => (entry.id === item.id ? { ...entry, status: "uploading", error: undefined, errorCode: undefined } : entry)),
+            false,
+          );
+        },
+        onProgress(percent) {
+          if (!mounted.current) return;
+          updateDraftAttachmentsFor(
+            targetSessionId,
+            (list) => list.map((entry) => (entry.id === item.id ? { ...entry, progress: percent } : entry)),
+            false,
+          );
+        },
+        onSuccess(response) {
+          if (!mounted.current) return;
+          let downgradedPreviewUrl: string | undefined;
+          updateDraftAttachmentsFor(
+            targetSessionId,
+            (list) =>
+              list.map((entry) => {
+                if (entry.id !== item.id) return entry;
+                if (response.kind === "file" && entry.previewUrl) {
+                  downgradedPreviewUrl = entry.previewUrl;
+                }
+                const { previewUrl: _dropped, ...rest } = entry;
+                return {
+                  ...rest,
+                  ...(response.kind === "image" && entry.previewUrl ? { previewUrl: entry.previewUrl } : {}),
+                  status: "ready",
+                  progress: 100,
+                  isImage: response.kind === "image",
+                  receiptId: response.receiptId,
+                  uploaded: response,
+                  error: undefined,
+                  errorCode: undefined,
+                };
+              }),
+            false,
+          );
+          if (downgradedPreviewUrl) {
+            revokePreviewUrlIfUnused(downgradedPreviewUrl);
+          }
+        },
+        onError(error) {
+          if (!mounted.current) return;
+          const code = error instanceof AttachmentUploadError ? error.code : undefined;
+          const message = error instanceof AttachmentUploadError
+            ? error.message
+            : formatAttachmentError(undefined, error.message);
+          updateDraftAttachmentsFor(
+            targetSessionId,
+            (list) =>
+              list.map((entry) =>
+                entry.id === item.id
+                  ? {
+                      ...entry,
+                      status: "error",
+                      error: message,
+                      errorCode: code,
+                    }
+                  : entry,
+              ),
+            false,
+          );
+        },
+      })
+      .catch(() => {
+        /* 取消与失败状态已通过 onError 收敛，避免产生未处理 Promise 拒绝。 */
+      });
+  }
+
+  /** 向当前会话（或欢迎态）添加待上传附件并自动加入并发上传队列。 */
+  function addAttachments(files: FileList | readonly File[]) {
+    const fileArray = Array.from(files);
+    if (fileArray.length === 0) return;
+    const targetSessionId = selectedRef.current;
+    const created: DraftAttachment[] = fileArray.map((file) => {
+      const isImage = file.type.startsWith("image/");
+      let previewUrl: string | undefined;
+      if (isImage) {
+        previewUrl = URL.createObjectURL(file);
+        objectUrlsRef.current.add(previewUrl);
+      }
+      return {
+        id: crypto.randomUUID(),
+        file,
+        name: file.name || (isImage ? "image.png" : "attachment.bin"),
+        size: file.size,
+        mediaType: file.type || "application/octet-stream",
+        isImage,
+        ...(previewUrl ? { previewUrl } : {}),
+        status: "queued",
+        progress: 0,
+      };
+    });
+    updateDraftAttachmentsFor(targetSessionId, (list) => [...list, ...created], true);
+    for (const item of created) {
+      startAttachmentUpload(targetSessionId, item);
+    }
+  }
+
+  /** 从当前会话（或欢迎态）草稿移除指定附件，若仍在上传则立即取消并释放预览 URL。 */
+  function removeAttachment(id: string) {
+    const targetSessionId = selectedRef.current;
+    if (creatingRef.current && targetSessionId === null) return;
+    uploaderRef.current?.cancel(id);
+    const existing = getDraftAttachments(targetSessionId).find((item) => item.id === id);
+    updateDraftAttachmentsFor(targetSessionId, (list) => list.filter((item) => item.id !== id), true);
+    if (existing?.previewUrl) {
+      revokePreviewUrlIfUnused(existing.previewUrl);
+    }
+  }
+
+  /** 对当前会话（或欢迎态）草稿中上传失败的附件发起单条重试。 */
+  function retryAttachment(id: string) {
+    const targetSessionId = selectedRef.current;
+    if (creatingRef.current && targetSessionId === null) return;
+    const existing = getDraftAttachments(targetSessionId).find((item) => item.id === id);
+    if (!existing) return;
+    const reset: DraftAttachment = {
+      ...existing,
+      status: "queued",
+      progress: 0,
+      receiptId: undefined,
+      uploaded: undefined,
+      error: undefined,
+      errorCode: undefined,
+    };
+    updateDraftAttachmentsFor(
+      targetSessionId,
+      (list) => list.map((item) => (item.id === id ? reset : item)),
+      false,
+    );
+    startAttachmentUpload(targetSessionId, reset);
+  }
+
+  const attachments = selected !== null ? (draftAttachments[selected] ?? []) : welcomeAttachments;
+  const attachmentBlockingReason = getAttachmentBlockingReason(attachments);
   const text = selected !== null ? (drafts[selected] ?? "") : welcomeDraft;
   function setText(value: string | ((current: string) => string)) {
     if (selected === null) {
@@ -197,21 +469,32 @@ export function useConversation() {
         if (next.sessionId) {
           const sessionId = next.sessionId;
           const projected = projectInbox(next.records, next.inheritedEventCount);
-          setSubmissions((previous) => {
-            const item = previous[sessionId];
-            if (!item) return previous;
+          const currentSub = submissionsRef.current[sessionId];
+          if (currentSub) {
             const confirmed = confirmFromRecords(
-              item,
+              { ...currentSub, status: "sending" },
               next.records,
               next.inheritedEventCount,
             );
-            return confirmed.status === item.status
-              ? previous
-              : { ...previous, [sessionId]: confirmed };
-          });
+            if (confirmed.status === "accepted") {
+              const hasLocalPreview = currentSub.attachments?.some((att) => att.type === "image" && Boolean(att.previewUrl)) ?? false;
+              if (currentSub.status !== "accepted" || hasLocalPreview) {
+                const cleanedAttachments = currentSub.attachments?.map((att): PendingAttachmentView =>
+                  att.type === "image" ? { type: "image", attachment: att.attachment } : att,
+                );
+                setSessionSubmission(sessionId, {
+                  ...currentSub,
+                  status: "accepted",
+                  error: undefined,
+                  ...(cleanedAttachments ? { attachments: cleanedAttachments } : {}),
+                });
+              }
+            }
+          }
           // 先基于最新 ref 同步计算并落盘，再传纯值给 setState，避免 React 批处理延迟更新器导致异步守卫读到旧 ref。
           const pendingList = pendingQueueSubmissionsRef.current[sessionId];
           if (pendingList && pendingList.length > 0) {
+            const settled = pendingList.filter((item) => projected.requests.has(item.requestId));
             const remaining = pendingList.filter((item) => !projected.requests.has(item.requestId));
             if (remaining.length !== pendingList.length) {
               const nextPending = remaining.length > 0
@@ -219,6 +502,9 @@ export function useConversation() {
                 : Object.fromEntries(Object.entries(pendingQueueSubmissionsRef.current).filter(([key]) => key !== sessionId));
               pendingQueueSubmissionsRef.current = nextPending;
               setPendingQueueSubmissions(nextPending);
+              for (const item of settled) {
+                revokePendingViews(item.attachments);
+              }
             }
           }
           // 仅在权威快照已就绪（ready）时执行闭世界对账；syncing 过渡空态代表未知而非权威空队列，不能误删未确认操作及原 operationId。
@@ -334,16 +620,54 @@ export function useConversation() {
     setSelected(null);
   }
 
-  async function sendToSession(id: string, content: string) {
+  function restoreRejectedDraft(
+    id: string,
+    content: string,
+    draftItems: readonly DraftAttachment[],
+    code?: string,
+    errorText?: string,
+  ) {
+    draftsRef.current = { ...draftsRef.current, [id]: content };
+    setDrafts((previous) => ({ ...previous, [id]: content }));
+    if (draftItems.length > 0) {
+      const restored = code === "attachment/receipt-invalid"
+        ? draftItems.map((entry): DraftAttachment => ({
+            ...entry,
+            status: "error",
+            receiptId: undefined,
+            uploaded: undefined,
+            error: errorText ?? formatAttachmentError(code),
+            errorCode: code,
+          }))
+        : [...draftItems];
+      updateDraftAttachmentsFor(id, () => restored, false);
+    }
+  }
+
+  async function sendToSession(
+    id: string,
+    content: string,
+    draftItems: readonly DraftAttachment[] = [],
+    retryTarget?: Submission,
+  ) {
     setSendScrollToken((value) => value + 1);
-    const item = makeSubmission(submissionsRef.current[id], content, () =>
-      crypto.randomUUID(),
+    const promptContent = retryTarget?.content ?? buildPromptContent(content, draftItems);
+    const pendingViews = retryTarget?.attachments ?? toPendingAttachmentViews(draftItems);
+    const item = makeSubmission(
+      retryTarget ?? submissionsRef.current[id],
+      content,
+      () => crypto.randomUUID(),
+      { content: promptContent, attachments: pendingViews },
     );
-    submissionsRef.current = { ...submissionsRef.current, [id]: item };
-    setSubmissions((previous) => ({ ...previous, [id]: item }));
+    setSessionSubmission(id, item);
     const draftRevision = draftRevisions.current[id] ?? 0;
-    draftsRef.current = { ...draftsRef.current, [id]: "" };
-    setDrafts((previous) => ({ ...previous, [id]: "" }));
+    if (!retryTarget) {
+      draftsRef.current = { ...draftsRef.current, [id]: "" };
+      setDrafts((previous) => ({ ...previous, [id]: "" }));
+      if (draftItems.length > 0) {
+        updateDraftAttachmentsFor(id, () => [], false);
+      }
+    }
     setNotice("");
     try {
       const response = await fetch(`${sessionPath(id)}/messages`, {
@@ -351,41 +675,66 @@ export function useConversation() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           requestId: item.requestId,
-          content: [{ type: "text", text: content }],
+          content: promptContent,
         }),
       });
       if (response.status === 409) {
-        setSubmissions((previous) =>
-          previous[id]?.requestId === item.requestId &&
-          previous[id].status !== "accepted"
-            ? { ...previous, [id]: { ...item, status: "busy" } }
-            : previous,
-        );
-        if ((draftRevisions.current[id] ?? 0) === draftRevision && submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted") {
-          draftsRef.current = { ...draftsRef.current, [id]: content };
-          setDrafts((previous) => ({ ...previous, [id]: content }));
+        if (submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted") {
+          setSessionSubmission(id, { ...item, status: "busy" });
+        }
+        if (
+          !retryTarget &&
+          (draftRevisions.current[id] ?? 0) === draftRevision &&
+          submissionsRef.current[id]?.requestId === item.requestId &&
+          submissionsRef.current[id]?.status !== "accepted"
+        ) {
+          restoreRejectedDraft(id, content, draftItems);
         }
         if (selectedRef.current === id) {
           setNotice("助手正在处理，请等待或取消当前任务。");
         }
         return;
       }
+      if (response.status === 400) {
+        const { code, message } = await readErrorPayload(response);
+        const readableError = formatAttachmentError(code, message);
+        if (!retryTarget && (draftRevisions.current[id] ?? 0) === draftRevision) {
+          restoreRejectedDraft(id, content, draftItems, code, readableError);
+        } else if (retryTarget && (draftsRef.current[id] ?? "").length === 0 && content.length > 0) {
+          draftsRef.current = { ...draftsRef.current, [id]: content };
+          setDrafts((previous) => ({ ...previous, [id]: content }));
+        }
+        if (submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted") {
+          setSessionSubmission(id, undefined);
+        }
+        if (selectedRef.current === id) {
+          setNotice(readableError);
+        }
+        return;
+      }
       if (!response.ok) throw new Error();
       promptResponseSchema.parse(await response.json());
-      recordTitle(id, content, "first-message");
-      setSubmissions((previous) =>
-        previous[id]?.requestId === item.requestId
-          ? { ...previous, [id]: { ...item, status: "accepted" } }
-          : previous,
-      );
+      const titleText = content.trim()
+        ? content
+        : (deriveAttachmentFallbackTitle(pendingViews) ?? deriveAttachmentFallbackTitle(draftItems) ?? "");
+      if (titleText) recordTitle(id, titleText, "first-message");
+      if (submissionsRef.current[id]?.requestId === item.requestId) {
+        setSessionSubmission(id, { ...submissionsRef.current[id]!, status: "accepted" });
+      }
     } catch {
-      setSubmissions((previous) =>
-        previous[id]?.requestId === item.requestId &&
-        previous[id].status !== "accepted"
-          ? { ...previous, [id]: { ...item, status: "uncertain" } }
-          : previous,
-      );
+      if (submissionsRef.current[id]?.requestId === item.requestId && submissionsRef.current[id]?.status !== "accepted") {
+        setSessionSubmission(id, { ...item, status: "uncertain" });
+      }
     }
+  }
+
+  /** 对当前会话处于 `uncertain` 状态的空闲提交直接沿用原 `requestId` 与完整载荷重试。 */
+  async function retrySubmission() {
+    const id = selectedRef.current;
+    if (!id) return;
+    const current = submissionsRef.current[id];
+    if (!current || current.status !== "uncertain") return;
+    await sendToSession(id, current.text, [], current);
   }
 
   function updatePendingQueue(
@@ -404,7 +753,9 @@ export function useConversation() {
   }
 
   function dismissPendingQueueSubmission(sessionId: string, requestId: string) {
+    const target = (pendingQueueSubmissionsRef.current[sessionId] ?? []).find((item) => item.requestId === requestId);
     updatePendingQueue(sessionId, (list) => list.filter((item) => item.requestId !== requestId));
+    revokePendingViews(target?.attachments);
   }
 
   function isRequestConfirmedInFollow(sessionId: string, requestId: string): boolean {
@@ -417,33 +768,54 @@ export function useConversation() {
    * 以队列方式向指定会话提交普通消息，供运行态入队及已有待发项会话使用。
    * 仅更新 `pendingQueueSubmissions` 而不写入单次 `submissions`，避免在消息流与队列停靠区双重显示。
    */
-  async function enqueueToSession(id: string, content: string, retryRequestId?: string) {
+  async function enqueueToSession(
+    id: string,
+    content: string,
+    draftItems: readonly DraftAttachment[] = [],
+    retryTarget?: Submission,
+  ) {
     setSendScrollToken((value) => value + 1);
-    const idleUncertain = !retryRequestId
+    const promptContent = retryTarget?.content ?? buildPromptContent(content, draftItems);
+    const pendingViews = retryTarget?.attachments ?? toPendingAttachmentViews(draftItems);
+    const payloadKey = serializePromptContent(promptContent);
+    const idleUncertain = !retryTarget
       ? submissionsRef.current[id]
       : undefined;
+    const idlePayloadKey = idleUncertain
+      ? (idleUncertain.payloadKey ?? serializePromptContent(idleUncertain.content ?? [{ type: "text", text: idleUncertain.text }]))
+      : undefined;
     const reuseIdleRequestId =
-      idleUncertain?.status === "uncertain" && idleUncertain.text === content
+      idleUncertain?.status === "uncertain" && idlePayloadKey === payloadKey
         ? idleUncertain.requestId
         : undefined;
     if (reuseIdleRequestId) {
-      const nextSubmissions = Object.fromEntries(
-        Object.entries(submissionsRef.current).filter(([key]) => key !== id),
-      );
-      submissionsRef.current = nextSubmissions;
-      setSubmissions(nextSubmissions);
+      setSessionSubmission(id, undefined);
     }
-    const requestId = retryRequestId ?? reuseIdleRequestId ?? crypto.randomUUID();
-    if (retryRequestId) {
+    const requestId = retryTarget?.requestId ?? reuseIdleRequestId ?? crypto.randomUUID();
+    const draftRevision = draftRevisions.current[id] ?? 0;
+    if (retryTarget) {
       updatePendingQueue(id, (list) =>
         list.map((item) =>
           item.requestId === requestId ? { ...item, status: "sending", error: undefined } : item,
         ),
       );
     } else {
-      updatePendingQueue(id, (list) => [...list, { requestId, text: content, status: "sending" }]);
+      updatePendingQueue(id, (list) => [
+        ...list,
+        {
+          requestId,
+          text: content,
+          status: "sending",
+          content: promptContent,
+          ...(pendingViews.length > 0 ? { attachments: pendingViews } : {}),
+          payloadKey,
+        },
+      ]);
       draftsRef.current = { ...draftsRef.current, [id]: "" };
       setDrafts((previous) => ({ ...previous, [id]: "" }));
+      if (draftItems.length > 0) {
+        updateDraftAttachmentsFor(id, () => [], false);
+      }
     }
     if (selectedRef.current === id) setNotice("");
     try {
@@ -452,13 +824,29 @@ export function useConversation() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           requestId,
-          content: [{ type: "text", text: content }],
+          content: promptContent,
         }),
       });
       // follow 先于 HTTP 响应确认并收敛后，迟到的响应不得将其重新插入队列占位。
       if (isRequestConfirmedInFollow(id, requestId)) return;
-      if (response.status === 400 || response.status === 404 || response.status === 409) {
-        const code = await readErrorCode(response);
+      if (response.status === 400) {
+        const { code, message } = await readErrorPayload(response);
+        const readableError = formatAttachmentError(code, message);
+        if (!retryTarget && (draftRevisions.current[id] ?? 0) === draftRevision) {
+          restoreRejectedDraft(id, content, draftItems, code, readableError);
+        } else if (retryTarget && (draftsRef.current[id] ?? "").length === 0 && content.length > 0) {
+          draftsRef.current = { ...draftsRef.current, [id]: content };
+          setDrafts((previous) => ({ ...previous, [id]: content }));
+        }
+        updatePendingQueue(id, (list) => list.filter((item) => item.requestId !== requestId));
+        revokePendingViews(pendingViews);
+        if (selectedRef.current === id) {
+          setNotice(readableError);
+        }
+        return;
+      }
+      if (response.status === 404 || response.status === 409) {
+        const { code } = await readErrorPayload(response);
         const errorText = code === "agent_busy" ? "未受理（助手忙碌）" : "未受理";
         updatePendingQueue(id, (list) =>
           list.map((item) =>
@@ -469,7 +857,10 @@ export function useConversation() {
       }
       if (!response.ok) throw new Error();
       promptResponseSchema.parse(await response.json());
-      recordTitle(id, content, "first-message");
+      const titleText = content.trim()
+        ? content
+        : (deriveAttachmentFallbackTitle(pendingViews) ?? deriveAttachmentFallbackTitle(draftItems) ?? "");
+      if (titleText) recordTitle(id, titleText, "first-message");
       if (isRequestConfirmedInFollow(id, requestId)) return;
       // HTTP 202 先于 follow 到达时保留占位，直到 follow 交付对应 enqueue 再收敛，避免闪烁。
       updatePendingQueue(id, (list) =>
@@ -487,13 +878,19 @@ export function useConversation() {
     }
   }
 
-  /** 运行态 Composer 队列提交入口，沿用当前会话草稿入队。 */
+  /** 运行态 Composer 队列提交入口，沿用当前会话草稿与已就绪附件入队。 */
   function queueMessage(rawText?: string) {
     const id = selectedRef.current;
     if (!id) return;
     const content = rawText ?? draftsRef.current[id] ?? "";
-    if (!content.trim()) return;
-    void enqueueToSession(id, content);
+    const currentAttachments = getDraftAttachments(id);
+    const blocking = getAttachmentBlockingReason(currentAttachments);
+    if (blocking) {
+      setNotice(blocking);
+      return;
+    }
+    if (!content.trim() && currentAttachments.length === 0) return;
+    void enqueueToSession(id, content, currentAttachments);
   }
 
   function setSessionInboxAction(sessionId: string, itemId: string, nextAction: InboxActionState | undefined) {
@@ -541,7 +938,7 @@ export function useConversation() {
       });
       if (inboxActionsRef.current[id]?.[itemId]?.operationId !== operationId) return;
       if (response.status === 409) {
-        const code = await readErrorCode(response);
+        const { code } = await readErrorPayload(response);
         // await 读取响应体期间可能已发起新的队列操作，必须复核 operationId 防止旧 409 误清后续操作。
         if (inboxActionsRef.current[id]?.[itemId]?.operationId !== operationId) return;
         setSessionInboxAction(id, itemId, undefined);
@@ -549,7 +946,9 @@ export function useConversation() {
           setNotice(
             code === "inbox/steer-unavailable"
               ? "当前无法引导该消息。"
-              : "该待发消息已被领取或移除。",
+              : code === "inbox/edit-unsupported"
+                ? formatAttachmentError("inbox/edit-unsupported")
+                : "该待发消息已被领取或移除。",
           );
         }
         return;
@@ -598,9 +997,15 @@ export function useConversation() {
     event?.preventDefault();
     const id = selectedRef.current;
     const content = id !== null ? (draftsRef.current[id] ?? "") : welcomeDraftRef.current;
-    if (!content.trim()) return;
+    const currentAttachments = getDraftAttachments(id);
+    const blocking = getAttachmentBlockingReason(currentAttachments);
+    if (blocking) {
+      setNotice(blocking);
+      return;
+    }
+    if (!content.trim() && currentAttachments.length === 0) return;
     if (id === null) {
-      if (content.trim() === "/compact") {
+      if (content.trim() === "/compact" && currentAttachments.length === 0) {
         setNotice("当前没有可压缩的会话，请先发送消息。");
         return;
       }
@@ -629,9 +1034,10 @@ export function useConversation() {
         selectedRef.current = sessionId;
         welcomeDraftRef.current = "";
         setWelcomeDraft("");
+        updateDraftAttachmentsFor(null, () => [], false);
         creatingRef.current = false;
         setCreating(false);
-        await sendToSession(sessionId, content);
+        await sendToSession(sessionId, content, currentAttachments);
       } catch {
         if (mounted.current && selectionRevision.current === revision) {
           setNotice("创建会话失败，请重试。");
@@ -644,7 +1050,7 @@ export function useConversation() {
       }
       return;
     }
-    if (content.trim() === "/compact") {
+    if (content.trim() === "/compact" && currentAttachments.length === 0) {
       if (compaction.submit(id)) {
         draftsRef.current = { ...draftsRef.current, [id]: "" };
         setDrafts((previous) => ({ ...previous, [id]: "" }));
@@ -658,10 +1064,10 @@ export function useConversation() {
     const hasPendingQueue =
       currentProjected.items.length > 0 || (pendingQueueSubmissionsRef.current[id]?.length ?? 0) > 0;
     if (hasPendingQueue) {
-      await enqueueToSession(id, content);
+      await enqueueToSession(id, content, currentAttachments);
       return;
     }
-    await sendToSession(id, content);
+    await sendToSession(id, content, currentAttachments);
   }
   async function cancel() {
     const id = selected;
@@ -725,9 +1131,11 @@ export function useConversation() {
           return {
             id: item.id,
             text: item.text,
+            sessionId: selected,
+            ...(item.attachments.length > 0 ? { attachments: item.attachments } : {}),
             queue: item.queue,
             statusLabel,
-            canEdit: !busy,
+            canEdit: !busy && item.hasText,
             canRemove: !busy,
             canSteer: item.queue === "next-turn" && canSteer && !busy,
             onRetry:
@@ -741,6 +1149,8 @@ export function useConversation() {
           .map((item): QueuedMessage => ({
             id: `pending:${item.requestId}`,
             text: item.text,
+            sessionId: selected,
+            ...(item.attachments && item.attachments.length > 0 ? { attachments: item.attachments } : {}),
             statusLabel:
               item.status === "uncertain"
                 ? "结果未知"
@@ -752,7 +1162,7 @@ export function useConversation() {
             canSteer: false,
             onRetry:
               item.status === "uncertain"
-                ? () => void enqueueToSession(selected, item.text, item.requestId)
+                ? () => void enqueueToSession(selected, item.text, [], item)
                 : undefined,
             onDismiss:
               item.status === "rejected"
@@ -760,5 +1170,5 @@ export function useConversation() {
                 : undefined,
           })),
       ];
-  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken, queueItems, queueMessage, editInboxItem, removeInboxItem, steerInboxItem };
+  return { approvals, sessions, visibleEntries, titles, focusToken, startNewSession, selected, selectionClearPending: selected === null && selectionWrite !== undefined, directoryFailed, retryDirectory: () => directoryController.current?.retry(), setSelected, state, submissions, text, setText, attachments, addAttachments, removeAttachment, retryAttachment, attachmentBlockingReason, notifyAttachmentBlocked: setNotice, retrySubmission, notice, creating, controller, send, cancel, submission, confirmedRecord, visibleMessages, compaction, isTurnRunning, sendScrollToken, queueItems, queueMessage, editInboxItem, removeInboxItem, steerInboxItem };
 }

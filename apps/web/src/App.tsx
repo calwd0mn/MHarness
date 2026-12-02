@@ -3,6 +3,7 @@ import styles from "./features/conversation/ConversationView.module.css";
 import { projectTools } from "./session/tools.ts";
 import { useConversation } from "./session/use-conversation.ts";
 import { ApprovalDock } from "./features/conversation/ApprovalDock.tsx";
+import { ImageLightbox, type LightboxImage } from "./features/conversation/AttachmentViews.tsx";
 import { QueueDock } from "./features/conversation/QueueDock.tsx";
 import { SessionNavigation, ConversationHeader, MessageStream, Composer } from "./features/conversation/ConversationView.tsx";
 
@@ -10,6 +11,7 @@ import { SessionNavigation, ConversationHeader, MessageStream, Composer } from "
 export function App() {
   const conversation = useConversation();
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const expandBtnRef = useRef<HTMLButtonElement>(null);
   const restoreSidebarFocus = useRef(false);
@@ -28,7 +30,12 @@ export function App() {
       <SessionNavigation {...conversation} open={sidebarOpen} onToggle={() => toggleSidebar(false)} toggleRef={collapseBtnRef} />
       <section className={"conversation " + styles.conversation}>
         <ConversationHeader {...conversation} sidebarOpen={sidebarOpen} onOpenSidebar={() => toggleSidebar(true)} toggleRef={expandBtnRef} />
-        <MessageStream {...conversation} tools={activeTools} hasQueuedItems={conversation.queueItems.length > 0} />
+        <MessageStream
+          {...conversation}
+          tools={activeTools}
+          hasQueuedItems={conversation.queueItems.length > 0}
+          onPreviewImage={setLightboxImage}
+        />
         <ApprovalDock
           tools={activeTools}
           sessionId={conversation.selected}
@@ -41,9 +48,16 @@ export function App() {
           onEdit={conversation.editInboxItem}
           onRemove={conversation.removeInboxItem}
           onSendNow={conversation.steerInboxItem}
+          onPreviewImage={setLightboxImage}
         />
-        <Composer {...conversation} canQueueWhenRunning={true} onQueue={conversation.queueMessage} />
+        <Composer
+          {...conversation}
+          canQueueWhenRunning={true}
+          onQueue={conversation.queueMessage}
+          onAttachmentBlocked={conversation.notifyAttachmentBlocked}
+        />
       </section>
+      <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
     </main>
   );
 }

@@ -122,3 +122,58 @@ test("reconcileInboxActions 在 operationId 确认或条目移出队列时收敛
   assert.deepEqual(Object.keys(settled), ["i-2"]);
   assert.equal(settled["i-2"].operationId, "op-pending");
 });
+
+test("projectInbox 保留附件块与 hasText 标记，且 edit 后保留原附件顺序", () => {
+  const imgBlock = {
+    type: "image",
+    attachment: {
+      attachmentId: `sha256:${"a".repeat(64)}`,
+      mediaType: "image/png",
+      bytes: 1200,
+      width: 64,
+      height: 64,
+      name: "a.png",
+    },
+  };
+  const fileBlock = {
+    type: "file",
+    attachment: {
+      attachmentId: `sha256:${"b".repeat(64)}`,
+      name: "data.csv",
+      bytes: 2048,
+      mediaType: "text/csv",
+    },
+  };
+  const records = [
+    spliced(0, {
+      kind: "enqueue",
+      item: {
+        id: "img-only",
+        requestId: "req-img",
+        content: [imgBlock],
+      },
+    }),
+    spliced(1, {
+      kind: "enqueue",
+      item: {
+        id: "mixed",
+        requestId: "req-mix",
+        content: [{ type: "text", text: "原文" }, imgBlock, fileBlock],
+      },
+    }),
+    spliced(2, {
+      kind: "edit",
+      operationId: "op-edit-mix",
+      itemId: "mixed",
+      content: [{ type: "text", text: "改后" }],
+    }),
+  ];
+
+  const projected = projectInbox(records, 0);
+  assert.equal(projected.items.length, 2);
+  assert.equal(projected.items[0].hasText, false);
+  assert.deepEqual(projected.items[0].attachments, [imgBlock]);
+  assert.equal(projected.items[1].text, "改后");
+  assert.equal(projected.items[1].hasText, true);
+  assert.deepEqual(projected.items[1].attachments, [imgBlock, fileBlock]);
+});

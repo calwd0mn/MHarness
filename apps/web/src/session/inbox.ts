@@ -1,4 +1,5 @@
-import type { RawSessionEventFrame } from "@mharness/session/contracts";
+import type { FileBlock, ImageBlock, RawSessionEventFrame } from "@mharness/session/contracts";
+import { extractAttachmentBlocks } from "./attachments.ts";
 
 /** 队列所在阶段：`next-step` 为待生效引导，`next-turn` 为待开启 Turn。 */
 export type InboxQueueKind = "next-step" | "next-turn";
@@ -8,6 +9,10 @@ export interface ProjectedInboxItem {
   id: string;
   requestId: string;
   text: string;
+  /** 本条待发项携带的持久化图片与通用文件附件块（保持原始顺序）。 */
+  attachments: readonly (ImageBlock | FileBlock)[];
+  /** 是否包含非空白文本；纯附件项为 `false`，用于隐藏文本编辑入口。 */
+  hasText: boolean;
   queue: InboxQueueKind;
   seq: number;
 }
@@ -77,10 +82,14 @@ export function projectInbox(
     const { data } = event;
     if (data.kind === "enqueue") {
       requests.add(data.item.requestId);
+      const text = joinTextBlocks(data.item.content);
+      const attachments = extractAttachmentBlocks(data.item.content);
       nextTurn.push({
         id: data.item.id,
         requestId: data.item.requestId,
-        text: joinTextBlocks(data.item.content),
+        text,
+        attachments,
+        hasText: text.trim().length > 0,
         queue: "next-turn",
         seq: event.seq,
       });
@@ -102,8 +111,24 @@ export function projectInbox(
 
     if (data.kind === "edit") {
       const nextText = joinTextBlocks(data.content);
-      if (inTurn >= 0) nextTurn[inTurn] = { ...nextTurn[inTurn]!, text: nextText };
-      else if (inStep >= 0) nextStep[inStep] = { ...nextStep[inStep]!, text: nextText };
+      const editedAttachments = extractAttachmentBlocks(data.content);
+      if (inTurn >= 0) {
+        const current = nextTurn[inTurn]!;
+        nextTurn[inTurn] = {
+          ...current,
+          text: nextText,
+          attachments: editedAttachments.length > 0 ? editedAttachments : current.attachments,
+          hasText: nextText.trim().length > 0,
+        };
+      } else if (inStep >= 0) {
+        const current = nextStep[inStep]!;
+        nextStep[inStep] = {
+          ...current,
+          text: nextText,
+          attachments: editedAttachments.length > 0 ? editedAttachments : current.attachments,
+          hasText: nextText.trim().length > 0,
+        };
+      }
       continue;
     }
 

@@ -1,11 +1,17 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { useImeGuard } from "../../components/ui/use-ime-guard.ts";
+import type { DisplayAttachment } from "../../session/attachments.ts";
+import { MessageAttachments, type LightboxImage } from "./AttachmentViews.tsx";
 import styles from "./QueueDock.module.css";
 
 /** 一条待发消息；数据由调用方持有，支持权威队列项与本地暂态占位项。 */
 export type QueuedMessage = {
   id: string;
   text: string;
+  /** 所属会话标识，用于加载权威附件缩略图与授权下载链接。 */
+  sessionId?: string;
+  /** 本条待发消息附带的图片或通用文件列表（支持权威块与本地暂态占位）。 */
+  attachments?: readonly DisplayAttachment[];
   /** 所属权威队列阶段；本地尚未确认入队的占位项可省略。 */
   queue?: "next-step" | "next-turn";
   /** 展示在正文旁的状态标签（如「待生效引导」「发送中」「结果未知」）。 */
@@ -28,13 +34,15 @@ export type QueueDockProps = {
   onEdit: (id: string, text: string) => void;
   onRemove: (id: string) => void;
   onSendNow: (id: string) => void;
+  /** 单击待发队列中的图片缩略图时的原图预览回调。 */
+  onPreviewImage?: (image: LightboxImage) => void;
 };
 
 /** 渲染受控待发消息队列：空队列不渲染，单条直出，多条默认折叠显示计数。
  * 组件只回报编辑、移除与立即发送意图，不修改队列数据。
  * @returns 队列停靠区域，或空队列时为 null。
  */
-export function QueueDock({ items, onEdit, onRemove, onSendNow }: QueueDockProps) {
+export function QueueDock({ items, onEdit, onRemove, onSendNow, onPreviewImage }: QueueDockProps) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const listId = useId();
@@ -55,21 +63,21 @@ export function QueueDock({ items, onEdit, onRemove, onSendNow }: QueueDockProps
       )}
       <ul id={listId} className={styles.list} hidden={!open}>
         {open && items.map((item) => (
-          <QueueRow key={item.id} item={item} editing={editing === item.id} onStartEdit={() => setEditing(item.id)} onStopEdit={() => setEditing(null)} onEdit={onEdit} onRemove={onRemove} onSendNow={onSendNow} />
+          <QueueRow key={item.id} item={item} editing={editing === item.id} onStartEdit={() => setEditing(item.id)} onStopEdit={() => setEditing(null)} onEdit={onEdit} onRemove={onRemove} onSendNow={onSendNow} onPreviewImage={onPreviewImage} />
         ))}
       </ul>
     </section>
   );
 }
 
-type QueueRowProps = Pick<QueueDockProps, "onEdit" | "onRemove" | "onSendNow"> & {
+type QueueRowProps = Pick<QueueDockProps, "onEdit" | "onRemove" | "onSendNow" | "onPreviewImage"> & {
   item: QueuedMessage;
   editing: boolean;
   onStartEdit(): void;
   onStopEdit(): void;
 };
 
-function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, onSendNow }: QueueRowProps) {
+function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, onSendNow, onPreviewImage }: QueueRowProps) {
   const [draft, setDraft] = useState(item.text);
   const ime = useImeGuard();
   const editButtonRef = useRef<HTMLButtonElement>(null);
@@ -111,20 +119,40 @@ function QueueRow({ item, editing, onStartEdit, onStopEdit, onEdit, onRemove, on
   return (
     <li className={styles.item}>
       {editing ? (
-        <textarea
-          className={styles.editor}
-          aria-label="编辑待发消息"
-          rows={1}
-          autoFocus
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={onKeyDown}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-        />
+        <div className={styles.body}>
+          <textarea
+            className={styles.editor}
+            aria-label="编辑待发消息"
+            rows={1}
+            autoFocus
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={onKeyDown}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+          />
+          {item.attachments && item.attachments.length > 0 && (
+            <MessageAttachments
+              sessionId={item.sessionId ?? null}
+              attachments={item.attachments}
+              onPreviewImage={onPreviewImage}
+              compact
+            />
+          )}
+        </div>
       ) : (
         <>
-          <p className={styles.preview} title={item.text}>{item.text}</p>
+          <div className={styles.body}>
+            {item.text && <p className={styles.preview} title={item.text}>{item.text}</p>}
+            {item.attachments && item.attachments.length > 0 && (
+              <MessageAttachments
+                sessionId={item.sessionId ?? null}
+                attachments={item.attachments}
+                onPreviewImage={onPreviewImage}
+                compact
+              />
+            )}
+          </div>
           {item.statusLabel && <small className={styles.status}>{item.statusLabel}</small>}
         </>
       )}

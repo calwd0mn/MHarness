@@ -1,7 +1,16 @@
-import type { RawSessionEventFrame } from "@mharness/session/contracts";
+import type { FileBlock, ImageBlock, RawSessionEventFrame } from "@mharness/session/contracts";
+import { extractAttachmentBlocks } from "./attachments.ts";
 import type { FollowState } from "./follow-controller.ts";
 
-type Message = { key: string; order: number; role: string; text: string; note?: string; reasoning?: string };
+export type Message = {
+  key: string;
+  order: number;
+  role: string;
+  text: string;
+  note?: string;
+  reasoning?: string;
+  attachments?: readonly (ImageBlock | FileBlock)[];
+};
 type CommandState = "ongoing" | "done" | "warning" | "error";
 type CommandCard = { id: string; order: number; name: string; args?: string; result: string; summary?: string; state: CommandState };
 
@@ -69,7 +78,8 @@ export function messages(state: FollowState): Message[] {
       event.type === "user/message" &&
       event.data.source.kind === "user" &&
       event.surfaceOp === "append"
-    )
+    ) {
+      const attachments = extractAttachmentBlocks(event.data.content);
       result.push({
         key: `event-${event.seq}`,
         order: event.seq,
@@ -77,7 +87,9 @@ export function messages(state: FollowState): Message[] {
         text: event.data.content
           .flatMap((block) => block.type === "text" ? [block.text] : [])
           .join(""),
+        ...(attachments.length > 0 ? { attachments } : {}),
       });
+    }
     if (
       (event.type === "assistant/message" ||
         event.type === "assistant/attempt") &&

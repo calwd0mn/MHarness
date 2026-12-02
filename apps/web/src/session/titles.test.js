@@ -187,3 +187,57 @@ test("deriveTitleFromRecords 支持自有首条 enqueue 兜底，编辑与移除
     source: "first-message",
   });
 });
+
+test("deriveTitleFromRecords 对纯图片与纯文件首条自有消息或入队生成兜底标题", () => {
+  const imgBlock = {
+    type: "image",
+    attachment: {
+      attachmentId: `sha256:${"a".repeat(64)}`,
+      mediaType: "image/png",
+      bytes: 1200,
+      width: 64,
+      height: 64,
+      name: "pic.png",
+    },
+  };
+  const fileBlock = {
+    type: "file",
+    attachment: {
+      attachmentId: `sha256:${"b".repeat(64)}`,
+      name: "report.csv",
+      bytes: 2048,
+    },
+  };
+
+  const imageOnlyUser = [{
+    type: "event",
+    event: {
+      seq: 0,
+      time: 1,
+      type: "user/message",
+      surfaceOp: "append",
+      data: { id: "u-img", role: "user", source: { kind: "user" }, turn: 1, requestId: "r-img", content: [imgBlock] },
+    },
+  }];
+  assert.deepEqual(titles.deriveTitleFromRecords(imageOnlyUser, 0), {
+    title: "[图片]",
+    source: "first-message",
+  });
+
+  const fileOnlyEnqueue = [{
+    type: "event",
+    event: {
+      seq: 0,
+      time: 1,
+      type: "agent/inbox/spliced",
+      data: {
+        kind: "enqueue",
+        item: { id: "q-file", requestId: "r-file", content: [fileBlock] },
+      },
+    },
+  }];
+  assert.deepEqual(titles.deriveTitleFromRecords(fileOnlyEnqueue, 0), {
+    title: "[文件] report.csv",
+    source: "first-message",
+  });
+});

@@ -115,8 +115,8 @@
 .composer {
   display: flex;
   flex: none;
-  align-items: flex-end;
-  gap: 12px;
+  flex-direction: column;
+  gap: 8px;
   width: min(760px, calc(100% - 64px));
   margin: 0 auto 24px;
   padding: 14px;
@@ -125,7 +125,28 @@
   box-shadow: 0 0 0 0.5px var(--mh-stroke), var(--mh-shadow-soft);
   transition: box-shadow var(--mh-duration) var(--mh-ease);
 }
-.composer:focus-within { box-shadow: 0 0 0 1px var(--mh-focus), var(--mh-shadow-soft); }
+.composer:focus-within,
+.composer-dragging { box-shadow: 0 0 0 1.5px var(--mh-focus), var(--mh-shadow-soft); }
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  width: 100%;
+}
+.file-input { display: none; }
+.attach-button {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mh-text-secondary);
+}
+.attach-button svg { display: block; width: 16px; height: 16px; }
+@media (hover: hover) { .attach-button:hover:not(:disabled) { background: var(--mh-hover); color: var(--mh-text); } }
 .composer label { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .composer textarea {
   flex: 1;
@@ -143,7 +164,6 @@
 }
 .composer textarea::placeholder { color: var(--mh-text-muted); opacity: 1; }
 .composer textarea:disabled { cursor: not-allowed; }
-.composer button,
 .composer-action {
   flex: none;
   width: 34px;
@@ -156,8 +176,8 @@
   color: var(--mh-on-primary);
 }
 .composer-action svg { display: block; width: 16px; height: 16px; }
-@media (hover: hover) { .composer button:hover:not(:disabled) { background: var(--mh-primary-hover); } }
-.composer button:active:not(:disabled) { background: var(--mh-primary-hover); }
+@media (hover: hover) { .composer-action:hover:not(:disabled) { background: var(--mh-primary-hover); } }
+.composer-action:active:not(:disabled) { background: var(--mh-primary-hover); }
 
 @keyframes enter {
   from { opacity: 0; transform: translateY(6px); }

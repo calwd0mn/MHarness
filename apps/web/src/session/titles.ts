@@ -1,4 +1,5 @@
 import type { RawSessionEventFrame } from "@mharness/session/contracts";
+import { deriveAttachmentFallbackTitle, extractAttachmentBlocks } from "./attachments.ts";
 
 /** 本地会话标题缓存使用的 localStorage 键。 */
 export const TITLES_STORAGE_KEY = "mharness.sessions.titles";
@@ -108,6 +109,7 @@ export function saveTitle(
 /**
  * 从同步事件记录提取会话标题。
  * 优先级：本会话自有真实用户消息 > 本会话首条自有待发入队（`enqueue`） > 分支继承前缀的真实用户消息。
+ * 当首条自有消息或待发项仅包含附件无有效文本时，回退为可读附件兜底标题（`[图片]` 或 `[文件] <文件名>`）。
  * 后续编辑或移除待发项不会改写已提取的首条待发标题；继承前缀中的入队事件不参与标题提取。
  * @param records - 当前窗口的原始事件帧。
  * @param inheritedEventCount - 分支继承前缀的事件数量边界。
@@ -123,7 +125,8 @@ export function deriveTitleFromRecords(
       const text = event.data.content
         .flatMap((block) => block.type === "text" ? [block.text] : [])
         .join("");
-      const snippet = extractTitleSnippet(text);
+      const fallback = deriveAttachmentFallbackTitle(extractAttachmentBlocks(event.data.content));
+      const snippet = extractTitleSnippet(text) ?? (fallback ? extractTitleSnippet(fallback) : null);
       if (!snippet) continue;
       if (event.seq >= inheritedEventCount) return { title: snippet, source: "first-message" };
       if (inherited === null) inherited = snippet;
@@ -139,7 +142,8 @@ export function deriveTitleFromRecords(
         .filter((block) => block.type === "text")
         .map((block) => block.text)
         .join("");
-      const snippet = extractTitleSnippet(text);
+      const fallback = deriveAttachmentFallbackTitle(extractAttachmentBlocks(event.data.item.content));
+      const snippet = extractTitleSnippet(text) ?? (fallback ? extractTitleSnippet(fallback) : null);
       if (snippet) ownQueued = snippet;
     }
   }

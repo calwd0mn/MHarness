@@ -38,3 +38,18 @@ test("本会话自有 enqueue 事件可确认提交，继承前缀的 enqueue �
   assert.equal(confirmFromRecords(pending, [enqueueEvent], 1).status, "sending");
   assert.equal(confirmFromRecords(pending, [enqueueEvent], 0).status, "accepted");
 });
+
+test("makeSubmission 按完整 payloadKey 区分不同纯附件消息，同载荷 uncertain 沿用 requestId", () => {
+  const contentA = [{ type: "attachment", receiptId: "rcpt_a" }];
+  const contentB = [{ type: "attachment", receiptId: "rcpt_b" }];
+
+  const first = makeSubmission(undefined, "", () => "req-a", { content: contentA });
+  assert.equal(first.requestId, "req-a");
+  assert.deepEqual(first.content, contentA);
+
+  const retrySame = makeSubmission({ ...first, status: "uncertain" }, "", () => "req-new", { content: contentA });
+  assert.equal(retrySame.requestId, "req-a");
+
+  const differentAttachment = makeSubmission({ ...first, status: "uncertain" }, "", () => "req-b", { content: contentB });
+  assert.equal(differentAttachment.requestId, "req-b");
+});

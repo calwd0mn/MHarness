@@ -1,0 +1,229 @@
+.draft-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding-bottom: 8px;
+  border-bottom: 0.5px solid var(--mh-line);
+}
+
+.draft-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.draft-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 6px 8px;
+  border-radius: var(--mh-radius-compact);
+  background: var(--mh-surface-muted);
+  box-shadow: 0 0 0 0.5px var(--mh-stroke);
+}
+
+.draft-item-error {
+  background: var(--mh-error-surface);
+  box-shadow: 0 0 0 0.5px var(--mh-error);
+}
+
+.draft-thumb {
+  flex: none;
+  width: 64px;
+  height: 64px;
+  border-radius: var(--mh-radius-detail);
+  object-fit: cover;
+  background: var(--mh-surface);
+}
+
+.file-badge {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--mh-radius-detail);
+  background: var(--mh-surface);
+  color: var(--mh-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.draft-meta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.draft-name {
+  overflow: hidden;
+  color: var(--mh-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.draft-status {
+  color: var(--mh-text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.draft-item-error .draft-status {
+  color: var(--mh-error);
+}
+
+.draft-actions {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.draft-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--mh-radius-detail);
+  background: var(--mh-surface);
+  color: var(--mh-text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  box-shadow: 0 0 0 0.5px var(--mh-stroke);
+}
+
+.draft-btn:hover {
+  background: var(--mh-hover);
+  color: var(--mh-text);
+}
+
+.blocking-notice {
+  margin: 0;
+  color: var(--mh-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.message-attachments:first-child {
+  margin-top: 0;
+}
+
+.compact {
+  gap: 6px;
+  margin-top: 0;
+}
+
+.image-thumb-btn {
+  display: inline-flex;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: var(--mh-radius-compact);
+  background: transparent;
+  overflow: hidden;
+  cursor: zoom-in;
+  box-shadow: 0 0 0 0.5px var(--mh-stroke);
+}
+
+.image-thumb {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.image-thumb-compact .image-thumb {
+  max-width: 48px;
+  max-height: 36px;
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 4px 10px;
+  border-radius: var(--mh-radius-compact);
+  background: var(--mh-surface);
+  color: var(--mh-text);
+  font-size: 12px;
+  line-height: 18px;
+  text-decoration: none;
+  box-shadow: 0 0 0 0.5px var(--mh-stroke);
+}
+
+.file-chip:hover {
+  background: var(--mh-hover);
+}
+
+.file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-chip-size {
+  flex: none;
+  color: var(--mh-text-muted);
+  font-size: 11px;
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.lightbox-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  max-width: min(92vw, 1200px);
+  max-height: 92vh;
+}
+
+.lightbox-close {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--mh-radius-compact);
+  background: var(--mh-surface);
+  color: var(--mh-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.lightbox-image {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 48px);
+  border-radius: var(--mh-radius-compact);
+  object-fit: contain;
+  background: var(--mh-surface);
+}

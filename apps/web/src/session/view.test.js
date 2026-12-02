@@ -182,3 +182,49 @@ test("formatElapsedDuration 输出自然中文耗时", async () => {
   assert.equal(formatElapsedDuration(65_000), "1 分 5 秒");
   assert.equal(formatElapsedDuration(120_000), "2 分 0 秒");
 });
+
+test("messages 在 user/message 上保留图片与通用文件附件块", () => {
+  const imgBlock = {
+    type: "image",
+    attachment: {
+      attachmentId: `sha256:${"a".repeat(64)}`,
+      mediaType: "image/png",
+      bytes: 1200,
+      width: 100,
+      height: 80,
+      name: "shot.png",
+    },
+  };
+  const fileBlock = {
+    type: "file",
+    attachment: {
+      attachmentId: `sha256:${"b".repeat(64)}`,
+      name: "notes.txt",
+      bytes: 256,
+      mediaType: "text/plain",
+    },
+  };
+  const records = [
+    {
+      type: "event",
+      event: {
+        seq: 0,
+        time: 1,
+        type: "user/message",
+        surfaceOp: "append",
+        data: {
+          id: "u-0",
+          role: "user",
+          source: { kind: "user" },
+          turn: 1,
+          requestId: "r-0",
+          content: [imgBlock, fileBlock],
+        },
+      },
+    },
+  ];
+  const list = messages({ records, settledNodeIds: {} });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].text, "");
+  assert.deepEqual(list[0].attachments, [imgBlock, fileBlock]);
+});
