@@ -12,6 +12,7 @@ import { openTestSqlite } from "../test-support/sqlite.ts";
 import { createMockAdapter } from "../model/providers/mock.ts";
 import { LlmError, type ModelRequest } from "../model/adapter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
+import { expandAssistantStream } from "./assistant-stream.ts";
 import { AgentManager } from "./manager.ts";
 import { createModelTurnDriver } from "./model-turn.ts";
 import { rebuildRequestContext } from "./request-context.ts";
@@ -48,7 +49,8 @@ test("同一 SQLite 会话混存旧分片和统一内容块，重开后按正式
   session.append({ type: "step/end", data: { turn: 1, step: 1 } });
   session.append({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
   const runtime = new LlmRuntime({ mock: createMockAdapter(() => [
-    { chunk: { type: "text", delta: "新回答" } },
+    { chunk: { type: "text", delta: "新" } },
+    { chunk: { type: "text", delta: "回答" } },
     { chunk: { type: "finish", reason: { kind: "stop" } } },
   ]) });
   const drive = createModelTurnDriver({ runtime, config: () => route, systemPrompt: () => "" });
@@ -81,9 +83,15 @@ test("同一 SQLite 会话混存旧分片和统一内容块，重开后按正式
     const settlements = events.filter((event) => event.type === "assistant/message");
     assert.equal(settlements.length, 2);
     assert.deepEqual(settlements[0]?.data.stream, legacyStream);
-    assert.ok(settlements[1]?.data.stream.some((entry) =>
-      entry !== null && typeof entry === "object" && "chunk" in entry &&
-      typeof entry.chunk === "object" && entry.chunk !== null && "type" in entry.chunk && entry.chunk.type === "block-start"));
+    assert.ok(settlements[1]);
+    assert.ok(settlements[1].data.stream.some((entry) => entry !== null && typeof entry === "object" && "type" in entry && entry.type === "text-chunks"));
+    assert.deepEqual(expandAssistantStream(settlements[1].data.stream).map(({ chunk }) => chunk), [
+      { type: "block-start", index: 0, blockType: "text" },
+      { type: "text-delta", index: 0, text: "新" },
+      { type: "text-delta", index: 0, text: "回答" },
+      { type: "block-end", index: 0, block: { type: "text", text: "新回答" } },
+      { type: "finish", reason: { kind: "stop" } },
+    ]);
     const restored = new Session(reader.header, { seed: { kind: "restore", events, inheritedEventCount: 0 } });
     assert.deepEqual(rebuildRequestContext(restored).input.messages, [
       { role: "user", text: "旧问题" },
@@ -393,28 +401,21 @@ test("取消与截断后保留正式工具配对，重放流不重复派生消�
     const events = await read.read();
     const first = events.find((event) => event.type === "assistant/message");
     assert.ok(first);
-    const timed = first.data.stream.flatMap((entry) => {
-      assert.ok(entry && typeof entry === "object" && !Array.isArray(entry));
-      if ("chunks" in entry) {
-        assert.ok(Array.isArray(entry.chunks));
-        return entry.chunks;
-      }
-      return [entry];
-    });
+    const timed = expandAssistantStream(first.data.stream);
     assert.deepEqual(timed, [
-      { time: 2, chunk: { type: "block-start", index: 0, blockType: "text" } },
-      { time: 2, chunk: { type: "text-delta", index: 0, text: "先" } },
-      { time: 5, chunk: { type: "text-delta", index: 0, text: "查" } },
-      { time: 9, chunk: { type: "block-start", index: 1, blockType: "reasoning" } },
-      { time: 9, chunk: { type: "reasoning-delta", index: 1, text: "想" } },
-      { time: 14, chunk: { type: "text-delta", index: 0, text: "再查" } },
-      { time: 20, chunk: { type: "block-start", index: 2, blockType: "tool-call" } },
-      { time: 20, chunk: { type: "tool-call-delta", index: 2, id: "c", name: "lookup", argumentsDelta: "{" } },
-      { time: 24, chunk: { type: "tool-call-delta", index: 2, argumentsDelta: "}" } },
-      { time: 30, chunk: { type: "block-end", index: 0, block: { type: "text", text: "先查再查" } } },
-      { time: 30, chunk: { type: "block-end", index: 1, block: { type: "reasoning", text: "想" } } },
-      { time: 30, chunk: { type: "block-end", index: 2, block: { type: "tool-call", id: "c", name: "lookup", arguments: "{}" } } },
-      { time: 30, chunk: { type: "finish", reason: { kind: "tool-calls" } } },
+      { time: 1002, chunk: { type: "block-start", index: 0, blockType: "text" } },
+      { time: 1002, chunk: { type: "text-delta", index: 0, text: "先" } },
+      { time: 1005, chunk: { type: "text-delta", index: 0, text: "查" } },
+      { time: 1009, chunk: { type: "block-start", index: 1, blockType: "reasoning" } },
+      { time: 1009, chunk: { type: "reasoning-delta", index: 1, text: "想" } },
+      { time: 1014, chunk: { type: "text-delta", index: 0, text: "再查" } },
+      { time: 1020, chunk: { type: "block-start", index: 2, blockType: "tool-call" } },
+      { time: 1020, chunk: { type: "tool-call-delta", index: 2, id: "c", name: "lookup", argumentsDelta: "{" } },
+      { time: 1024, chunk: { type: "tool-call-delta", index: 2, argumentsDelta: "}" } },
+      { time: 1030, chunk: { type: "block-end", index: 0, block: { type: "text", text: "先查再查" } } },
+      { time: 1030, chunk: { type: "block-end", index: 1, block: { type: "reasoning", text: "想" } } },
+      { time: 1030, chunk: { type: "block-end", index: 2, block: { type: "tool-call", id: "c", name: "lookup", arguments: "{}" } } },
+      { time: 1030, chunk: { type: "finish", reason: { kind: "tool-calls" } } },
     ]);
     const attempts = events.filter((event) => event.type === "assistant/attempt");
     assert.deepEqual(attempts.map((event) => [event.data.outcome, event.data.text, event.data.includeInModelContext]), [
@@ -431,10 +432,10 @@ test("取消与截断后保留正式工具配对，重放流不重复派生消�
     assert.ok(failed);
     const failedPrefix = new Session(read.header, { seed: { kind: "restore", events: events.slice(0, failed.seq), inheritedEventCount: 0 } });
     assert.deepEqual(rebuildRequestContext(failedPrefix).input.messages, failedMessages);
-    assert.deepEqual(failed.data.stream, [
-      { time: 0, chunk: { type: "block-start", index: 0, blockType: "text" } },
-      { time: 0, chunk: { type: "text-delta", index: 0, text: "失败片段" } },
-      { time: 0, chunk: { type: "finish", reason: { kind: "error", failure: { code: "STREAM_CLOSED", message: "Provider stream ended without a finish event" } } } },
+    assert.deepEqual(expandAssistantStream(failed.data.stream), [
+      { time: 1030, chunk: { type: "block-start", index: 0, blockType: "text" } },
+      { time: 1030, chunk: { type: "text-delta", index: 0, text: "失败片段" } },
+      { time: 1030, chunk: { type: "finish", reason: { kind: "error", failure: { code: "STREAM_CLOSED", message: "Provider stream ended without a finish event" } } } },
     ]);
     assert.deepEqual(attempts[2]?.data.reason, { code: "STREAM_CLOSED", message: "Provider stream ended without a finish event" });
     assert.equal(events.filter((event) => event.type === "assistant/message").length, 2);

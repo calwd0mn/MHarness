@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AssistantStreamAttempt, type AssistantStreamFrame } from "./assistant-stream.ts";
+import type { StreamChunk } from "../model/stream-types.ts";
+import { BlockAssembler, StreamProtocolValidator, AssistantStreamAccumulator, expandAssistantStream, AssistantStreamAttempt, type AssistantStreamFrame } from "./assistant-stream.ts";
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -67,4 +68,126 @@ test("AssistantStreamAttempt.commit 在 persist 拒绝时不置位 ended，后�
     index: 0,
     outcome: { kind: "abandoned" },
   });
+});
+
+ test("在线压缩保留分片边界、时间和工具属性", () => {
+  const accumulator = new AssistantStreamAccumulator();
+  const chunks: StreamChunk[] = [
+    { type: "text-delta", index: 0, text: "a" }, { type: "text-delta", index: 0, text: "b" },
+    { type: "reasoning-delta", index: 1, text: "r" }, { type: "reasoning-delta", index: 1, text: "s" },
+    { type: "tool-call-delta", index: 2, id: "i", name: "n", argumentsDelta: "{" },
+    { type: "tool-call-delta", index: 2, id: "i", name: "n", argumentsDelta: "}" },
+    { type: "tool-call-delta", index: 2, id: "", argumentsDelta: "x" },
+    { type: "tool-call-delta", index: 2, id: "i", argumentsDelta: "y" },
+    { type: "text-delta", index: 0, text: "c", extra: 1 } as StreamChunk,
+  ];
+  chunks.forEach((chunk, index) => accumulator.push(chunk, 100 - index));
+  const snapshot = accumulator.snapshot();
+  assert.deepEqual(snapshot.map((entry) => entry.type), ["text-chunks", "reasoning-chunks", "tool-call-chunks", "chunk", "tool-call-chunks", "chunk"]);
+  assert.deepEqual(expandAssistantStream(snapshot), chunks.map((chunk, index) => ({ time: 100 - index, chunk })));
+  assert.ok(Object.isFrozen(snapshot));
+  assert.ok(Object.isFrozen(snapshot[0]));
+  accumulator.push({ type: "text-delta", index: 0, text: "d" }, 200);
+  assert.equal(snapshot.length, 6);
+});
+
+test("不可精确表示的相邻时差分开保存", () => {
+  const accumulator = new AssistantStreamAccumulator();
+  const chunk: StreamChunk = { type: "text-delta", index: 0, text: "a" };
+  accumulator.push(chunk, -Number.MAX_SAFE_INTEGER);
+  accumulator.push(chunk, Number.MAX_SAFE_INTEGER);
+  assert.equal(accumulator.snapshot().length, 2);
+  assert.deepEqual(expandAssistantStream(accumulator.snapshot()).map((entry) => entry.time), [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]);
+});
+
+test("展开拒绝损坏的紧凑记录并保留业务非法诊断", () => {
+  for (const stream of [
+    [{ type: "unknown" }],
+    [{ type: "text-chunks", time0: 1, index: 0, dt: [], texts: ["a", "b"] }],
+    [{ type: "text-chunks", time0: Number.MAX_SAFE_INTEGER, index: 0, dt: [1], texts: ["a", "b"] }],
+    [{ type: "chunk", time: 1, chunk: { type: "x", value: undefined } }],
+  ]) assert.throws(() => expandAssistantStream(stream));
+  const diagnostic = { type: "text-delta", index: -1, text: 7 };
+  assert.deepEqual(expandAssistantStream([{ type: "chunk", time: 1, chunk: diagnostic }]), [{ time: 1, chunk: diagnostic }]);
+});
+
+
+
+test("可序列化的非法空分片仍可记录并展开", () => {
+  const accumulator = new AssistantStreamAccumulator();
+  accumulator.push(null as unknown as StreamChunk, 1);
+  assert.deepEqual(expandAssistantStream(accumulator.snapshot()), [{ time: 1, chunk: null }]);
+});
+
+test("快照冻结尾部并隔离后续合并与调用方变更", () => {
+  const accumulator = new AssistantStreamAccumulator();
+  const input = { type: "text-delta" as const, index: 0, text: "a" };
+  accumulator.push(input, 1);
+  const old = accumulator.snapshot();
+  input.text = "changed";
+  accumulator.push({ type: "text-delta", index: 0, text: "b" }, 2);
+  const current = accumulator.snapshot();
+  assert.deepEqual(expandAssistantStream(old), [{ time: 1, chunk: { type: "text-delta", index: 0, text: "a" } }]);
+  assert.deepEqual(expandAssistantStream(current).map(({ chunk }) => chunk), [
+    { type: "text-delta", index: 0, text: "a" }, { type: "text-delta", index: 0, text: "b" },
+  ]);
+  assert.ok(Object.isFrozen(old[0]));
+  assert.ok(old[0]?.type === "text-chunks" && Object.isFrozen(old[0].texts) && Object.isFrozen(old[0].dt));
+});
+
+test("组装器容忍未开块并保留首次关闭结果", () => {
+  const assembler = new BlockAssembler();
+  assembler.push({ type: "text-delta", index: 0, text: "草" });
+  assembler.push({ type: "block-end", index: 0, block: { type: "text", text: "最终" } });
+  assembler.push({ type: "text-delta", index: 0, text: "迟到" });
+  assembler.push({ type: "block-end", index: 0, block: { type: "text", text: "重复" } });
+  assert.deepEqual(assembler.content, [{ type: "text", text: "最终" }]);
+});
+
+test("协议校验器拒绝未开块、无效用量和工具身份变更", () => {
+  assert.throws(() => new StreamProtocolValidator().validate({ type: "text-delta", index: 0, text: "x" }), { code: "PROTOCOL" });
+  assert.throws(() => new StreamProtocolValidator().validate({ type: "usage", usage: { inputTokens: -1, outputTokens: 0 } }), { code: "PROTOCOL" });
+  const validator = new StreamProtocolValidator();
+  validator.validate({ type: "block-start", index: 0, blockType: "tool-call" });
+  validator.validate({ type: "tool-call-delta", index: 0, id: "a", name: "tool", argumentsDelta: "{" });
+  assert.throws(() => validator.validate({ type: "tool-call-delta", index: 0, id: "b", argumentsDelta: "}" }), { code: "PROTOCOL" });
+});
+
+test("Attempt 先记录非法分片再抛协议错误且不发布", () => {
+  const frames: AssistantStreamFrame[] = [];
+  const attempt = new AssistantStreamAttempt("att-protocol", 1, 1, (frame) => frames.push(frame));
+  attempt.start();
+  const bad = { type: "text-delta", index: 0, text: "x" } as const;
+  assert.throws(() => attempt.push(bad), { code: "PROTOCOL" });
+  assert.deepEqual(expandAssistantStream(attempt.accumulator.stream).map(({ chunk }) => chunk), [bad]);
+  assert.deepEqual(frames.map(({ type }) => type), ["assistant/start"]);
+});
+
+test("Attempt 对可记录但结构无效的分片报告协议错误", () => {
+  const frames: AssistantStreamFrame[] = [];
+  const attempt = new AssistantStreamAttempt("att-malformed", 1, 1, (frame) => frames.push(frame));
+  attempt.start();
+  assert.throws(() => attempt.push(null as unknown as StreamChunk), { code: "PROTOCOL" });
+  assert.deepEqual(expandAssistantStream(attempt.accumulator.stream).map(({ chunk }) => chunk), [null]);
+  assert.deepEqual(frames.map(({ type }) => type), ["assistant/start"]);
+});
+
+test("关闭后分片忽略但重复开块仍报告协议错误", () => {
+  const validator = new StreamProtocolValidator();
+  const start = { type: "block-start", index: 0, blockType: "text" } as const;
+  assert.equal(validator.validate(start), "accept");
+  assert.equal(validator.validate({ type: "block-end", index: 0, block: { type: "text", text: "最终" } }), "accept");
+  assert.equal(validator.validate({ type: "text-delta", index: 0, text: "迟到" }), "ignore-closed");
+  assert.equal(validator.validate({ type: "block-end", index: 0, block: { type: "reasoning", text: "迟到" } }), "ignore-closed");
+  assert.throws(() => validator.validate(start), { code: "PROTOCOL" });
+});
+
+test("组装器按增量首次出现顺序容错创建推理和工具块", () => {
+  const assembler = new BlockAssembler();
+  assembler.push({ type: "reasoning-delta", index: 3, text: "思" });
+  assembler.push({ type: "tool-call-delta", index: 2, id: "call", name: "read", argumentsDelta: "{" });
+  assembler.push({ type: "tool-call-delta", index: 2, argumentsDelta: "}" });
+  assembler.push({ type: "block-end", index: 2, block: { type: "tool-call", id: "call", name: "read", arguments: "{}" } });
+  assert.deepEqual(assembler.content, [{ type: "reasoning", text: "思" }, { type: "tool-call", id: "call", name: "read", arguments: "{}" }]);
+  assert.equal(assembler.completeTools, true);
 });

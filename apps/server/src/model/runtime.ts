@@ -1,5 +1,5 @@
 import { localConfig } from "../../../../config/local.ts";
-import { LlmError } from "./adapter.ts";
+import { isLlmFinishReason, LlmError } from "./adapter.ts";
 import type {
   GenerationParams,
   StreamChunk,
@@ -43,7 +43,7 @@ export interface PreparedModel {
 
   /**
    * 消费时启动一次生成，交付按序增量和一个终止事件，随后结束。
-   * 提前退出迭代时关闭 Adapter 流，不交付额外事件。
+   * 提前退出迭代时关闭 Adapter 流，不交付额外事件；Adapter 交付的原始终态交由下游协议校验。
    * @param input - 已准备的上下文，消费完成前应保持不变。
    * @param signal - 调用方取消信号，可用于用户取消或 Turn 预算耗尽。调用方负责区分来源。
    * @param options - 可选的摘要观察回调；已交付的失败或取消终态在检查迟到取消及 Adapter 清理前通知，取消检查回调只在本运行时检查触发时通知；尚无失败终态且非本地取消检查时，Adapter 抛出的原值通过 onAdapterError 同步通知，该回调不得抛错。原值无法归一化时交付安全 UNKNOWN 终态。
@@ -292,27 +292,29 @@ async function* generate(
   options?: { readonly onFailureTerminal?: (reason: Extract<LlmFinishReason, { kind: "error" | "aborted" }>, cancellation: { readonly present: boolean; readonly value: unknown }) => void; readonly onCancellationGuard?: (reason: unknown) => void; readonly onAdapterError?: (error: unknown) => void },
 ): AsyncGenerator<StreamChunk> {
   let reason: LlmFinishReason | undefined;
+  let terminal: StreamChunk | undefined;
   let observed: Extract<LlmFinishReason, { kind: "error" | "aborted" }> | undefined;
   let guardCancelled = false;
   const checkCancellation = () => { if (signal.aborted) { guardCancelled = true; options?.onCancellationGuard?.(signal.reason); signal.throwIfAborted(); } };
   try {
     checkCancellation();
     for await (const chunk of adapter.generate(request, signal)) {
-      if (options?.onFailureTerminal && chunk.type === "finish" &&
+      if (options?.onFailureTerminal && chunk?.type === "finish" && isLlmFinishReason(chunk.reason) &&
         (chunk.reason.kind === "error" || chunk.reason.kind === "aborted")) {
         observed = chunk.reason;
         options.onFailureTerminal(observed, { present: signal.aborted, value: signal.aborted ? signal.reason : undefined });
         break;
       }
       checkCancellation();
-      if (chunk.type === "finish") {
-        reason = chunk.reason;
+      if (chunk?.type === "finish") {
+        terminal = chunk;
         break;
       }
       yield chunk;
       checkCancellation();
     }
   } catch (error: unknown) {
+    terminal = undefined;
     if (!observed) {
       if (guardCancelled && options?.onCancellationGuard) {
         reason = { kind: "aborted" };
@@ -333,8 +335,8 @@ async function* generate(
   }
 
   // 先关闭 Adapter 迭代器，避免清理失败在已经交付 finish 后形成第二个终态。
-  yield {
+  yield observed || signal.aborted || !terminal ? {
     type: "finish",
     reason: observed ?? (signal.aborted ? { kind: "aborted" } : reason ?? new LlmError("STREAM_CLOSED").toFinishReason()),
-  };
+  } : terminal;
 }

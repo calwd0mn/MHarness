@@ -487,3 +487,23 @@ test("静态 Adapter 可声明 inputModalities 并冻结快照，动态 resolveM
   const dynamicPrepared = runtime.prepare({ provider: "dynamicNoModalities", model: "m1" });
   assert.equal("inputModalities" in dynamicPrepared, false);
 });
+
+test("正常终态的迭代器清理失败仍替换为安全错误终态", async () => {
+  const adapter: ModelAdapter = { async *generate() {
+    try { yield stopChunk; } finally { throw new LlmError("TRANSPORT"); }
+  } };
+  const prepared = new LlmRuntime({ mock: adapter }).prepare(route);
+  assert.deepEqual(await collect(prepared.generate(input, new AbortController().signal)), [
+    { type: "finish", reason: { kind: "error", failure: { code: "TRANSPORT", message: "Provider transport failed" } } },
+  ]);
+});
+
+test("有效失败终态允许已有的可选诊断字段", async () => {
+  const reason = { kind: "error", failure: { code: "TRANSPORT", message: "Provider transport failed", timeoutPhase: "idle" } } as const;
+  const adapter: ModelAdapter = { async *generate() { yield { type: "finish", reason }; } };
+  const prepared = new LlmRuntime({ mock: adapter }).prepare(route);
+  const observed: unknown[] = [];
+  const chunks = await collect(prepared.generate(input, new AbortController().signal, { onFailureTerminal: (value) => { observed.push(value); } }));
+  assert.deepEqual(chunks, [{ type: "finish", reason }]);
+  assert.deepEqual(observed, [reason]);
+});

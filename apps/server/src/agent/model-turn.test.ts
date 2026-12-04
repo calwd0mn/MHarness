@@ -6,8 +6,9 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "@mharness/session/server";
 import { createMockAdapter } from "../model/providers/mock.ts";
-import { LlmError, type ModelRequest } from "../model/adapter.ts";
+import { LlmError, type ModelAdapter, type ModelRequest } from "../model/adapter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
+import { expandAssistantStream } from "./assistant-stream.ts";
 import { createModelTurnDriver, type ExecutionNotice } from "./model-turn.ts";
 import { CompactionCheckpointError } from "./compaction-lifecycle.ts";
 import { ReActAgent } from "./react-agent.ts";
@@ -168,7 +169,11 @@ test("失败、截断和取消分别结算，部分输出不进入模型上下�
     const last = session.snapshot().events.at(-1);
     assert.equal(last?.type === "turn/end" && last.data.reason.kind, turnKind);
     assert.equal(notices.at(-1)?.type, "assistant/end");
-    assert.ok(attempt && "chunks" in Object(attempt.data.stream[1]));
+    assert.ok(attempt);
+    assert.ok(attempt.data.stream.some((entry) => entry !== null && typeof entry === "object" && "type" in entry && entry.type === "text-chunks"));
+    assert.deepEqual(expandAssistantStream(attempt.data.stream).filter(({ chunk }) => chunk !== null && typeof chunk === "object" && "type" in chunk && chunk.type === "text-delta").map(({ chunk }) => chunk), [
+      { type: "text-delta", index: 0, text: "前" }, { type: "text-delta", index: 0, text: "缀" },
+    ]);
   }
 });
 
@@ -934,7 +939,8 @@ test("非法工具分片只进入诊断流，所有实时帧和活动快照符�
     const attempt = session.snapshot().events.find((e) => e.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");
     assert.equal((attempt?.data.reason as { code?: string }).code, "PROTOCOL");
-    assert.ok(JSON.stringify(attempt?.data.stream).includes(JSON.stringify(bad)));
+    assert.ok(attempt);
+    assert.deepEqual(expandAssistantStream(attempt.data.stream).map(({ chunk }) => chunk), [...prefix, bad]);
   }
 });
 test("取得流时同步取消会释放流且不发布实时帧", async () => {
@@ -988,7 +994,8 @@ test("不可持久化的工具索引以协议失败安全结算", async () => {
     const attempt = session.snapshot().events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");
     assert.equal((attempt?.data.reason as { code?: string }).code, "PROTOCOL");
-    assert.ok(JSON.stringify(attempt?.data.stream).includes(JSON.stringify(first)));
+    assert.ok(attempt);
+    assert.deepEqual(expandAssistantStream(attempt.data.stream).map(({ chunk }) => chunk), [{ type: "block-start", index: 0, blockType: "text" }, first]);
     assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "end").length, 1);
   }
 });
@@ -1382,4 +1389,39 @@ test("step 失败后 step/end 再次提交失败不重复发布 agent/error，�
   assert.equal(notices.filter((n) => n.type === "agent/error").length, 1);
   assert.equal(session.snapshot().events.some((e) => e.type === "step/end"), false);
   assert.equal(session.snapshot().events.some((e) => e.type === "turn/end"), false);
+});
+
+test("真实 Adapter 的非法终态留存诊断并以协议错误结算", async () => {
+  for (const [index, bad] of [
+    { type: "finish", reason: { kind: "unexpected" } },
+    { type: "finish", reason: { kind: "error" } },
+    { type: "finish", reason: { kind: "error", failure: { code: "BOGUS", message: "x" } } },
+    { type: "finish", reason: { kind: "error", failure: { code: "AUTH", message: "x", httpStatus: 99 } } },
+    { type: "finish" },
+    null,
+  ].entries()) {
+    const session = new Session({ sessionId: `bad-terminal-${index}`, createdAt: 0 });
+    const adapter: ModelAdapter = { async *generate() {
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text: "前缀" };
+      yield bad as unknown as StreamChunk;
+    } };
+    const notices: ExecutionNotice[] = [];
+    await createModelTurnDriver({ runtime: new LlmRuntime({ raw: adapter }), config: () => ({ provider: "raw", model: "m" }), systemPrompt: () => "" })({
+      session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice),
+    });
+    const events = session.snapshot().events;
+    const attempt = events.find((event) => event.type === "assistant/attempt");
+    assert.ok(attempt);
+    assert.equal(attempt.data.outcome, "failed");
+    assert.deepEqual(attempt.data.reason, { code: "PROTOCOL", message: "Provider stream violated the expected protocol" });
+    assert.deepEqual(expandAssistantStream(attempt.data.stream).map(({ chunk }) => chunk), [
+      { type: "block-start", index: 0, blockType: "text" }, { type: "text-delta", index: 0, text: "前缀" }, bad,
+    ]);
+    assert.equal(notices.filter((notice) => notice.type === "assistant/chunk").length, 2);
+    const end = notices.find((notice) => notice.type === "assistant/end");
+    assert.ok(end?.type === "assistant/end" && end.outcome.kind === "committed" && end.outcome.seq === attempt.seq);
+    const turnEnd = events.find((event) => event.type === "turn/end");
+    assert.ok(turnEnd?.type === "turn/end" && turnEnd.data.reason.kind === "error" && turnEnd.data.reason.error.code === "PROTOCOL");
+  }
 });

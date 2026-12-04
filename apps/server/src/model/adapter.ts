@@ -138,6 +138,22 @@ export type LlmFinishReason =
 /** 模型流格式由 Adapter、Runtime 与 Attempt 共用。 */
 export type { StreamBlock, StreamChunk } from "./stream-types.ts";
 import type { StreamChunk } from "./stream-types.ts";
+/**
+ * 判断模型结束原因是否符合统一流约定。
+ * @param value - 待检查的 Adapter 终态载荷。
+ * @returns 载荷具有已知终态和有效失败字段时返回 true。
+ */
+export function isLlmFinishReason(value: unknown): value is LlmFinishReason {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !("kind" in value)) return false;
+  if (value.kind === "stop" || value.kind === "tool-calls" || value.kind === "max-tokens" || value.kind === "aborted") return true;
+  if (value.kind !== "error" || !("failure" in value) || !value.failure || typeof value.failure !== "object" || Array.isArray(value.failure)) return false;
+  const failure = value.failure as Record<string, unknown>;
+  return typeof failure.code === "string" && Object.hasOwn(failureMessages, failure.code) && typeof failure.message === "string" &&
+    (failure.httpStatus === undefined || (Number.isInteger(failure.httpStatus) && (failure.httpStatus as number) >= 100 && (failure.httpStatus as number) <= 599)) &&
+    (failure.retryAfterMs === undefined || (Number.isSafeInteger(failure.retryAfterMs) && (failure.retryAfterMs as number) >= 0)) &&
+    (failure.timeoutPhase === undefined || failure.timeoutPhase === "request" || failure.timeoutPhase === "idle");
+}
+
 /** Adapter 提供的模型默认值和推理能力。 */
 export type ModelInfo = Readonly<{
   defaultMaxTokens?: number;

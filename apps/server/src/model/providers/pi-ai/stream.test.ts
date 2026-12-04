@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent, Usage as PiUsage } from "@earendil-works/pi-ai";
-import { BlockAssembler } from "../../../agent/assistant-stream.ts";
+import { BlockAssembler, StreamProtocolValidator } from "../../../agent/assistant-stream.ts";
 import { LlmError, type ModelAdapter, type StreamChunk } from "../../adapter.ts";
 import { LlmRuntime } from "../../runtime.ts";
 import { classifyPiAiError, isRemoteStreamEvent, mapStopReason, toStreamChunks } from "./stream.ts";
@@ -53,7 +53,7 @@ describe("pi-ai/stream", () => {
     assert.equal(isRemoteStreamEvent({ type: "done", reason: "stop", message: makeMessage() }), true);
   });
 
-  it("翻译文本、推理与工具调用交错流，先交付 usage 再交付 finish，并满足 BlockAssembler 约束", async () => {
+  it("翻译文本、推理与工具调用交错流，先交付 usage 再交付 finish，并满足流协议", async () => {
     const partialThinking = makeMessage({ content: [{ type: "thinking", thinking: "" }] });
     const partialText = makeMessage({ content: [{ type: "thinking", thinking: "思考" }, { type: "text", text: "" }] });
     const partialTool = makeMessage({
@@ -99,8 +99,9 @@ describe("pi-ai/stream", () => {
     assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "tool-calls" } });
 
     const assembler = new BlockAssembler();
+    const validator = new StreamProtocolValidator();
     for (const chunk of chunks) {
-      assembler.push(chunk);
+      if (validator.validate(chunk) === "accept") assembler.push(chunk);
     }
     assert.equal(assembler.completeTools, true);
     assert.deepEqual(assembler.usage, { inputTokens: 120, outputTokens: 45 });
@@ -112,7 +113,7 @@ describe("pi-ai/stream", () => {
     ]);
   });
 
-  it("在 id 或 name 晚到时先缓冲 toolcall_delta，就绪或 toolcall_end 时补发；空参数工具调用正常闭合通过 BlockAssembler", async () => {
+  it("在 id 或 name 晚到时先缓冲 toolcall_delta，就绪或 toolcall_end 时补发；空参数工具调用正常闭合通过协议校验", async () => {
     const emptyToolPartial = makeMessage({
       content: [{ type: "toolCall", id: "", name: "", arguments: {} }],
     });
@@ -160,8 +161,9 @@ describe("pi-ai/stream", () => {
 
     const chunks = await collectChunks(toStreamChunks(asStream(events)));
     const assembler = new BlockAssembler();
+    const validator = new StreamProtocolValidator();
     for (const chunk of chunks) {
-      assembler.push(chunk);
+      if (validator.validate(chunk) === "accept") assembler.push(chunk);
     }
     assert.equal(assembler.completeTools, true);
     assert.deepEqual(assembler.content, [
@@ -182,8 +184,9 @@ describe("pi-ai/stream", () => {
     assert.deepEqual(chunks.at(-1), { type: "finish", reason: { kind: "max-tokens" } });
 
     const assembler = new BlockAssembler();
+    const validator = new StreamProtocolValidator();
     for (const chunk of chunks) {
-      assembler.push(chunk);
+      if (validator.validate(chunk) === "accept") assembler.push(chunk);
     }
     assert.equal(assembler.usage, undefined);
     assert.deepEqual(assembler.finish, { kind: "max-tokens" });
@@ -324,7 +327,8 @@ describe("pi-ai/stream", () => {
       argumentsDelta: '{"a":1}',
     });
     const assembler = new BlockAssembler();
-    for (const chunk of chunks) assembler.push(chunk);
+    const validator = new StreamProtocolValidator();
+    for (const chunk of chunks) if (validator.validate(chunk) === "accept") assembler.push(chunk);
     assert.equal(assembler.completeTools, true);
 
     // length + output === 0 且 input > contextWindow 判定上下文超限

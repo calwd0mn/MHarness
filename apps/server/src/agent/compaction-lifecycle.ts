@@ -1,6 +1,6 @@
 import type { Session, SessionAppendInput } from "@mharness/session/server";
 import { randomUUID } from "node:crypto";
-import { BlockAssembler } from "./assistant-stream.ts";
+import { BlockAssembler, StreamProtocolValidator } from "./assistant-stream.ts";
 import { LlmError, type LlmFinishReason, type ModelInput, type StreamBlock } from "../model/adapter.ts";
 import type { PreparedModel } from "../model/runtime.ts";
 
@@ -95,9 +95,11 @@ export async function runCompactionAttempt(
   const checkCancellation = () => { if (signal.aborted) { cancelled = true; signal.throwIfAborted(); } };
   try {
     const assembler = new BlockAssembler();
+    const validator = new StreamProtocolValidator();
     checkCancellation();
     for await (const chunk of model.generate(input, signal, options?.preserveFailureTerminal ? { onFailureTerminal: (reason, evidence) => { observed = reason; cancellation = evidence; }, onCancellationGuard: (value) => { runtimeCancellation = { value }; }, onAdapterError: (value) => { adapterError = { value }; } } : undefined)) {
       if (runtimeCancellation && !observed) { cancelled = true; throw runtimeCancellation.value; }
+      if (validator.validate(chunk) === "ignore-closed") continue;
       assembler.push(chunk);
       if (chunk.type === "finish") {
         if (options?.preserveFailureTerminal && !observed && (chunk.reason.kind === "error" || chunk.reason.kind === "aborted")) {

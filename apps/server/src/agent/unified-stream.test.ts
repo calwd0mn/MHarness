@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { z } from "zod";
 import { Session } from "@mharness/session/server";
 import { createMockAdapter } from "../model/providers/mock.ts";
 import { LlmRuntime } from "../model/runtime.ts";
+import { expandAssistantStream } from "./assistant-stream.ts";
 import { createModelTurnDriver, type ExecutionNotice } from "./model-turn.ts";
 
 test("统一流首次关闭块决定结算内容并保留原始分片", async () => {
@@ -26,9 +26,7 @@ test("统一流首次关闭块决定结算内容并保留原始分片", async ()
   const message = session.snapshot().events.find((event) => event.type === "assistant/message");
   assert.ok(message);
   assert.deepEqual(message.data.message.content, [{ type: "text", text: "最终" }]);
-  const entry = z.object({ time: z.number(), chunk: z.unknown() });
-  const compact = z.array(z.union([entry, z.object({ chunks: z.array(entry) })])).parse(message.data.stream);
-  assert.deepEqual(compact.flatMap((item) => "chunks" in item ? item.chunks.map((part) => part.chunk) : [item.chunk]), chunks);
+  assert.deepEqual(expandAssistantStream(message.data.stream).map(({ chunk }) => chunk), chunks);
   assert.equal(notices.filter((notice) => notice.type === "assistant/chunk").length, 4);
   assert.equal(notices.at(-1)?.type, "assistant/end");
 });
@@ -70,7 +68,8 @@ test("工具关闭块与已声明标识冲突时失败且不派发", async () =>
   assert.equal(attempt?.data.outcome, "failed");
   assert.deepEqual(attempt?.data.reason, { code: "PROTOCOL", message: "Provider stream violated the expected protocol" });
   assert.equal(events.some((event) => event.type === "assistant/message" || event.type === "tool/call"), false);
-  assert.ok(JSON.stringify(attempt?.data.stream).includes('"id":"b"'));
+  assert.ok(attempt);
+  assert.deepEqual(expandAssistantStream(attempt.data.stream).map(({ chunk }) => chunk), chunks.slice(0, 3));
 });
 
 test("空闭合内容按最终块判断，stop 携带工具优先为协议失败", async () => {
@@ -121,8 +120,8 @@ test("无损与不可无损的非法用量均以 committed 失败结算并保留
     const attempt = session.snapshot().events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");
     assert.deepEqual(attempt?.data.reason, { code: "PROTOCOL", message: "Provider stream violated the expected protocol" });
-    assert.ok(JSON.stringify(attempt?.data.stream).includes(JSON.stringify(prior)));
-    assert.equal(JSON.stringify(attempt?.data.stream).includes('"inputTokens":-1'), inputTokens === -1);
+    assert.ok(attempt);
+    assert.deepEqual(expandAssistantStream(attempt.data.stream).map(({ chunk }) => chunk), inputTokens === -1 ? [prior, bad] : [prior]);
     const end = notices.at(-1);
     assert.ok(end?.type === "assistant/end" && end.outcome.kind === "committed" && end.outcome.seq === attempt?.seq);
   }

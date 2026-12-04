@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Session, readPersistedSessionHistory, type SessionAppendInput } from "@mharness/session/server";
 import { followFrameSchema, rawSessionEventFrameSchema, rawSessionHistorySchema } from "@mharness/session/contracts";
 import { runCompactionAttempt, type CompactionAttemptContext, type CompactionAttemptIdentity } from "./compaction-lifecycle.ts";
+import type { StreamChunk } from "../model/adapter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
 import { AgentManager } from "./manager.ts";
 import { createModelTurnDriver } from "./model-turn.ts";
@@ -607,4 +608,33 @@ test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
   const ends = events.flatMap((event) => event.type === "compaction/end" ? [event.data] : []);
   assert.equal(starts.length, 2);
   assert.deepEqual(ends, starts.map((start) => ({ ...start, status: "succeeded" })));
+});
+
+test("摘要收到未开块增量时以协议错误失败结算", async () => {
+  const session = new Session({ sessionId: "bad-summary-stream", createdAt: 1 });
+  const model = new LlmRuntime({ mock: { async *generate() {
+    yield { type: "text-delta" as const, index: 0, text: "非法摘要" };
+    yield { type: "finish" as const, reason: { kind: "stop" as const } };
+  } } }).prepare({ provider: "mock", model: "m" });
+  const result = await runCompactionAttempt(
+    { session, turn: null, signal: new AbortController().signal },
+    () => ({ kind: "ready", input: summaryInput, model }),
+  );
+  assert.equal(result.status, "generation-failed");
+  assert.ok(result.status === "generation-failed");
+  assert.equal((result.error as { code?: string }).code, "PROTOCOL");
+});
+
+test("摘要保留失败终态模式不将非法失败载荷视作有效终态", async () => {
+  const session = new Session({ sessionId: "bad-failure-terminal", createdAt: 1 });
+  const model = new LlmRuntime({ mock: { async *generate() {
+    yield { type: "finish", reason: { kind: "error" } } as unknown as StreamChunk;
+  } } }).prepare({ provider: "mock", model: "m" });
+  const result = await runCompactionAttempt(
+    { session, turn: null, signal: new AbortController().signal },
+    () => ({ kind: "ready", input: summaryInput, model }), { preserveFailureTerminal: true },
+  );
+  assert.equal(result.status, "generation-failed");
+  assert.ok(result.status === "generation-failed");
+  assert.equal((result.error as { code?: string }).code, "PROTOCOL");
 });

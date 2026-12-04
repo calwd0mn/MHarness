@@ -108,7 +108,7 @@ function buildTerminalCause(message: AssistantMessage): Error {
 }
 
 /**
- * 将 pi-ai 异步事件流翻译为满足 `BlockAssembler` 约束的 MHarness `StreamChunk` 流。
+ * 将 pi-ai 异步事件流翻译为满足流协议的 MHarness `StreamChunk` 流。
  *
  * 正常终态会先产出合法的 `usage` 再产出 `finish`；失败与取消统一抛出携带原始 `cause` 的 `LlmError`，
  * 以便 `LlmRuntime` 同步触发 `onAdapterError` 并向调用方交付仅含安全固定文案的终态。
@@ -163,7 +163,7 @@ export async function* toStreamChunks(
           if (!state.id && meta.id) state.id = meta.id;
           if (!state.name && meta.name) state.name = meta.name;
         }
-        // BlockAssembler 要求 tool-call-delta 的 id 与 name 均非空；未就绪前先缓冲，避免误报 PROTOCOL。
+        // 流协议要求首个 tool-call-delta 的 id 与 name 均非空；未就绪前先缓冲，避免误报 PROTOCOL。
         if (!state.id || !state.name) {
           state.bufferedDeltas.push(event.delta);
           break;
