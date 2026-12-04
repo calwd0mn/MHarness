@@ -16,7 +16,7 @@
 | Batch ID | Size | Tasks | Prerequisites | Status | Branch | Base Commit | Plan Path | Delivery Commit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `b1` | `M` (2 tasks, ~3 core files) | 1.1, 1.2 | — | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b1` | `5ffa87880ccc28ce52eb82b9819b9ae12a6b5c8c` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b1.md` | `71a7d8628318dc90ff4e1e70f772022e11adb4b2` |
-| `b2` | `M` (3 tasks, ~4 core files) | 2.1, 2.2, 2.3 | `b1` | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b2` | `71a7d8628318dc90ff4e1e70f772022e11adb4b2` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b2.md` | — |
+| `b2` | `M` (3 tasks, ~4 core files) | 2.1, 2.2, 2.3 | `b1` | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b2` | `71a7d8628318dc90ff4e1e70f772022e11adb4b2` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b2.md` | `fc01194c2afdc5434b87f29b7b6eda7f1fcb421c` |
 
 ## Workflow follow-up
 
