@@ -27,7 +27,7 @@ test("真实批次按声明顺序执行并让下一步读取已结算结果", as
     { chunk: { type: "tool_call", index: 1, callId: "b", name: "read", argumentsDelta: '{"n":2}' } },
     { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
   ] : [{ chunk: { type: "finish", reason: { kind: "stop" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.deepEqual(executed, [1, 2]);
   assert.equal(requests, 2);
   assert.deepEqual(session.snapshot().events.filter((event) => event.type === "tool/call").map((event) => event.data.callId), ["a", "b"]);
@@ -168,7 +168,7 @@ test("不同 Step 重用调用编号时操作与结果独立并在下一请求�
       { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
     ] : [{ chunk: { type: "finish", reason: { kind: "stop" } } }];
   }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry, approvalService: new ApprovalService(async () => "allowed-once" as const) });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   const events = session.snapshot().events;
   const asked = events.filter((e) => e.type === "approval/asked");
   assert.equal(asked.length, 2); assert.notEqual(asked[0]?.data.id, asked[1]?.data.id);
@@ -185,7 +185,7 @@ test("生成未完成的参数只保存失败 Attempt，不调度", async () => 
     { chunk: { type: "tool_call", index: 0, callId: "c", name: "read", argumentsDelta: '{"n":' } },
     { chunk: { type: "finish", reason: { kind: "output_limit" } } },
   ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { executions++; return n; }) });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(executions, 0);
   assert.equal(session.snapshot().events.some((e) => e.type === "tool/call"), false);
   assert.equal(session.snapshot().events.some((e) => e.type === "assistant/attempt"), true);
@@ -199,7 +199,7 @@ test("带结束意向的成功后用户拒绝仍由 Turn 中止且不续答", as
     ...calls.map((call, index) => ({ chunk: { type: "tool_call" as const, index, callId: call.id, name: call.name, argumentsDelta: call.arguments } })),
     { chunk: { type: "finish" as const, reason: { kind: "tool_calls" as const } } },
   ]; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { ran.push(n); return n; }, "ask", true), approvalService: new ApprovalService(async () => ++approvals === 1 ? "allowed-once" : "rejected") });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(requests, 1); assert.deepEqual(ran, [1]);
   const events = session.snapshot().events;
   assert.deepEqual(events.filter((e) => e.type === "tool/result").map((e) => e.data.error?.code), [undefined, "APPROVAL_REJECTED", "TOOL_NOT_STARTED"]);
@@ -274,7 +274,7 @@ test("stop 结束但携带调用时以协议错误结算且不派发", async () 
     { chunk: { type: "tool_call", index: 0, callId: "c", name: "read", argumentsDelta: '{"n":1}' } },
     { chunk: { type: "finish", reason: { kind: "stop" } } },
   ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { executions++; return n; }) });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(executions, 0);
   const events = session.snapshot().events;
   const attempt = events.find((event) => event.type === "assistant/attempt");
@@ -299,7 +299,7 @@ test("审批 asked 与 decided 提交失败记录存储错误码，渠道失败�
       { chunk: { type: "tool_call", index: 0, callId: "1", name: "read", argumentsDelta: '{"n":1}' } },
       { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
     ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { executions++; return n; }, "ask"), approvalService: new ApprovalService(async () => { if (phase === "channel") throw new Error("channel secret"); return "allowed-once" as const; }) });
-    await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+    await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
     assert.equal(executions, 0);
     const end = session.snapshot().events.at(-1);
     assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, phase === "channel" ? "UNKNOWN" : "SQLITE_BUSY");
@@ -343,7 +343,7 @@ test("模型可在下一 Step 修正参数，成功结束意向在批次结算�
       { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
     ] : [{ chunk: { type: "finish", reason: { kind: "stop" } } }];
   }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: makeRegistry((n) => { ran.push(n); return n; }, "allow", true) });
-  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(requests, 2); assert.deepEqual(ran, [7]);
   const results = session.snapshot().events.filter((e) => e.type === "tool/result");
   assert.deepEqual(results.map((e) => e.data.error?.code), ["INVALID_JSON", undefined]);

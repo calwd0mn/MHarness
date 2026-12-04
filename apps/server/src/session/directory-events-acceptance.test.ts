@@ -61,7 +61,7 @@ test("两个真实连接按序接收创建、运行、活动、错误和空闲�
   const gate = new Promise<void>((resolve) => { finish = resolve; });
   const reached = new Promise<void>((resolve) => { entered = resolve; });
   const app = await createEventSessionApp(path, false, async (context) => {
-    context.publish({ type: "agent/error", turn: context.turn, message: "公开错误" }); entered(); await gate;
+    context.reportError({ turn: context.turn, message: "公开错误" }); entered(); await gate;
   });
   t.after(async () => { finish(); await app.close(); await rm(dir, { recursive: true, force: true }); });
   const base = await app.listen({ port: 0, host: "127.0.0.1" });

@@ -1,24 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { InboxActionRequest, PromptRequest, UserContentBlock } from "@mharness/session/contracts";
+import type { FollowFrame, InboxActionRequest, PromptRequest, UserContentBlock } from "@mharness/session/contracts";
 import type { Session, SessionHandle } from "@mharness/session/server";
 import { ReceiptInvalidError, type AttachmentReceiptStore, type StagedAttachment } from "../attachments/receipts.ts";
-import { TerminalCommitError, type ExecutionNotice, type ModelTurnContext } from "./model-turn.ts";
+import { TerminalCommitError, type ModelTurnContext } from "./model-turn.ts";
+import { AssistantStreamProjection } from "./assistant-stream-projection.ts";
+import type { AssistantStreamFrame } from "./assistant-stream.ts";
 import { CompactionTerminalCommitError, type CompactionAttemptContext } from "./compaction-lifecycle.ts";
 import type { CommitCompactionSummaryOptions } from "./commit-compaction-summary.ts";
 import { settleCompactionSummary, type CompactionSettlementResult } from "./settle-compaction-summary.ts";
 
 type Event = ReturnType<Session["snapshot"]>["events"][number];
-type Chunk =
-  | { type: "text" | "reasoning"; delta: string }
-  | { type: "tool-call-delta"; toolIndex: number; callId?: string; name?: string; argumentsDelta: string };
-type StreamFrame =
-  | (Omit<Extract<ExecutionNotice, { type: "assistant/start" }>, "type"> & { type: "start"; revision: number })
-  | { type: "chunk"; attemptId: string; index: number; chunk: Chunk; revision: number }
-  | (Omit<Extract<ExecutionNotice, { type: "assistant/end" }>, "type"> & { type: "end"; revision: number });
+type StreamFrame = Extract<FollowFrame, { type: "assistant-stream" }>["frame"];
 /** 已接受事件与实时通知按同一同步观察顺序交付。 */
 export type AgentObservation = { type: "event"; event: Event } | { type: "assistant-stream"; frame: StreamFrame }
   | { type: "agent/error"; turn: number | null; message: string };
-type ActiveAttempt = { attemptId: string; turn: number; step: number; chunks: Chunk[]; nextIndex: number };
 /** 驱动一次已受理 Turn；驱动负责开启并结算执行范围。 */
 export type RunTurn = (context: ModelTurnContext) => Promise<void>;
 
@@ -80,9 +75,7 @@ export class ReActAgent {
   #steerOpen = false;
   #busyWrites: Promise<void> = Promise.resolve();
   #pendingBusyWrites = 0;
-  #revision = 0;
-  #active?: ActiveAttempt;
-  #toolIndices = new Map<number, number>();
+  readonly #projection = new AssistantStreamProjection();
   readonly #listeners = new Set<(notice: AgentObservation) => void>();
   readonly #unsubscribe: () => void;
   #publishingIdle = false;
@@ -193,13 +186,13 @@ export class ReActAgent {
   }
   /**
    * 同步捕获已接受前缀与实时草稿，调用方可先订阅再取得截点。
-   * @returns 独立数组组成的完整观察快照。
+   * @returns 独立记录数组与不可变流快照；流状态未变时复用同一流快照。
    */
   snapshot() {
     const snapshot = this.session.snapshot();
     return { sessionId: this.session.header.sessionId, inheritedEventCount: this.session.inheritedEventCount,
       cursor: snapshot.cursor, records: snapshot.events.map((event) => ({ type: "event" as const, event })),
-      assistantStream: { revision: this.#revision, ...(this.#active ? { activeAttempt: { ...this.#active, chunks: structuredClone(this.#active.chunks) } } : {}) } };
+      assistantStream: this.#projection.snapshot() };
   }
   /**
    * 订阅之后的事件与实时通知；解除订阅不会停止 Turn。
@@ -213,40 +206,13 @@ export class ReActAgent {
   #emit(notice: AgentObservation): void {
     for (const listener of [...this.#listeners]) { try { listener(notice); } catch (error) { console.error("Agent 观察监听失败", error); } }
   }
-  #publish(notice: ExecutionNotice): void {
-    if (notice.type === "agent/error") { this.#emit(notice); this.#reportDirectoryError(notice.turn, notice.message); return; }
-    if (notice.type === "assistant/start") {
-      const revision = ++this.#revision;
-      this.#toolIndices.clear();
-      this.#active = { attemptId: notice.attemptId, turn: notice.turn, step: notice.step, chunks: [], nextIndex: 0 };
-      this.#emit({ type: "assistant-stream", frame: { ...notice, type: "start", revision } });
-    } else if (notice.type === "assistant/chunk") {
-      const source = notice.chunk;
-      if (source.type === "block-start" && source.blockType === "tool-call") {
-        this.#toolIndices.set(source.index, this.#toolIndices.size);
-        return;
-      }
-      let chunk: Chunk;
-      if (source.type === "text-delta" || source.type === "reasoning-delta") {
-        chunk = { type: source.type === "text-delta" ? "text" : "reasoning", delta: source.text };
-      } else if (source.type === "tool-call-delta") {
-        const toolIndex = this.#toolIndices.get(source.index);
-        if (toolIndex === undefined) return;
-        chunk = { type: "tool-call-delta", toolIndex, ...(source.id === undefined ? {} : { callId: source.id }),
-          ...(source.name === undefined ? {} : { name: source.name }), argumentsDelta: source.argumentsDelta };
-      } else return;
-      const active = this.#active;
-      if (!active) return;
-      const index = active.nextIndex++;
-      active.chunks.push(structuredClone(chunk));
-      const revision = ++this.#revision;
-      this.#emit({ type: "assistant-stream", frame: { type: "chunk", attemptId: notice.attemptId, index, chunk, revision } });
-    } else {
-      const index = this.#active?.nextIndex ?? 0;
-      this.#active = undefined;
-      const revision = ++this.#revision;
-      this.#emit({ type: "assistant-stream", frame: { ...notice, type: "end", index, revision } });
-    }
+  #publishStream(notice: AssistantStreamFrame): void {
+    const frame = this.#projection.accept(notice);
+    if (frame) this.#emit({ type: "assistant-stream", frame });
+  }
+  #reportError(notice: { turn: number; message: string }): void {
+    this.#emit({ type: "agent/error", ...notice });
+    this.#reportDirectoryError(notice.turn, notice.message);
   }
   #serialize<T>(work: () => Promise<T>): Promise<T> {
     const result = this.#handoff.then(work);
@@ -486,7 +452,8 @@ export class ReActAgent {
       };
       try {
         await this.runTurn({ session: this.session, turn, step: 1, signal,
-          publish: notice => this.#publish(notice),
+          publishStream: frame => this.#publishStream(frame),
+          reportError: error => this.#reportError(error),
           settleCompaction: (context, options) => this.settleCompaction(context, options),
           claimSteering: () => this.#serialize(async () => {
             await claimNextStep();

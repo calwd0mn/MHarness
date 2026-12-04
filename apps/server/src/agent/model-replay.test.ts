@@ -150,7 +150,7 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     const drive = createModelTurnDriver({ runtime, config: () => config, systemPrompt: () => prompt, tools: () => tools });
     const run = (turn: number) => drive({
       session, turn, step: 1, signal: new AbortController().signal,
-      publish: () => {},
+      publishStream: () => {}, reportError: () => {},
     });
     await run(1);
     assert.equal(requests[0]?.effectiveParams.temperature, 0.2);
@@ -186,7 +186,7 @@ test("SQLite 重开后按每个结算前缀重建真实请求", async () => {
     const resumed = new Session(resumedHandle.header, { seed: { kind: "restore", events: priorEvents, inheritedEventCount: 0 } });
     resumedHandle.bind(resumed);
     await drive({ session: resumed, turn: 6, step: 1, signal: new AbortController().signal,
-      publish: () => {} });
+      publishStream: () => {}, reportError: () => {} });
     await resumedHandle.close();
     const read = await store.open("s", "read");
     assert.ok(read);

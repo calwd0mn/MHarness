@@ -600,7 +600,7 @@ test("同一 preStep 内压缩结算后仍允许再次压缩", async () => {
       }
     },
   });
-  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.ok(commits >= 4);
   assert.equal(summaryCalls, 2);
   const events = session.snapshot().events;

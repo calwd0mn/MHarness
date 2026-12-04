@@ -113,7 +113,7 @@ test("公开错误先于退出运行，维护和停止保持目录状态准确",
   let entered!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
   const reached = new Promise<void>(resolve => { entered = resolve; });
-  const manager = new AgentManager(storage, async context => { context.publish({ type: "agent/error", turn: context.turn, message: "公开错误" }); entered(); await gate; });
+  const manager = new AgentManager(storage, async context => { context.reportError({ turn: context.turn, message: "公开错误" }); entered(); await gate; });
   t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "error", createdAt: 1 });
   await writer.flush(); await writer.close();
@@ -403,7 +403,7 @@ test("真实 Agent 的全部业务监听按领域参数交付", async (t) => {
   const storage = db.persistence;
   let finish!: () => void; let entered!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; }); const reached = new Promise<void>(resolve => { entered = resolve; });
-  const manager = new AgentManager(storage, async context => { context.publish({ type: "agent/error", turn: context.turn, message: "公开错误" }); entered(); await gate; });
+  const manager = new AgentManager(storage, async context => { context.reportError({ turn: context.turn, message: "公开错误" }); entered(); await gate; });
   t.after(async () => { finish(); await manager.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
   const writer = await storage.create({ sessionId: "business", createdAt: 1 }); await writer.flush(); await writer.close();
   await db.projectionStore.put({ sessionId: "business", eventCount: 0, inheritedEventCount: 0, metadata: { blank: true, lastPromptAt: null } });

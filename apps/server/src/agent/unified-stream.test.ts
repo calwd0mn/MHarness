@@ -1,10 +1,11 @@
+type ExecutionNotice = Parameters<import("./model-turn.ts").ModelTurnContext["publishStream"]>[0] | ({ type: "agent/error" } & Parameters<import("./model-turn.ts").ModelTurnContext["reportError"]>[0]);
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Session } from "@mharness/session/server";
 import { createMockAdapter } from "../model/providers/mock.ts";
 import { LlmRuntime } from "../model/runtime.ts";
 import { expandAssistantStream } from "./assistant-stream.ts";
-import { createModelTurnDriver, type ExecutionNotice } from "./model-turn.ts";
+import { createModelTurnDriver, } from "./model-turn.ts";
 
 test("统一流首次关闭块决定结算内容并保留原始分片", async () => {
   const session = new Session({ sessionId: "stream", createdAt: 0 });
@@ -22,7 +23,7 @@ test("统一流首次关闭块决定结算内容并保留原始分片", async ()
     runtime: new LlmRuntime({ mock: createMockAdapter(() => chunks.map((chunk) => ({ chunk }))) }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
   })({ session, turn: 1, step: 1, signal: new AbortController().signal,
-    publish: (notice) => notices.push(notice) });
+    publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   const message = session.snapshot().events.find((event) => event.type === "assistant/message");
   assert.ok(message);
   assert.deepEqual(message.data.message.content, [{ type: "text", text: "最终" }]);
@@ -40,7 +41,7 @@ test("空 stop 结算失败并保留用量", async () => {
       { chunk: { type: "finish", reason: { kind: "stop" } } },
     ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
   })({ session, turn: 1, step: 1, signal: new AbortController().signal,
-    publish: () => {} });
+    publishStream: () => {}, reportError: () => {} });
   const events = session.snapshot().events;
   assert.equal(events.some((event) => event.type === "assistant/message"), false);
   const attempt = events.find((event) => event.type === "assistant/attempt");
@@ -61,7 +62,7 @@ test("工具关闭块与已声明标识冲突时失败且不派发", async () =>
   ] as const;
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => chunks.map((chunk) => ({ chunk }))) }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({
-    session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {},
+    session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {},
   });
   const events = session.snapshot().events;
   const attempt = events.find((event) => event.type === "assistant/attempt");
@@ -94,7 +95,7 @@ test("空闭合内容按最终块判断，stop 携带工具优先为协议失败
     const notices: ExecutionNotice[] = [];
     await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => chunks.map((chunk) => ({ chunk }))) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({
-      session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice),
+      session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }),
     });
     const events = session.snapshot().events;
     const attempt = events.find((event) => event.type === "assistant/attempt");
@@ -115,7 +116,7 @@ test("无损与不可无损的非法用量均以 committed 失败结算并保留
     const bad = { type: "usage" as const, usage: { inputTokens, outputTokens: 1 } };
     await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [{ chunk: prior }, { chunk: bad }]) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({
-      session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice),
+      session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }),
     });
     const attempt = session.snapshot().events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");

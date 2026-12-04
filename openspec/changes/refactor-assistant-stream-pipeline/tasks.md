@@ -7,16 +7,16 @@
 
 ## 2. 独立流投影层抽离、`ReActAgent` 瘦身与 `ModelTurnContext` 通道拆分（Batch `b2`）
 
-- [ ] 2.1 新增 `apps/server/src/agent/assistant-stream-projection.ts`（`AssistantStreamProjection`），独占 `#revision`、`#active`、`#toolIndices`、`StreamChunk -> AssistantChunk` 投影翻译及带 `#dirty` 缓存的不可变 `snapshot()`，同步维护中文 JSDoc；新增独立单元测试覆盖 `start`/`chunk`/`end` 序列、稀疏 `block.index` 到稠密 `toolIndex` 映射、非展示分片不递增 `revision`、`dirty` 缓存引用稳定性与冻结不可变性并运行通过。
-- [ ] 2.2 收口 `apps/server/src/agent/assistant-stream.ts` 中的 `AssistantStreamAttempt`（私有化 `#accumulator`/`#validator`/`#assembler`、移除未使用的 `#index`、提供只读访问器 `content`/`toolCalls`/`text`/`usage`/`finish`/`completeTools`/`stream`），将 `apps/server/src/agent/model-turn.ts` 的 `ModelTurnContext` 一步到位拆分为 `publishStream` 与 `reportError`（移除 `ExecutionNotice`）并清理 `overflowRetries` 分支多余的 `attempt.abandon()`，重构 `apps/server/src/agent/react-agent.ts` 委派 `AssistantStreamProjection` 移除 `#publish`/`#revision`/`#active`/`#toolIndices`；同步更新 `apps/server/src/agent/` 下受影响的 7 个内部单测文件并运行通过。
-- [ ] 2.3 运行全量类型检查与跨包回归测试（`apps/server`、`packages/session`、`apps/web`），验证 SSE `follow` 帧协议、重连快照、异步 `Commit-Before-Publish` 与前端消费零退化。
+- [x] 2.1 新增 `apps/server/src/agent/assistant-stream-projection.ts`（`AssistantStreamProjection`），独占 `#revision`、`#active`、`#toolIndices`、`StreamChunk -> AssistantChunk` 投影翻译及带 `#dirty` 缓存的不可变 `snapshot()`，同步维护中文 JSDoc；新增独立单元测试覆盖 `start`/`chunk`/`end` 序列、稀疏 `block.index` 到稠密 `toolIndex` 映射、非展示分片不递增 `revision`、`dirty` 缓存引用稳定性与冻结不可变性并运行通过。
+- [x] 2.2 收口 `apps/server/src/agent/assistant-stream.ts` 中的 `AssistantStreamAttempt`（私有化 `#accumulator`/`#validator`/`#assembler`、移除未使用的 `#index`、提供只读访问器 `content`/`toolCalls`/`text`/`usage`/`finish`/`completeTools`/`stream`），将 `apps/server/src/agent/model-turn.ts` 的 `ModelTurnContext` 一步到位拆分为 `publishStream` 与 `reportError`（移除 `ExecutionNotice`）并清理 `overflowRetries` 分支多余的 `attempt.abandon()`，重构 `apps/server/src/agent/react-agent.ts` 委派 `AssistantStreamProjection` 移除 `#publish`/`#revision`/`#active`/`#toolIndices`；同步更新 `apps/server/src/agent/` 下受影响的 7 个内部单测文件并运行通过。
+- [x] 2.3 运行全量类型检查与跨包回归测试（`apps/server`、`packages/session`、`apps/web`），验证 SSE `follow` 帧协议、重连快照、异步 `Commit-Before-Publish` 与前端消费零退化。
 
 ## Delivery Batches (Confirmed)
 
 | Batch ID | Size | Tasks | Prerequisites | Status | Branch | Base Commit | Plan Path | Delivery Commit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `b1` | `M` (2 tasks, ~3 core files) | 1.1, 1.2 | — | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b1` | `5ffa87880ccc28ce52eb82b9819b9ae12a6b5c8c` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b1.md` | — |
-| `b2` | `M` (3 tasks, ~4 core files) | 2.1, 2.2, 2.3 | `b1` | `pending` | — | — | — | — |
+| `b1` | `M` (2 tasks, ~3 core files) | 1.1, 1.2 | — | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b1` | `5ffa87880ccc28ce52eb82b9819b9ae12a6b5c8c` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b1.md` | `71a7d8628318dc90ff4e1e70f772022e11adb4b2` |
+| `b2` | `M` (3 tasks, ~4 core files) | 2.1, 2.2, 2.3 | `b1` | `delivered (integration)` | `feat/refactor-assistant-stream-pipeline-b2` | `71a7d8628318dc90ff4e1e70f772022e11adb4b2` | `docs/superpowers/plans/2026-12-05-refactor-assistant-stream-pipeline-b2.md` | — |
 
 ## Workflow follow-up
 

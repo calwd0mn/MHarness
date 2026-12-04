@@ -1,3 +1,4 @@
+type ExecutionNotice = Parameters<import("../agent/model-turn.ts").ModelTurnContext["publishStream"]>[0] | ({ type: "agent/error" } & Parameters<import("../agent/model-turn.ts").ModelTurnContext["reportError"]>[0]);
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -443,12 +444,12 @@ test("模型结算提交失败后实时流发布 abandoned 而不引用事件", 
       }
     },
   });
-  const notices: import("../agent/model-turn.ts").ExecutionNotice[] = [];
+  const notices: ExecutionNotice[] = [];
   await createModelTurnDriver({
     runtime: new LlmRuntime({ mock: createMockAdapter(() => [
       { chunk: { type: "text", delta: "partial" } }, { chunk: { type: "finish", reason: { kind: "stop" } } },
     ]) }), config: () => ({ provider: "mock", model: "test" }), systemPrompt: () => "",
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   assert.equal(notices.filter((notice) => notice.type === "assistant/start").length, 1);
   const ends = notices.filter((notice) => notice.type === "assistant/end");
   assert.equal(ends.length, 1);

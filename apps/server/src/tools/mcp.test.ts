@@ -70,7 +70,7 @@ test("真实 Turn 持久操作标识并投影 content-only 和结构化结果", 
     { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
   ] : [{ chunk: { type: "finish", reason: { kind: "stop" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry });
   try {
-    await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+    await drive({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
     const operations = session.snapshot().events.filter((event) => event.type === "tool/operation");
     const results = session.snapshot().events.filter((event) => event.type === "tool/result");
     assert.equal(operations.length, 2);

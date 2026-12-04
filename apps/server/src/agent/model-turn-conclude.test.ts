@@ -64,7 +64,7 @@ test("失败结果不能提出结束意向", async () => {
   const session = new Session({ sessionId: "failed-intent", createdAt: 0 });
   let requests = 0;
   const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => ++requests === 1 ? toolChunks(1) : [{ chunk: { type: "text", delta: "完成" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry(() => { throw new HarnessError("失败", "BusinessError", "BUSINESS"); }) });
-  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await driver({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(requests, 2);
   assert.equal(session.snapshot().events.find((e) => e.type === "tool/result")?.data.error?.code, "BUSINESS");
 });
@@ -74,7 +74,7 @@ test("已有结束意向时取消、拒绝或派发异常仍优先", async () =>
     const session = new Session({ sessionId: cause, createdAt: 0 });
     const controller = new AbortController(); let requests = 0; let approvals = 0;
     const driver = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { requests++; return toolChunks(2); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry((n) => { if (n === 2 && cause === "cancel") controller.abort(); if (n === 2 && cause === "exception") throw new Error("lost"); return n; }, cause === "reject" ? "ask" : "allow"), approvalService: new ApprovalService(async () => ++approvals === 1 ? "allowed-once" : "rejected") });
-    await driver({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });
+    await driver({ session, turn: 1, step: 1, signal: controller.signal, publishStream: () => {}, reportError: () => {} });
     assert.equal(requests, 1);
     const end = session.snapshot().events.findLast((e) => e.type === "turn/end");
     assert.equal(end?.data.reason.kind, cause === "cancel" ? "aborted" : cause === "reject" ? "blocked" : "error");

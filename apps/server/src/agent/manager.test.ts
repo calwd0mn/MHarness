@@ -157,12 +157,12 @@ test("加载通知同步连接观察，取消等待驱动退出并关闭释放�
   const store = db.persistence;
   const handle = await store.create({ sessionId: "s", createdAt: 1 }); await handle.flush(); await handle.close();
   let stopped = false;
-  const manager = new AgentManager(store, async ({ session, turn, step, signal, publish }) => {
+  const manager = new AgentManager(store, async ({ session, turn, step, signal, publishStream }) => {
     await session.commit({ type: "step/start", data: { turn, step } });
-    publish({ type: "assistant/start", attemptId: "a", turn, step });
-    publish({ type: "assistant/chunk", attemptId: "a", index: 0, chunk: { type: "text-delta", index: 0, text: "x" } });
+    publishStream({ type: "assistant/start", attemptId: "a", turn, step });
+    publishStream({ type: "assistant/chunk", attemptId: "a", chunk: { type: "text-delta", index: 0, text: "x" } });
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-    publish({ type: "assistant/end", attemptId: "a", turn, step, index: 1, outcome: { kind: "abandoned" } });
+    publishStream({ type: "assistant/end", attemptId: "a", turn, step, outcome: { kind: "abandoned" } });
     await session.commit({ type: "step/end", data: { turn, step } });
     await session.commit({ type: "turn/end", data: { turn, reason: { kind: "aborted", reason: "cancelled" } } });
     stopped = true;

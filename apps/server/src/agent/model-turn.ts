@@ -24,10 +24,7 @@ export class TerminalCommitError extends Error {
   }
 }
 
-/** 供会话观察层同步发布的内部模型帧和执行错误。 */
-export type ExecutionNotice = AssistantStreamFrame | { type: "agent/error"; turn: number; message: string };
-
-/** 一次已受理 Turn 的运行上下文。publish 同步交付实时通知。 */
+/** 一次已受理 Turn 的运行上下文，流帧与执行错误同步交付。 */
 export type ModelTurnContext = {
   /** 已接受本轮输入的会话。 */
   session: Session;
@@ -37,8 +34,10 @@ export type ModelTurnContext = {
   step: number;
   /** 取消当前请求；不代表远端已停止。 */
   signal: AbortSignal;
-  /** 同步交付实时通知；事件日志由 Session 独立发布。 */
-  publish: (notice: ExecutionNotice) => void;
+  /** 同步交付模型流帧；事件日志由 Session 独立发布。 */
+  publishStream: (frame: AssistantStreamFrame) => void;
+  /** 同步交付执行错误。 */
+  reportError: (error: { turn: number; message: string }) => void;
   /** 当前 Agent 在原 Turn 占用内执行的摘要结算。 */
   settleCompaction?: TurnCompactionSettlement;
   /** 在后续 Step 的 pre-step 前原子领取已受理引导；失败按存储故障结算。 */
@@ -80,11 +79,6 @@ export type ModelTurnOptions = {
   approvalService?: ApprovalService;
 };
 
-type Content = (
-  | { type: "text" | "reasoning"; text: string }
-  | { type: "tool-call"; id: string; name: string; arguments: string }
-)[];
-
 /**
  * 创建有限步数的 Turn 驱动，每条结构化事件经 Commit-Before-Publish 落盘后再推进模型或工具执行。
  * 未配置工具注册表时工具调用提交 TOOL_NOT_STARTED 并以 blocked 结束；耗尽步数时不再派发。
@@ -124,7 +118,8 @@ export function createModelTurnDriver(
     turn,
     step: initialStep,
     signal,
-    publish,
+    publishStream,
+    reportError,
     settleCompaction,
     claimSteering,
     continueForSteering,
@@ -220,21 +215,20 @@ export function createModelTurnDriver(
               turnReason = { kind: "aborted", reason: "user" };
               return;
             }
-            attempt = new AssistantStreamAttempt(randomUUID(), turn, step, publish);
+            attempt = new AssistantStreamAttempt(randomUUID(), turn, step, publishStream);
             attempt.start();
-            const { accumulator, assembler } = attempt;
             let finish: LlmFinishReason = new LlmError("STREAM_CLOSED").toFinishReason();
             for await (const incoming of stream) {
               try { attempt.push(incoming); }
               catch { finish = new LlmError("PROTOCOL").toFinishReason(); break; }
-              if (incoming.type === "finish") { finish = incoming.reason; break; }
+              if (attempt.finish) { finish = attempt.finish; break; }
             }
-            const content = assembler.content;
-            const calls = content.filter((part): part is Extract<Content[number], { type: "tool-call" }> => part.type === "tool-call");
-            const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
-            const usage = assembler.usage;
+            const content = attempt.content;
+            const calls = attempt.toolCalls;
+            const usage = attempt.usage;
+            const diagnosticStream = attempt.stream;
 
-            if ((finish.kind === "stop" && calls.length) || (finish.kind === "tool-calls" && !assembler.completeTools)) {
+            if ((finish.kind === "stop" && calls.length) || (finish.kind === "tool-calls" && !attempt.completeTools)) {
               finish = new LlmError("PROTOCOL").toFinishReason();
             }
             if (finish.kind === "stop" && !content.some((part) => part.type !== "tool-call" && part.text.length > 0)) {
@@ -259,7 +253,7 @@ export function createModelTurnDriver(
                     content,
                   },
                   finishReason: { kind: finish.kind === "tool-calls" ? "tool_calls" : "stop" },
-                  stream: accumulator.stream,
+                  stream: diagnosticStream,
                   ...(usage ? { usage } : {}),
                   includeInModelContext: true,
                 },
@@ -277,6 +271,7 @@ export function createModelTurnDriver(
                   : finish.kind === "error"
                     ? finish.failure
                     : "aborted";
+              const text = attempt.text;
               event = await attempt.commit(() => commitEvent(() => session.commit({
                 type: "assistant/attempt",
                 data: {
@@ -284,7 +279,7 @@ export function createModelTurnDriver(
                   step,
                   outcome,
                   reason,
-                  stream: accumulator.stream,
+                  stream: diagnosticStream,
                   ...(outcome !== "failed" && text ? { text } : {}),
                   includeInModelContext: false,
                 },
@@ -300,7 +295,6 @@ export function createModelTurnDriver(
             }
             if (overflowRetries < localConfig.compaction.maxOverflowRetries &&
               finish.kind === "error" && finish.failure.code === "CONTEXT_WINDOW_EXCEEDED" && options.recoverOverflow) {
-              attempt.abandon();
               attempt = undefined;
               if (signal.aborted) { turnReason = { kind: "aborted", reason: "user" }; break; }
               let approved = false;
@@ -320,7 +314,6 @@ export function createModelTurnDriver(
               if (approved) { overflowRetries++; continue; }
             }
             if (event.type === "assistant/message" && calls.length) {
-              const toolCalls = content.filter((part): part is Extract<Content[number], { type: "tool-call" }> => part.type === "tool-call");
               const canDispatch = finish.kind === "tool-calls" && options.toolRegistry && count + 1 < maxSteps && !signal.aborted;
               if (canDispatch) {
                 const batch = await runToolBatch(
@@ -328,7 +321,7 @@ export function createModelTurnDriver(
                   options.toolRegistry!,
                   approvals,
                   { turn, step },
-                  toolCalls,
+                  calls,
                   signal,
                   storageFailure,
                   timeoutBudget,
@@ -348,7 +341,7 @@ export function createModelTurnDriver(
                 const message = signal.aborted ? "用户取消，工具未执行。" : "工具尚未派发";
                 const code = signal.aborted ? "ABORTED_BEFORE_DISPATCH" : "TOOL_NOT_STARTED";
                 try {
-                  for (const call of toolCalls) {
+                  for (const call of calls) {
                     await appendToolResult(session, { turn, step, callId: call.id, messageId: randomUUID() }, { isError: true, error: { message, info: { name: "ToolError", code } }, content: [{ type: "text", text: message }] });
                   }
                 } catch (error) {
@@ -374,7 +367,7 @@ export function createModelTurnDriver(
             };
             errorPublished = true;
             turnErrorPublished = true;
-            publish({ type: "agent/error", turn, message: "本轮执行失败" });
+            reportError({ turn, message: "本轮执行失败" });
           }
         } finally {
           attempt?.abandon();
@@ -391,7 +384,7 @@ export function createModelTurnDriver(
                 };
                 errorPublished = true;
                 turnErrorPublished = true;
-                publish({ type: "agent/error", turn, message: "本轮执行失败" });
+                reportError({ turn, message: "本轮执行失败" });
               }
             };
             try {
@@ -413,7 +406,7 @@ export function createModelTurnDriver(
             };
             if (!turnErrorPublished) {
               turnErrorPublished = true;
-              publish({ type: "agent/error", turn, message: "本轮执行失败" });
+              reportError({ turn, message: "本轮执行失败" });
             }
             continued = false;
           }
@@ -429,7 +422,7 @@ export function createModelTurnDriver(
         // step/end 或轮内 compaction/end 已提交失败时不得再提交 turn/end，避免瞬时恢复后产生缺少子终态的永久损坏日志。
         if (!turnErrorPublished) {
           turnErrorPublished = true;
-          publish({ type: "agent/error", turn, message: "本轮执行失败" });
+          reportError({ turn, message: "本轮执行失败" });
         }
         await finishTurn?.(async () => {}, true);
         throw terminalFaultError;
@@ -447,7 +440,7 @@ export function createModelTurnDriver(
       } catch (error) {
         if (!turnErrorPublished) {
           turnErrorPublished = true;
-          publish({ type: "agent/error", turn, message: "本轮执行失败" });
+          reportError({ turn, message: "本轮执行失败" });
         }
         throw new TerminalCommitError("turn/end", error);
       }

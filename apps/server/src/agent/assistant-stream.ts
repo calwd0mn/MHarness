@@ -189,9 +189,6 @@ export class AssistantStreamAccumulator {
   snapshot(): readonly AssistantStreamRecord[] {
     return Object.freeze(this.#tail ? [...this.#prefix, freezeJson(snapshotSessionJson(this.#tail))] : [...this.#prefix]);
   }
-
-  /** 返回可供会话事件保存的不可变快照。 */
-  get stream(): readonly AssistantStreamRecord[] { return this.snapshot(); }
 }
 
 /**
@@ -239,21 +236,20 @@ export function expandAssistantStream(stream: unknown): readonly TimedStreamChun
   return result;
 }
 
-/** 一次模型请求的内部观察帧；chunk 索引包括所有已发布的模型分片。 */
+/** 一次模型请求的内部观察帧；展示序号由观察层分配。 */
 export type AssistantStreamFrame =
   | { type: "assistant/start"; attemptId: string; turn: number; step: number }
-  | { type: "assistant/chunk"; attemptId: string; index: number; chunk: StreamChunk }
-  | { type: "assistant/end"; attemptId: string; turn: number; step: number; index: number;
+  | { type: "assistant/chunk"; attemptId: string; chunk: StreamChunk }
+  | { type: "assistant/end"; attemptId: string; turn: number; step: number;
       outcome: { kind: "committed"; eventType: "assistant/message" | "assistant/attempt"; seq: number } | { kind: "abandoned" } };
 
 /** 管理一次请求的聚合和发布；每个已开始的实例最多发布一个结束帧。 */
 export class AssistantStreamAttempt {
-  readonly accumulator = new AssistantStreamAccumulator();
-  readonly assembler = new BlockAssembler();
-  readonly validator = new StreamProtocolValidator();
+  readonly #accumulator = new AssistantStreamAccumulator();
+  readonly #assembler = new BlockAssembler();
+  readonly #validator = new StreamProtocolValidator();
   #started = false;
   #ended = false;
-  #index = 0;
 
   /**
    * 创建独立请求尝试，调用方在取得流并检查取消后启动发布。
@@ -264,6 +260,26 @@ export class AssistantStreamAttempt {
    */
   constructor(readonly attemptId: string, readonly turn: number, readonly step: number,
     readonly publish: (frame: AssistantStreamFrame) => void) {}
+
+  /** 按首次出现顺序返回内容块的独立副本，工具参数保留原始字符串。 */
+  get content(): StreamBlock[] { return this.#assembler.content; }
+  /** 返回工具调用块的独立副本，参数保留原始字符串。 */
+  get toolCalls(): Extract<StreamBlock, { type: "tool-call" }>[] {
+    return this.content.filter((part): part is Extract<StreamBlock, { type: "tool-call" }> => part.type === "tool-call");
+  }
+  /** 返回所有文本块拼接后的内容。 */
+  get text(): string { return this.content.flatMap(part => part.type === "text" ? [part.text] : []).join(""); }
+  /** 返回最近一次用量的独立副本。 */
+  get usage(): { inputTokens: number; outputTokens: number } | undefined {
+    const usage = this.#assembler.usage;
+    return usage ? { ...usage } : undefined;
+  }
+  /** 返回最近一次结束原因。 */
+  get finish(): LlmFinishReason | undefined { return this.#assembler.finish; }
+  /** 返回工具块是否完整且标识唯一。 */
+  get completeTools(): boolean { return this.#assembler.completeTools; }
+  /** 返回独立冻结的诊断流快照。 */
+  get stream(): readonly AssistantStreamRecord[] { return this.#accumulator.snapshot(); }
 
   /** 发布开始帧。 */
   start(): void {
@@ -280,11 +296,11 @@ export class AssistantStreamAttempt {
   push(chunk: StreamChunk): void {
     if (!this.#started || this.#ended) throw new Error("Attempt 不在发布中");
     let snapshot: StreamChunk;
-    try { snapshot = this.accumulator.push(chunk).chunk; }
+    try { snapshot = this.#accumulator.push(chunk).chunk; }
     catch { throw new LlmError("PROTOCOL"); }
-    if (this.validator.validate(snapshot) === "ignore-closed") return;
-    this.assembler.push(snapshot);
-    this.publish({ type: "assistant/chunk", attemptId: this.attemptId, index: this.#index++, chunk: snapshot });
+    if (this.#validator.validate(snapshot) === "ignore-closed") return;
+    this.#assembler.push(snapshot);
+    this.publish({ type: "assistant/chunk", attemptId: this.attemptId, chunk: snapshot });
   }
 
   /**
@@ -300,7 +316,7 @@ export class AssistantStreamAttempt {
     const event = await persist();
     this.#ended = true;
     this.publish({ type: "assistant/end", attemptId: this.attemptId, turn: this.turn, step: this.step,
-      index: this.#index, outcome: { kind: "committed", eventType: event.type, seq: event.seq } });
+      outcome: { kind: "committed", eventType: event.type, seq: event.seq } });
     return event;
   }
 
@@ -309,6 +325,6 @@ export class AssistantStreamAttempt {
     if (!this.#started || this.#ended) return;
     this.#ended = true;
     this.publish({ type: "assistant/end", attemptId: this.attemptId, turn: this.turn, step: this.step,
-      index: this.#index, outcome: { kind: "abandoned" } });
+      outcome: { kind: "abandoned" } });
   }
 }

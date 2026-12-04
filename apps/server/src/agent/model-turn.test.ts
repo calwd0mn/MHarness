@@ -1,3 +1,4 @@
+type ExecutionNotice = Parameters<import("./model-turn.ts").ModelTurnContext["publishStream"]>[0] | ({ type: "agent/error" } & Parameters<import("./model-turn.ts").ModelTurnContext["reportError"]>[0]);
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { defineLocalTool, ToolRegistry } from "../tools/registry.ts";
@@ -9,7 +10,7 @@ import { createMockAdapter } from "../model/providers/mock.ts";
 import { LlmError, type ModelAdapter, type ModelRequest } from "../model/adapter.ts";
 import { LlmRuntime } from "../model/runtime.ts";
 import { expandAssistantStream } from "./assistant-stream.ts";
-import { createModelTurnDriver, type ExecutionNotice } from "./model-turn.ts";
+import { createModelTurnDriver, } from "./model-turn.ts";
 import { CompactionCheckpointError } from "./compaction-lifecycle.ts";
 import { ReActAgent } from "./react-agent.ts";
 import type { StreamChunk } from "../model/adapter.ts";
@@ -55,7 +56,7 @@ test("检查点成功后流式结算并记录可重放请求", async () => {
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: (n) => notices.push(n),
+    publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
   });
   assert.equal(calls.length, 1);
   assert.deepEqual(
@@ -107,7 +108,7 @@ test("step/start 或 request/header 提交失败阻止模型调用并发布安�
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-      publish: (n) => notices.push(n),
+      publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
     });
     assert.equal(calls, 0);
     assert.deepEqual(notices, [
@@ -155,7 +156,7 @@ test("失败、截断和取消分别结算，部分输出不进入模型上下�
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-      publish: (n) => notices.push(n),
+      publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
     });
     const attempt = session
       .snapshot()
@@ -223,7 +224,7 @@ test("配置与消息快照在检查点期间保持不变，后续请求复用�
       turn,
       step: 1,
       signal: new AbortController().signal,
-      publish: () => {},
+      publishStream: () => {}, reportError: () => {},
     });
   await run(1);
   await run(2);
@@ -317,7 +318,7 @@ test("恢复会话写 resume 并记录 Adapter 最大输出默认值", async () 
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publishStream: () => {}, reportError: () => {},
   });
   const header = session
     .snapshot()
@@ -353,7 +354,7 @@ test("检查点期间取消不启动实时流或 Provider，仍结算取消", as
     turn: 1,
     step: 1,
     signal: controller.signal,
-    publish: (n) => notices.push(n),
+    publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
   });
   assert.equal(calls, 0);
   assert.deepEqual(notices, []);
@@ -393,7 +394,7 @@ test("surface 替换写 series，配置同时变化时写 change 和 startsSerie
       turn,
       step: 1,
       signal: new AbortController().signal,
-      publish: () => {},
+      publishStream: () => {}, reportError: () => {},
     });
   await run(1);
   session.append({
@@ -467,7 +468,7 @@ test("工具调用分片保留原参数、顺序和 usage，实时 end 引用结
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: (n) => notices.push(n),
+    publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
   });
   const message = session
     .snapshot()
@@ -480,7 +481,7 @@ test("工具调用分片保留原参数、顺序和 usage，实时 end 引用结
   const end = notices.at(-1);
   assert.ok(end?.type === "assistant/end" && end.outcome.kind === "committed");
   assert.equal(end.outcome.seq, message?.seq);
-  assert.equal(end.index, 9);
+  assert.equal(notices.filter(notice => notice.type === "assistant/chunk").length, 9);
 });
 
 test("Adapter 默认 topP 无法记录时不调用 Provider", async () => {
@@ -502,7 +503,7 @@ test("Adapter 默认 topP 无法记录时不调用 Provider", async () => {
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publishStream: () => {}, reportError: () => {},
   });
   assert.equal(calls, 0);
   assert.equal(
@@ -544,7 +545,7 @@ test("未派发工具的结算进入下一轮模型请求，调用与结果配�
       turn,
       step: 1,
       signal: new AbortController().signal,
-      publish: () => {},
+      publishStream: () => {}, reportError: () => {},
     });
   await run(1);
   await run(2);
@@ -578,7 +579,7 @@ test("未派发工具的结算进入下一轮模型请求，调用与结果配�
     turn: 2,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publishStream: () => {}, reportError: () => {},
   });
   assert.deepEqual(requests[2]?.messages, requests[1]?.messages);
 });
@@ -618,7 +619,7 @@ test("检查点失败保留安全代码，无法分类时使用 UNKNOWN", async 
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
-      publish: () => {},
+      publishStream: () => {}, reportError: () => {},
     });
     const last = session.snapshot().events.at(-1);
     assert.equal(JSON.stringify(last).includes("secret_missing_table"), false);
@@ -675,7 +676,7 @@ test("模型步数达到上限时保留工具配对并停止调度", async () =>
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publishStream: () => {}, reportError: () => {},
   });
   assert.equal(calls, 2);
   assert.equal(batches, 1);
@@ -735,7 +736,7 @@ test("无效工具分片结算为失败并保留诊断流", async () => {
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: (n) => notices.push(n),
+    publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
   });
   const attempt = session
     .snapshot()
@@ -778,7 +779,7 @@ test("assistant/message 提交失败发 end: abandoned、阻止工具派发且�
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: (n) => notices.push(n),
+    publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }),
   });
   assert.equal(batches, 0);
   assert.equal(session.snapshot().events.some((e) => e.type === "assistant/message" || e.type === "tool/call" || e.type === "tool/result"), false);
@@ -812,7 +813,7 @@ test("工具正文异常时不声称工具尚未开始", async () => {
     turn: 1,
     step: 1,
     signal: new AbortController().signal,
-    publish: () => {},
+    publishStream: () => {}, reportError: () => {},
   });
   const result = session
     .snapshot()
@@ -837,7 +838,7 @@ test("工具结果提交失败后不打开下一步且内存无未落盘 tool/re
       ];
     }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     toolRegistry: testRegistry(() => "完成"),
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   const events = session.snapshot().events;
   assert.equal(calls, 1);
   assert.deepEqual(events.filter((e) => e.type === "step/start").map((e) => e.data.step), [1]);
@@ -856,7 +857,7 @@ test("批次前取消不派发并保留工具配对", async () => {
       { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
     ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     toolRegistry: testRegistry(() => { batches++; return "ok"; }),
-  })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => { if (notice.type === "assistant/end") controller.abort(); } });
+  })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => { if (notice.type === "assistant/end") controller.abort(); }, reportError: () => {} });
   assert.equal(batches, 0);
   const events = session.snapshot().events;
   const result = events.find((e) => e.type === "tool/result");
@@ -877,7 +878,7 @@ test("工具续答成功时 Turn 以 completed 结束", async () => {
     ] : [{ chunk: { type: "text", delta: "完成" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }]) }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     toolRegistry: testRegistry(() => "ok"),
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   const end = session.snapshot().events.at(-1);
   assert.equal(end?.type === "turn/end" && end.data.reason.kind, "completed");
 });
@@ -892,7 +893,7 @@ test("后续工具异常时保留已确认结果", async () => {
       { chunk: { type: "finish", reason: { kind: "tool_calls" } } },
     ]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     toolRegistry: testRegistry(() => { if (++executions === 2) throw new Error("lost"); return "已确认"; }),
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   const results = session.snapshot().events.filter((e) => e.type === "tool/result");
   assert.equal(results.length, 2);
   assert.equal(results[0]?.data.error, undefined);
@@ -958,7 +959,7 @@ test("取得流时同步取消会释放流且不发布实时帧", async () => {
     }
   }
   const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({ runtime: new AbortRuntime({ mock: createMockAdapter(() => []) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+  await createModelTurnDriver({ runtime: new AbortRuntime({ mock: createMockAdapter(() => []) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   assert.equal(released, 1);
   assert.equal(consumed, 0);
   assert.deepEqual(notices, []);
@@ -977,7 +978,7 @@ test("同步生成异常不发布流帧", async () => {
     }
   }
   const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({ runtime: new ThrowRuntime({ mock: createMockAdapter(() => []) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  await createModelTurnDriver({ runtime: new ThrowRuntime({ mock: createMockAdapter(() => []) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   assert.deepEqual(notices, [{ type: "agent/error", turn: 1, message: "本轮执行失败" }]);
 });
 
@@ -1022,7 +1023,7 @@ test("同步取消时迭代器清理抛错仍唯一结算取消", async () => {
   await createModelTurnDriver({
     runtime: new AbortRuntime({ mock: createMockAdapter(() => []) }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
-  })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+  })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   assert.equal(attempts, 1);
   assert.equal(cleanupAttempts, 1);
   assert.equal(nextCalls, 0);
@@ -1051,7 +1052,7 @@ test("pre-step 完成前不打开 Step，取消后仅结束 Turn", async () => {
     runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }),
     config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     preStep: async () => { entered(); await gate; },
-  })({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: () => {}, reportError: () => {} });
   await started;
   assert.deepEqual(session.snapshot().events, []);
   controller.abort(); release(); await run;
@@ -1081,7 +1082,7 @@ test("pre-step 普通拒绝与 CompactionCheckpointError 均结算 Turn 且阻�
       },
     })({
       session, turn: 1, step: 1, signal: controller.signal,
-      publish: (notice) => notices.push(notice),
+      publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }),
     });
     assert.deepEqual(session.snapshot().events.map(({ type }) => type), ["turn/start", "turn/end"]);
     const end = session.snapshot().events.at(-1);
@@ -1114,7 +1115,7 @@ test("同一步超限结算后重建消息并沿用配置", async () => {
       model = "new";
       return true;
     },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (n) => notices.push(n) });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (n) => notices.push(n), reportError: (n) => notices.push({ type: "agent/error", ...n }) });
   assert.equal(hooks, 1);
   assert.deepEqual(requests.map((r) => r.route.model), ["old", "old"]);
   assert.deepEqual(requests.map((r) => r.messages[0]?.text), ["原文", "摘要"]);
@@ -1135,7 +1136,7 @@ test("不可记录的嵌套工具在 hook 与开步前拒绝", async () => {
     await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", tools: () => [{ name: "x", inputSchema: { value } }],
       preStep: async () => { hooks++; },
-    })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+    })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
     assert.equal(hooks, 0); assert.equal(calls, 0);
     assert.deepEqual(session.snapshot().events.map((e) => e.type), ["turn/end"]);
   }
@@ -1167,7 +1168,7 @@ test("首次超限 Attempt 的普通检查点失败保留实时结算和安全 T
     recoverOverflow: async () => { recoveries++; return true; },
   })({
     session, turn: 1, step: 1, signal: controller.signal,
-    publish: notice => notices.push(notice),
+    publishStream: notice => notices.push(notice), reportError: notice => notices.push({ type: "agent/error", ...notice }),
   });
   assert.deepEqual([calls, recoveries], [1, 0]);
   const records = session.snapshot().events;
@@ -1185,7 +1186,7 @@ test("恢复等待取消或拒绝 AbortError 保留首次结算并以 aborted �
     await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
       recoverOverflow: async () => { if (mode === "signal") { controller.abort(); return true; } throw Object.assign(new Error("cancel"), { name: "AbortError" }); },
-    })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+    })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
     const events = session.snapshot().events; const attempt = events.find((e) => e.type === "assistant/attempt");
     assert.equal(calls, 1); assert.ok(attempt);
     const end = notices.find((n) => n.type === "assistant/end"); assert.ok(end?.type === "assistant/end" && end.outcome.kind === "committed" && end.outcome.seq === attempt.seq);
@@ -1202,7 +1203,7 @@ test("pre-step 固定配置但请求使用等待期间替换后的消息", async
   const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter((request) => { requests.push(request); return [{ chunk: { type: "text", delta: "ok" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }]; }) }),
     config: () => ({ provider: "mock", model, params: { maxOutputTokens: 10 } }), systemPrompt: () => system, tools: () => [{ name: "t", inputSchema: schema }],
     preStep: async ({ header }) => { assert.equal(header.config.model, "old"); assert.equal(Object.isFrozen(header.tools?.[0]), true); entered(); await gate; },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   await waiting;
   session.append({ type: "user/message", surfaceOp: { op: "replace", start: 0, end: 0 }, sourceEventSeqs: [0], data: { id: "summary", role: "user", source: { kind: "compact", compactionId: "c" }, content: [{ type: "text", text: "摘要" }] } });
   model = "new"; system = "新系统"; schema.properties.x.type = "number"; release(); await running;
@@ -1220,7 +1221,7 @@ test("后续 pre-step 期间取消不会打开下一步", async () => {
     const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return [{ chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } }, { chunk: { type: "finish", reason: { kind: "tool_calls" } } }]; }) }),
       config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: testRegistry(() => "结果"),
       preStep: async ({ step }) => { if (step === 2) { assert.ok(checkpointEvents.includes("tool/result") && checkpointEvents.includes("step/end")); entered(); await gate; if (mode === "reject") throw Object.assign(new Error("cancel"), { name: "AbortError" }); } },
-    })({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });
+    })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: () => {}, reportError: () => {} });
     await waiting; controller.abort(); release(); await running;
     assert.equal(calls, 1); assert.ok(checkpoints > 0);
     const events = session.snapshot().events; assert.deepEqual(events.filter((e) => e.type === "step/start").map((e) => e.data.step), [1]);
@@ -1237,7 +1238,7 @@ test("每个工具续答 Step 各有一次超限恢复机会", async () => {
     return calls === 2 ? [{ chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } }, { chunk: { type: "finish", reason: { kind: "tool_calls" } } }] : [{ chunk: { type: "text", delta: "完成" } }, { chunk: { type: "finish", reason: { kind: "stop" } } }];
   }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: testRegistry(() => "结果"), maxSteps: 2,
     preStep: async ({ step }) => { hooks.push(step); }, recoverOverflow: async ({ step }) => { recoveries.push(step); return true; },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(calls, 4); assert.deepEqual(hooks, [1, 2]); assert.deepEqual(recoveries, [1, 2]);
   const events = session.snapshot().events; assert.deepEqual(events.filter((e) => e.type === "assistant/attempt").map((e) => e.data.step), [1, 2]);
   assert.deepEqual(events.filter((e) => e.type === "step/start").map((e) => e.data.step), [1, 2]);
@@ -1258,7 +1259,7 @@ test("检查点等待取消后失败仍以存储故障结算", async () => {
       },
     });
     let calls = 0; const notices: ExecutionNotice[] = [];
-    const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+    const running = createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "" })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
     await waiting; controller.abort(); reject(error); await running;
     assert.equal(calls, 0);
     assert.deepEqual(notices, [{ type: "agent/error", turn: 1, message: "本轮执行失败" }]);
@@ -1270,7 +1271,7 @@ test("检查点等待取消后失败仍以存储故障结算", async () => {
 test("驱动入口信号已取消不调用 pre-step 或准备配置", async () => {
   const session = new Session({ sessionId: "cancelled", createdAt: 0 }); const controller = new AbortController(); controller.abort();
   let hooks = 0; let configs = 0;
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }), config: () => { configs++; return { provider: "mock", model: "m" }; }, systemPrompt: () => "", preStep: async () => { hooks++; } })({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }), config: () => { configs++; return { provider: "mock", model: "m" }; }, systemPrompt: () => "", preStep: async () => { hooks++; } })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(hooks, 0); assert.equal(configs, 0);
   assert.deepEqual(session.snapshot().events.map((event) => event.type), ["turn/end"]);
   const last = session.snapshot().events.at(-1); assert.equal(last?.type === "turn/end" && last.data.reason.kind, "aborted");
@@ -1282,7 +1283,7 @@ test("pre-step 无法污染恢复回调的步上下文", async () => {
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     preStep: async (context) => { Reflect.set(context, "session", other); Reflect.set(context, "turn", 42); Reflect.set(context, "step", 99); Reflect.set(context, "header", {}); },
     recoverOverflow: async (context) => { observed = { session: context.session, turn: context.turn, step: context.step, model: context.header.config?.model }; return false; },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.deepEqual(observed, { session, turn: 1, step: 1, model: "m" });
 });
 
@@ -1290,7 +1291,7 @@ test("恢复回调不能修改原始业务失败终态", async () => {
   const session = new Session({ sessionId: "failure", createdAt: 0 });
   await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
     recoverOverflow: async ({ failure }) => { Reflect.set(failure, "code", "AUTH"); Reflect.set(failure, "message", "篡改"); return false; },
-  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   const last = session.snapshot().events.at(-1);
   assert.equal(last?.type === "turn/end" && last.data.reason.kind === "error" && last.data.reason.error.code, "CONTEXT_WINDOW_EXCEEDED");
   assert.equal(last?.type === "turn/end" && last.data.reason.kind === "error" && last.data.reason.error.message, "Provider input context window exceeded");
@@ -1299,7 +1300,7 @@ test("恢复回调不能修改原始业务失败终态", async () => {
 test("恢复回调异常时保留已结算超限错误", async () => {
   const session = new Session({ sessionId: "recover-error", createdAt: 0 });
   let calls = 0; const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new Error("private"); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new Error("private"); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   const events = session.snapshot().events; const attempt = events.find((event) => event.type === "assistant/attempt"); const end = events.at(-1);
   assert.equal(calls, 1); assert.ok(attempt); assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "CONTEXT_WINDOW_EXCEEDED");
   assert.equal(notices.some((notice) => notice.type === "agent/error"), false);
@@ -1312,7 +1313,7 @@ test("审批渠道独立 AbortError 不冒充用户取消", async () => {
   const registry = new ToolRegistry(); let executed = 0;
   registry.register(defineLocalTool({ name: "lookup", version: "1", description: "lookup", input: z.strictObject({}), timeoutMs: 100, sideEffect: "read-only", approvalPolicy: "ask", output: defineLocalToolOutput({ schema: z.string(), render: (_args, value) => [{ type: "text", text: value }] }), handler: () => { executed++; return "ok"; } }));
   const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [{ chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } }, { chunk: { type: "finish", reason: { kind: "tool_calls" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry, approvalService: new ApprovalService(async () => { throw Object.assign(new Error("private"), { name: "AbortError" }); }) })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => [{ chunk: { type: "tool_call", index: 0, callId: "c", name: "lookup", argumentsDelta: "{}" } }, { chunk: { type: "finish", reason: { kind: "tool_calls" } } }]) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", toolRegistry: registry, approvalService: new ApprovalService(async () => { throw Object.assign(new Error("private"), { name: "AbortError" }); }) })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   const end = session.snapshot().events.at(-1);
   assert.equal(end?.type === "turn/end" && end.data.reason.kind, "error"); assert.equal(executed, 0);
   assert.ok(notices.some((notice) => notice.type === "agent/error"));
@@ -1320,14 +1321,14 @@ test("审批渠道独立 AbortError 不冒充用户取消", async () => {
 
 test("读取配置期间同步取消不会调用 pre-step", async () => {
   const session = new Session({ sessionId: "config-abort", createdAt: 0 }); const controller = new AbortController(); let hooks = 0;
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }), config: () => { controller.abort(); return { provider: "mock", model: "m" }; }, systemPrompt: () => "", preStep: async () => { hooks++; } })({ session, turn: 1, step: 1, signal: controller.signal, publish: () => {} });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }), config: () => { controller.abort(); return { provider: "mock", model: "m" }; }, systemPrompt: () => "", preStep: async () => { hooks++; } })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(hooks, 0); assert.deepEqual(session.snapshot().events.map((event) => event.type), ["turn/end"]);
   const end = session.snapshot().events.at(-1); assert.equal(end?.type === "turn/end" && end.data.reason.kind, "aborted");
 });
 
 test("hook 明确 AbortError 即使信号未触发也视为取消", async () => {
   const session = new Session({ sessionId: "hook-abort", createdAt: 0 }); let calls = 0;
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", preStep: async () => { throw Object.assign(new Error("cancel"), { name: "AbortError" }); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: () => {} });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; return []; }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", preStep: async () => { throw Object.assign(new Error("cancel"), { name: "AbortError" }); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: () => {}, reportError: () => {} });
   assert.equal(calls, 0); assert.deepEqual(session.snapshot().events.map((event) => event.type), ["turn/end"]);
   const end = session.snapshot().events.at(-1); assert.equal(end?.type === "turn/end" && end.data.reason.kind, "aborted");
 });
@@ -1335,7 +1336,7 @@ test("hook 明确 AbortError 即使信号未触发也视为取消", async () => 
 test("恢复回调抛出 CompactionCheckpointError 时安全失败并阻止重试", async () => {
   const session = new Session({ sessionId: "recovery-blocked", createdAt: 0 });
   let calls = 0; const notices: ExecutionNotice[] = [];
-  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new CompactionCheckpointError(Object.assign(new Error("private"), { code: "SQLITE_FULL" })); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) });
+  await createModelTurnDriver({ runtime: new LlmRuntime({ mock: createMockAdapter(() => { calls++; throw new LlmError("CONTEXT_WINDOW_EXCEEDED"); }) }), config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "", recoverOverflow: async () => { throw new CompactionCheckpointError(Object.assign(new Error("private"), { code: "SQLITE_FULL" })); } })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
   assert.equal(calls, 1); assert.ok(notices.some((notice) => notice.type === "agent/error"));
   const end = session.snapshot().events.at(-1); assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_FULL");
 });
@@ -1360,7 +1361,7 @@ test("!canDispatch 下 appendToolResult 存储失败优先于同时取消", asyn
     config: () => ({ provider: "mock", model: "m" }),
     systemPrompt: () => "",
     // 未提供 toolRegistry -> 进入 !canDispatch 分支
-  })({ session, turn: 1, step: 1, signal: controller.signal, publish: (notice) => notices.push(notice) });
+  })({ session, turn: 1, step: 1, signal: controller.signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) });
 
   const end = session.snapshot().events.at(-1);
   assert.equal(end?.type === "turn/end" && end.data.reason.kind === "error" && end.data.reason.error.code, "SQLITE_FULL");
@@ -1382,7 +1383,7 @@ test("step 失败后 step/end 再次提交失败不重复发布 agent/error，�
       runtime: new LlmRuntime({ mock: createMockAdapter(() => []) }),
       config: () => ({ provider: "mock", model: "m" }),
       systemPrompt: () => "",
-    })({ session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice) }),
+    })({ session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }) }),
     (error: unknown) => error instanceof Error && error.name === "TerminalCommitError" && "terminal" in error && error.terminal === "step/end",
   );
 
@@ -1408,7 +1409,7 @@ test("真实 Adapter 的非法终态留存诊断并以协议错误结算", async
     } };
     const notices: ExecutionNotice[] = [];
     await createModelTurnDriver({ runtime: new LlmRuntime({ raw: adapter }), config: () => ({ provider: "raw", model: "m" }), systemPrompt: () => "" })({
-      session, turn: 1, step: 1, signal: new AbortController().signal, publish: (notice) => notices.push(notice),
+      session, turn: 1, step: 1, signal: new AbortController().signal, publishStream: (notice) => notices.push(notice), reportError: (notice) => notices.push({ type: "agent/error", ...notice }),
     });
     const events = session.snapshot().events;
     const attempt = events.find((event) => event.type === "assistant/attempt");
@@ -1424,4 +1425,26 @@ test("真实 Adapter 的非法终态留存诊断并以协议错误结算", async
     const turnEnd = events.find((event) => event.type === "turn/end");
     assert.ok(turnEnd?.type === "turn/end" && turnEnd.data.reason.kind === "error" && turnEnd.data.reason.error.code === "PROTOCOL");
   }
+});
+
+test("模型帧和提交失败分别通过两个回调按顺序交付", async () => {
+  const session = new Session({ sessionId: "split-callbacks", createdAt: 0 });
+  session.bindCommitter({ async commit(events) { if (events.some(event => event.type === "assistant/message")) throw new Error("commit failed"); } });
+  const order: string[] = [];
+  const streams: string[] = [];
+  const errors: { turn: number; message: string }[] = [];
+  await createModelTurnDriver({
+    runtime: new LlmRuntime({ mock: createMockAdapter(() => [
+      { chunk: { type: "text", delta: "hello" } },
+      { chunk: { type: "finish", reason: { kind: "stop" } } },
+    ]) }),
+    config: () => ({ provider: "mock", model: "m" }), systemPrompt: () => "",
+  })({ session, turn: 1, step: 1, signal: new AbortController().signal,
+    publishStream: frame => { streams.push(frame.type); order.push(frame.type); },
+    reportError: error => { errors.push(error); order.push("agent/error"); },
+  });
+  assert.equal(streams[0], "assistant/start");
+  assert.equal(streams.at(-1), "assistant/end");
+  assert.deepEqual(errors, [{ turn: 1, message: "本轮执行失败" }]);
+  assert.ok(order.indexOf("agent/error") < order.indexOf("assistant/end"));
 });

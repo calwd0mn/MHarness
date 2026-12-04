@@ -37,7 +37,6 @@ test("AssistantStreamAttempt.commit 异步等待 persist 完成后才发 end: co
     attemptId: "att-1",
     turn: 1,
     step: 1,
-    index: 2,
     outcome: { kind: "committed", eventType: "assistant/message", seq: 7 },
   });
 
@@ -65,7 +64,6 @@ test("AssistantStreamAttempt.commit 在 persist 拒绝时不置位 ended，后�
     attemptId: "att-2",
     turn: 1,
     step: 1,
-    index: 0,
     outcome: { kind: "abandoned" },
   });
 });
@@ -159,7 +157,7 @@ test("Attempt 先记录非法分片再抛协议错误且不发布", () => {
   attempt.start();
   const bad = { type: "text-delta", index: 0, text: "x" } as const;
   assert.throws(() => attempt.push(bad), { code: "PROTOCOL" });
-  assert.deepEqual(expandAssistantStream(attempt.accumulator.stream).map(({ chunk }) => chunk), [bad]);
+  assert.deepEqual(expandAssistantStream(attempt.stream).map(({ chunk }) => chunk), [bad]);
   assert.deepEqual(frames.map(({ type }) => type), ["assistant/start"]);
 });
 
@@ -168,7 +166,7 @@ test("Attempt 对可记录但结构无效的分片报告协议错误", () => {
   const attempt = new AssistantStreamAttempt("att-malformed", 1, 1, (frame) => frames.push(frame));
   attempt.start();
   assert.throws(() => attempt.push(null as unknown as StreamChunk), { code: "PROTOCOL" });
-  assert.deepEqual(expandAssistantStream(attempt.accumulator.stream).map(({ chunk }) => chunk), [null]);
+  assert.deepEqual(expandAssistantStream(attempt.stream).map(({ chunk }) => chunk), [null]);
   assert.deepEqual(frames.map(({ type }) => type), ["assistant/start"]);
 });
 
@@ -190,4 +188,30 @@ test("组装器按增量首次出现顺序容错创建推理和工具块", () =>
   assembler.push({ type: "block-end", index: 2, block: { type: "tool-call", id: "call", name: "read", arguments: "{}" } });
   assert.deepEqual(assembler.content, [{ type: "reasoning", text: "思" }, { type: "tool-call", id: "call", name: "read", arguments: "{}" }]);
   assert.equal(assembler.completeTools, true);
+});
+
+test("Attempt 提供只读结算视图且内部帧不带展示索引", () => {
+  const frames: AssistantStreamFrame[] = [];
+  const attempt = new AssistantStreamAttempt("view", 1, 1, frame => frames.push(frame));
+  attempt.start();
+  const chunks: StreamChunk[] = [
+    { type: "block-start", index: 0, blockType: "text" },
+    { type: "text-delta", index: 0, text: "answer" },
+    { type: "block-end", index: 0, block: { type: "text", text: "answer" } },
+    { type: "block-start", index: 3, blockType: "tool-call" },
+    { type: "tool-call-delta", index: 3, id: "c", name: "lookup", argumentsDelta: "{}" },
+    { type: "block-end", index: 3, block: { type: "tool-call", id: "c", name: "lookup", arguments: "{}" } },
+    { type: "usage", usage: { inputTokens: 1, outputTokens: 2 } },
+    { type: "finish", reason: { kind: "tool-calls" } },
+  ];
+  chunks.forEach(chunk => attempt.push(chunk));
+  assert.deepEqual(attempt.content, [{ type: "text", text: "answer" }, { type: "tool-call", id: "c", name: "lookup", arguments: "{}" }]);
+  assert.deepEqual(attempt.toolCalls, [{ type: "tool-call", id: "c", name: "lookup", arguments: "{}" }]);
+  assert.equal(attempt.text, "answer");
+  assert.equal(attempt.completeTools, true);
+  assert.deepEqual(attempt.usage, { inputTokens: 1, outputTokens: 2 });
+  assert.deepEqual(attempt.finish, { kind: "tool-calls" });
+  assert.deepEqual(expandAssistantStream(attempt.stream).map(entry => entry.chunk), chunks);
+  attempt.abandon();
+  assert.ok(frames.every(frame => !("index" in frame)));
 });
