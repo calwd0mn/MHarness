@@ -107,7 +107,9 @@ Invoke-RestMethod -Uri "$api/sessions/$($session.sessionId)" | ConvertTo-Json -D
   - `GET /api/session-directory/events`：目录实时 SSE（首帧 `api-session/ready`）。
   - `POST /api/sessions`：创建会话并返回 `201 { sessionId }`。
   - `GET /api/sessions/:sessionId`：读取物理已提交历史前缀。
-  - `GET /api/sessions/:sessionId/follow`：单会话 SSE（首帧完整快照，后续推送已提交事件、实时流分片及子 Agent 聚合更新）。
+  - `GET /api/sessions/:sessionId/follow`：单会话 SSE。首帧是完整快照，后续推送已提交事件、Assistant 实时流和子 Agent 聚合更新。
+    - `assistant-stream` 的 `chunk` 帧携带经校验的完整 `StreamChunk` 和服务端接收时间 `time`（毫秒），涵盖块边界、正文、推理、工具参数、用量和结束原因。
+    - 生成中的快照通过 `assistantStream.activeAttempt.stream` 提供无损紧凑记录。客户端展开后校验分片数等于 `nextIndex`，再从该序号继续接收实时分片。
   - `GET /api/sessions/:sessionId/export`：流式导出会话 JSONL。
   - `POST /api/sessions/:sessionId/fork`：从指定会话历史派生分支会话。
 - **消息、队列与控制**

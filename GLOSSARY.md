@@ -53,6 +53,17 @@ SQLite 写事务抛出异常后，若显式 `ROLLBACK` 失败或仍无法通过�
 **队列操作幂等编号（`operationId`）**：
 前端在发起单条待发项的 `edit`、`remove` 或 `steer` 前生成的会话内唯一操作标识，用于服务端查重与跨重连重试确认；网络结果未知时复用原 `operationId` 重试，发起不同文本的新编辑时轮换新编号。与普通输入去重使用的 `requestId` 相互独立。
 
+## 模型执行与流式观察
+
+**模型请求尝试（Attempt）**：
+一次业务模型请求的执行与结算范围。输入上下文超限后的重试留在同一个 Step 内，每次请求各自结算。
+
+**无损在线紧凑流（`AssistantStreamRecord`）**：
+持久化 `assistant/message` / `assistant/attempt` 诊断流与在线重连快照 `activeAttempt.stream` 共用的在线增量压缩记录（`text-chunks`、`reasoning-chunks`、`tool-call-chunks` 与单条 `chunk`，记录绝对毫秒 `time0` 与相邻差值 `dt[]`），经 `@mharness/session/contracts` 的 `expandAssistantStream` 前后端同源无损展开。持久化诊断流可包含因协议错误而未实时发布的非法分片，在线重连基线仅包含经 `StreamProtocolValidator` 校验通过并已透传的全量 `StreamChunk`。
+
+**实时流草稿块生命周期（`Draft.blocks`）**：
+前端 `FollowController` 在独立于物理已提交 `records` 的内存暂态 `Draft` 中，按内容块 `index` 维护的不可变块状态（含起止毫秒 `startedAt`/`endedAt`、闭合态 `closed`、正文/推理/工具参数累积、首字时间 `firstTokenAt` 与最新 `usage`），与持久化日志严格分离并共用同一 `StreamChunk` 契约。
+
 ## 模型接入与路由
 
 **目录别名（`catalogProvider`）**：
