@@ -4,7 +4,6 @@ export type { SessionSummary, SessionDirectorySnapshot, SessionDirectoryMutation
 export { compactRequestSchema, compactResponseSchema, compactErrorSchema, compactRejectionSchema } from "./compact.ts";
 export type { CompactRequest, CompactResponse, CompactError } from "./compact.ts";
 export {
-  assistantChunkSchema,
   followFrameSchema,
   subagentPendingApprovalSchema,
   subagentProfileSchema,
@@ -12,7 +11,6 @@ export {
   subagentSummarySchema,
 } from "./follow.ts";
 export type {
-  AssistantChunk,
   FollowFrame,
   SubagentPendingApproval,
   SubagentStatus,

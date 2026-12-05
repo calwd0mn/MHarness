@@ -257,7 +257,7 @@ test("断开 follow 后继续运行，按会话取消保存部分输出并只结
     const payload = { requestId: "cancel", content: [{ type: "text", text: "test" }] };
     await app.inject({ method: "POST", url: url + "/messages", payload });
     for await (const frame of stream) {
-      if (frame.type === "assistant-stream" && frame.frame.type === "chunk") break;
+      if (frame.type === "assistant-stream" && frame.frame.type === "chunk" && frame.frame.chunk.type === "text-delta") break;
     }
     const queued = await app.inject({ method: "POST", url: url + "/messages", payload: { ...payload, requestId: "other" } });
     assert.equal(queued.statusCode, 202);

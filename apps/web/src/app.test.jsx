@@ -432,14 +432,14 @@ test("执行错误不重连，失败终态可仅凭快照恢复", async () => {
 
 test("切走后切回恢复增长的草稿并结算为唯一回答", async () => {
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
-  const stream = (text, revision = 1) => ({ revision, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [{ type: "text", delta: text }], nextIndex: 1 } });
+  const stream = (text, revision = 1) => ({ revision, activeAttempt: { attemptId: "draft", turn: 1, step: 1, stream: [{ type: "chunk", time: 1, chunk: { type: "text-delta", index: 0, text: text } }], nextIndex: 1 } });
   await sendFrame(connections[0], snapshot("a", records, stream("部分")));
   expect(container.textContent).toContain("部分");
   await click(button("会话 2")); await sendFrame(connections[1], snapshot("b"));
   await click(button("会话 1")); await sendFrame(connections[2], snapshot("a", records, stream("部分增长")));
   expect(container.textContent).toContain("部分增长");
   const draftNode = container.querySelector("article.assistant");
-  await sendFrame(connections[2], { type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision: 2, index: 1, chunk: { type: "text", delta: "完成" } } });
+  await sendFrame(connections[2], { type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision: 2, index: 1, time: 1, chunk: { type: "text-delta", index: 0, text: "完成" } } });
   expect(container.textContent).toContain("部分增长完成");
   const final = record(2, "assistant/message", { turn: 1, step: 1, message: { id: "m", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "text", text: "部分增长完成" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true }, { surfaceOp: "append" });
   await sendFrame(connections[2], { type: "assistant-stream", frame: { type: "end", attemptId: "draft", revision: 3, turn: 1, step: 1, index: 2, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } } });
@@ -451,7 +451,7 @@ test("切走后切回恢复增长的草稿并结算为唯一回答", async () =>
 
 for (const eventFirst of [false, true]) test(`工具续答交接：${eventFirst ? "结算事件" : "结束帧"}先到时保留草稿节点`, async () => {
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
-  const stream = { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [{ type: "text", delta: "交接正文" }], nextIndex: 1 } };
+  const stream = { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, stream: [{ type: "chunk", time: 1, chunk: { type: "text-delta", index: 0, text: "交接正文" } }], nextIndex: 1 } };
   await sendFrame(connections[0], snapshot("a", records, stream));
   const node = container.querySelector("article.assistant");
   const assertDraft = () => {
@@ -477,7 +477,7 @@ for (const eventFirst of [false, true]) test(`工具续答交接：${eventFirst 
   await sendFrame(connections[0], record(6, "step/end", { turn: 1, step: 1 }));
   await sendFrame(connections[0], record(7, "step/start", { turn: 1, step: 2 }));
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "start", attemptId: "next", revision: 3, turn: 1, step: 2 } });
-  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "next", revision: 4, index: 0, chunk: { type: "text", delta: "后续正文" } } });
+  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "next", revision: 4, index: 0, time: 1, chunk: { type: "text-delta", index: 0, text: "后续正文" } } });
   expect(container.textContent).toContain("后续正文");
   expect(container.querySelector("article.assistant")).toBe(node);
   expect(container.textContent.split("交接正文")).toHaveLength(2);
@@ -596,7 +596,7 @@ test("助手 Markdown 安全显示链接、代码并可复制", async () => {
 
 test("流式推理独立折叠，未闭合代码块可读且复制失败可见", async () => {
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
-  const stream = { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [{ type: "reasoning", delta: "思考内容" }, { type: "text", delta: "```js\n未完成" }], nextIndex: 2 } };
+  const stream = { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, stream: [{ type: "chunk", time: 1, chunk: { type: "reasoning-delta", index: 1, text: "思考内容" } }, { type: "chunk", time: 1, chunk: { type: "text-delta", index: 0, text: "```js\n未完成" } }], nextIndex: 2 } };
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });
   await sendFrame(connections[0], snapshot("a", records, stream));
   const reasoningButton = container.querySelector(".reasoning-row button[aria-expanded]");
@@ -733,9 +733,9 @@ test("首片直通、同帧分片在 rAF 尾刷合并，结算立即取消挂起
   vi.stubGlobal("requestAnimationFrame", (callback) => { const id = nextFrame++; frames.set(id, callback); return id; });
   vi.stubGlobal("cancelAnimationFrame", cancelFrame);
   const runFrames = async () => { await act(async () => { const pending = [...frames.values()]; frames.clear(); for (const callback of pending) callback(performance.now()); }); };
-  const chunk = (revision, index, delta) => ({ type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision, index, chunk: { type: "text", delta } } });
+  const chunk = (revision, index, delta) => ({ type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision, index, time: 1, chunk: { type: "text-delta", index: 0, text: delta } } });
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
-  await sendFrame(connections[0], snapshot("a", records, { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [], nextIndex: 0 } }));
+  await sendFrame(connections[0], snapshot("a", records, { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, stream: [], nextIndex: 0 } }));
   await sendFrame(connections[0], chunk(2, 0, "首片"));
   const node = container.querySelector("article.assistant");
   expect(node.textContent).toContain("首片");
@@ -769,9 +769,9 @@ test("单一持久 ResizeObserver 观察滚动容器与内容列，滚动账本�
   class Observer { constructor(callback) { constructed++; resize = callback; } observe(target) { observed.add(target); } unobserve() {} disconnect() {} }
   vi.stubGlobal("ResizeObserver", Observer);
   await remountApp();
-  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })], { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, chunks: [], nextIndex: 0 } }));
+  await sendFrame(connections[0], snapshot("a", [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })], { revision: 1, activeAttempt: { attemptId: "draft", turn: 1, step: 1, stream: [], nextIndex: 0 } }));
   for (let index = 0; index < 3; index++)
-    await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision: index + 2, index, chunk: { type: "text", delta: `片段${index}` } } });
+    await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "draft", revision: index + 2, index, time: 1, chunk: { type: "text-delta", index: 0, text: `片段${index}` } } });
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "end", attemptId: "draft", revision: 5, turn: 1, step: 1, index: 3, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } } });
   await sendFrame(connections[0], record(2, "assistant/message", { turn: 1, step: 1, message: { id: "m1", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "text", text: "片段0片段1片段2" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true }, { surfaceOp: "append" }));
   await sendFrame(connections[0], record(3, "turn/end", { turn: 1, reason: { kind: "completed" } }));
@@ -1110,7 +1110,7 @@ test("嵌套 fork 中只有子会话自有事件接管同编号发送占位", as
 test("同一步重连草稿保留此前失败记录", async () => {
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 }),
     record(2, "assistant/attempt", { turn: 1, step: 1, outcome: "failed", reason: { code: "CONTEXT_WINDOW_EXCEEDED", message: "超限" }, stream: [], includeInModelContext: false })];
-  const stream = { revision: 1, activeAttempt: { attemptId: "retry", turn: 1, step: 1, chunks: [{ type: "text", delta: "重试正文" }], nextIndex: 1 } };
+  const stream = { revision: 1, activeAttempt: { attemptId: "retry", turn: 1, step: 1, stream: [{ type: "chunk", time: 1, chunk: { type: "text-delta", index: 0, text: "重试正文" } }], nextIndex: 1 } };
   await sendFrame(connections[0], snapshot("a", records, stream));
   expect(container.textContent).toContain("助手尝试失败");
   expect(container.textContent).toContain("重试正文");
@@ -1118,13 +1118,13 @@ test("同一步重连草稿保留此前失败记录", async () => {
 
 test("同一步失败后实时重试保留失败并交接新草稿", async () => {
   const records = [record(0, "turn/start", { turn: 1 }), record(1, "step/start", { turn: 1, step: 1 })];
-  const stream = { revision: 1, activeAttempt: { attemptId: "first", turn: 1, step: 1, chunks: [], nextIndex: 0 } };
+  const stream = { revision: 1, activeAttempt: { attemptId: "first", turn: 1, step: 1, stream: [], nextIndex: 0 } };
   await sendFrame(connections[0], snapshot("a", records, stream));
   const failed = record(2, "assistant/attempt", { turn: 1, step: 1, outcome: "failed", reason: { code: "CONTEXT_WINDOW_EXCEEDED", message: "超限" }, stream: [], includeInModelContext: false });
   await sendFrame(connections[0], failed);
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "end", attemptId: "first", revision: 2, turn: 1, step: 1, index: 0, outcome: { kind: "committed", eventType: "assistant/attempt", seq: 2 } } });
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "start", attemptId: "second", revision: 3, turn: 1, step: 1 } });
-  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "second", revision: 4, index: 0, chunk: { type: "text", delta: "新正文" } } });
+  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "second", revision: 4, index: 0, time: 1, chunk: { type: "text-delta", index: 0, text: "新正文" } } });
   expect(container.textContent.split("助手尝试失败")).toHaveLength(2);
   const node = container.querySelector("article.assistant");
   const message = record(3, "assistant/message", { turn: 1, step: 1, message: { id: "m", role: "assistant", source: { provider: "p", model: "m" }, content: [{ type: "text", text: "新正文" }] }, finishReason: { kind: "stop" }, stream: [], includeInModelContext: true }, { surfaceOp: "append" });
@@ -1142,7 +1142,7 @@ test("只有受理事件的活动 Turn 快照保持忙碌并接收首步", async
   expect(container.textContent).toContain("正在处理"); expect(button("取消任务")).toBeTruthy();
   await sendFrame(connections[0], record(2, "step/start", { turn: 1, step: 1 }));
   await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "start", attemptId: "a1", revision: 1, turn: 1, step: 1 } });
-  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "a1", revision: 2, index: 0, chunk: { type: "text", delta: "开始" } } });
+  await sendFrame(connections[0], { type: "assistant-stream", frame: { type: "chunk", attemptId: "a1", revision: 2, index: 0, time: 1, chunk: { type: "text-delta", index: 0, text: "开始" } } });
   expect(container.querySelector(".messages").textContent.split("等待")).toHaveLength(2); expect(container.textContent).toContain("开始"); expect(connections).toHaveLength(1);
 });
 

@@ -137,14 +137,14 @@ test("commandCards 为每个命令卡派生准确的语义状态 state", async (
   assert.equal(failedSyncCards[0].state, "warning");
 });
 
-test("草稿优先读取预计算 text/reasoning，兼容仅含 chunks 的旧结构", () => {
-  const draft = { attemptId: "d", turn: 1, step: 1, nextIndex: 2, nodeId: "d", chunks: [{ type: "text", delta: "旧" }, { type: "reasoning", delta: "旧想" }] };
+test("草稿读取预计算 text/reasoning", () => {
+  const draft = { attemptId: "d", turn: 1, step: 1, nextIndex: 2, nodeId: "d", blocks: [], text: "旧", reasoning: "旧想" };
   const precomputed = messages({ records: [], settledNodeIds: {}, draft: { ...draft, text: "新文本", reasoning: "新推理" } });
   assert.equal(precomputed.at(-1).text, "新文本");
   assert.equal(precomputed.at(-1).reasoning, "新推理");
-  const legacy = messages({ records: [], settledNodeIds: {}, draft });
-  assert.equal(legacy.at(-1).text, "旧");
-  assert.equal(legacy.at(-1).reasoning, "旧想");
+  const initial = messages({ records: [], settledNodeIds: {}, draft });
+  assert.equal(initial.at(-1).text, "旧");
+  assert.equal(initial.at(-1).reasoning, "旧想");
 });
 
 test("activeTurnInfo 只返回自有未闭合 Turn 的编号与时间", async () => {

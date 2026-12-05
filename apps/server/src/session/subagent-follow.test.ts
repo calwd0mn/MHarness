@@ -381,8 +381,8 @@ test("高频流背压隔离：子会话高频输出大量 assistant-stream 分�
     const leakedChildChunk = seenFrames.some(
       (f) => f.type === "assistant-stream"
         && f.frame.type === "chunk"
-        && f.frame.chunk.type === "text"
-        && f.frame.chunk.delta.includes("SUBAGENT_CHUNK_"),
+        && f.frame.chunk.type === "text-delta"
+        && f.frame.chunk.text.includes("SUBAGENT_CHUNK_"),
     );
     assert.equal(leakedChildChunk, false, "父会话 follow 绝不能收到子会话的 assistant-stream 分片");
 

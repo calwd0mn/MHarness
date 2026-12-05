@@ -143,3 +143,14 @@ test("follow 接受 subagent/updated 与 subagent/approval 低频帧并拒绝非
     assert.equal(followFrameSchema.safeParse(frame).success, false);
   }
 });
+
+test("实时分片和紧凑快照保留合法 JSON 原字段并拒绝旧格式", () => {
+  const chunk = JSON.parse('{"type":"text-delta","index":0,"text":"x","__proto__":{"x":1}}');
+  const frame = { type: "assistant-stream", frame: { type: "chunk", attemptId: "a", revision: 1, index: 0, time: 10, chunk } };
+  const snapshot = { type: "snapshot", sessionId: "s", inheritedEventCount: 0, cursor: -1, records: [], assistantStream: { revision: 1, activeAttempt: { attemptId: "a", turn: 1, step: 1, nextIndex: 1, stream: [{ type: "chunk", time: 10, chunk }] } } };
+  assert.deepEqual(followFrameSchema.parse(frame), frame);
+  assert.deepEqual(followFrameSchema.parse(snapshot), snapshot);
+  assert.equal(followFrameSchema.safeParse({ ...frame, extra: true }).success, false);
+  assert.equal(followFrameSchema.safeParse({ ...frame, frame: { ...frame.frame, chunk: { type: "text", delta: "x" } } }).success, false);
+  assert.equal(followFrameSchema.safeParse({ ...snapshot, assistantStream: { ...snapshot.assistantStream, activeAttempt: { ...snapshot.assistantStream.activeAttempt, stream: [{ type: "text-chunks", time0: 1, index: 0, dt: [], texts: [] }] } } }).success, false);
+});

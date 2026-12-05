@@ -160,7 +160,7 @@ test("加载通知同步连接观察，取消等待驱动退出并关闭释放�
   const manager = new AgentManager(store, async ({ session, turn, step, signal, publishStream }) => {
     await session.commit({ type: "step/start", data: { turn, step } });
     publishStream({ type: "assistant/start", attemptId: "a", turn, step });
-    publishStream({ type: "assistant/chunk", attemptId: "a", chunk: { type: "text-delta", index: 0, text: "x" } });
+    publishStream({ type: "assistant/chunk", attemptId: "a", time: 1, chunk: { type: "text-delta", index: 0, text: "x" } });
     await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
     publishStream({ type: "assistant/end", attemptId: "a", turn, step, outcome: { kind: "abandoned" } });
     await session.commit({ type: "step/end", data: { turn, step } });

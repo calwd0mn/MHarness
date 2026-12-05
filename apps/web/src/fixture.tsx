@@ -70,9 +70,9 @@ const streamingAttempt = {
     attemptId: "fixture-stream",
     turn: 1,
     step: 1,
-    chunks: [
-      { type: "reasoning", delta: "正在整理流式块级冻结结构…\n校验代码块语言顶栏。" },
-      { type: "text", delta: "```ts\nconst frozen = true;\n```\n\n| 阶段 | 状态 |\n| --- | --- |\n| 前序块 | 已冻结 |\n\n正在继续流式追加尾部正文…" },
+    stream: [
+      { type: "chunk", time: 1, chunk: { type: "reasoning-delta", index: 0, text: "正在整理流式块级冻结结构…\n校验代码块语言顶栏。" } },
+      { type: "chunk", time: 2, chunk: { type: "text-delta", index: 1, text: "```ts\nconst frozen = true;\n```\n\n| 阶段 | 状态 |\n| --- | --- |\n| 前序块 | 已冻结 |\n\n正在继续流式追加尾部正文…" } },
     ],
     nextIndex: 2,
   },

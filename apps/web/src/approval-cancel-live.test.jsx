@@ -101,14 +101,19 @@ test("中间消息 end 丢失后恢复并取消审批，下一轮保留完整上
     expect((await sources[0].next()).type).toBe("snapshot");
     expect((await post(path + "/messages", { requestId: "first", content: [{ type: "text", text: "开始" }] })).status).toBe(202);
     let frame, dropped;
+    const streamChunks = [];
     do {
       await waitFor(() => sources[0].queue.length);
       const next = sources[0].queue[0];
       const isEnd = next.type === "assistant-stream" && next.frame.type === "end";
       frame = await sources[0].next(!isEnd);
+      if (frame.type === "assistant-stream" && frame.frame.type === "chunk") streamChunks.push(frame.frame);
       if (isEnd) dropped = frame;
     } while (!dropped);
     expect(dropped.frame.outcome.kind).toBe("committed");
+    expect(streamChunks.map(item => item.chunk.type)).toEqual(["block-start", "text-delta", "block-start", "tool-call-delta", "block-end", "block-end", "finish"]);
+    expect(streamChunks.map(item => item.index)).toEqual(streamChunks.map((_, index) => index));
+    expect(streamChunks.every(item => Number.isSafeInteger(item.time))).toBe(true);
     const before = await waitFor(async () => {
       const history = await (await nativeFetch(origin + path)).json();
       return history.records.some(record => record.event.type === "approval/asked") && history;

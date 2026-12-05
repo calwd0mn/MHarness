@@ -94,8 +94,8 @@ test("慢消费者的待发送窗口超限后以终止错误要求重新同步",
   await stream.next();
   assert.ok(publish);
   publish({ type: "assistant-stream", frame: {
-    type: "chunk", attemptId: "a", revision: 1, index: 0,
-    chunk: { type: "text", delta: "x".repeat(1_048_576) },
+    type: "chunk", attemptId: "a", revision: 1, index: 0, time: 1,
+    chunk: { type: "text-delta", index: 0, text: "x".repeat(1_048_576) },
   } });
   const result = await stream.next();
   assert.match(result.value ?? "", /"type":"error"/);

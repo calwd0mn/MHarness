@@ -124,7 +124,7 @@ function validIndex(index: unknown): index is number {
 /** 一次模型请求的内部观察帧；展示序号由观察层分配。 */
 export type AssistantStreamFrame =
   | { type: "assistant/start"; attemptId: string; turn: number; step: number }
-  | { type: "assistant/chunk"; attemptId: string; chunk: StreamChunk }
+  | { type: "assistant/chunk"; attemptId: string; time: number; chunk: StreamChunk }
   | { type: "assistant/end"; attemptId: string; turn: number; step: number;
       outcome: { kind: "committed"; eventType: "assistant/message" | "assistant/attempt"; seq: number } | { kind: "abandoned" } };
 
@@ -180,12 +180,13 @@ export class AssistantStreamAttempt {
    */
   push(chunk: StreamChunk): void {
     if (!this.#started || this.#ended) throw new Error("Attempt 不在发布中");
-    let snapshot: StreamChunk;
-    try { snapshot = this.#accumulator.push(chunk).chunk; }
+    let timed: { time: number; chunk: StreamChunk };
+    try { timed = this.#accumulator.push(chunk); }
     catch { throw new LlmError("PROTOCOL"); }
+    const snapshot = timed.chunk;
     if (this.#validator.validate(snapshot) === "ignore-closed") return;
     this.#assembler.push(snapshot);
-    this.publish({ type: "assistant/chunk", attemptId: this.attemptId, chunk: snapshot });
+    this.publish({ type: "assistant/chunk", attemptId: this.attemptId, time: timed.time, chunk: snapshot });
   }
 
   /**

@@ -2,7 +2,8 @@
 import {
   followFrameSchema,
   type FollowFrame,
-  type AssistantChunk,
+  expandAssistantStream,
+  type StreamChunk,
   type RawSessionEventFrame,
   type SubagentPendingApproval,
   type SubagentSummary,
@@ -10,11 +11,20 @@ import {
 
 type Snapshot = Extract<FollowFrame, { type: "snapshot" }>;
 type Stream = Extract<FollowFrame, { type: "assistant-stream" }>["frame"];
+/** 内容块按首次出现顺序排列；时间为服务端接收时的绝对毫秒。 */
+type DraftBlock =
+  | { index: number; type: "text" | "reasoning"; text: string; startedAt: number; endedAt?: number; closed: boolean }
+  | { index: number; type: "tool-call"; id: string; name: string; arguments: string; startedAt: number; endedAt?: number; closed: boolean };
+/** 当前 Attempt 的展示草稿；收到结算交接后从窗口移除。 */
 type Draft = {
   attemptId: string;
   turn: number;
   step: number;
-  chunks: AssistantChunk[];
+  blocks: readonly DraftBlock[];
+  /** 首个非空正文或推理增量的接收毫秒。 */
+  firstTokenAt?: number;
+  /** 最近一次用量报告；未收到报告时缺省。 */
+  usage?: { inputTokens: number; outputTokens: number };
   nextIndex: number;
   nodeId: string;
   /** 由 text 分片增量拼接的正文，避免视图逐次全量扫描分片。 */
@@ -73,32 +83,69 @@ const defaultRetry: FollowRetryPolicy = {
 export interface FollowStateMeta {
   kind: "chunk" | "sync";
 }
-type ToolIdentity = { callId: string; name: string };
-type ToolDelta = Extract<AssistantChunk, { type: "tool-call-delta" }>;
-/** 增量校验单个工具分片；首片须带标识，后续重带时须保持一致。合法首片登记到 tools。 */
-function validateToolDelta(tools: Map<number, ToolIdentity>, chunk: ToolDelta): void {
-  const previous = tools.get(chunk.toolIndex);
-  if (!previous) {
-    if (!chunk.callId || !chunk.name) throw new Error("工具首片缺少标识");
-    tools.set(chunk.toolIndex, { callId: chunk.callId, name: chunk.name });
-  } else if (
-    (chunk.callId && chunk.callId !== previous.callId) ||
-    (chunk.name && chunk.name !== previous.name)
-  )
-    throw new Error("工具标识变化");
-}
-/** 单次扫描分片，计算草稿初始正文、推理与工具映射并完成校验。 */
-function buildDraftState(chunks: readonly AssistantChunk[]): { text: string; reasoning: string; tools: Map<number, ToolIdentity> } {
-  const tools = new Map<number, ToolIdentity>();
-  let text = "";
-  let reasoning = "";
-  for (const chunk of chunks) {
-    if (chunk.type === "text") text += chunk.delta;
-    else if (chunk.type === "reasoning") reasoning += chunk.delta;
-    else validateToolDelta(tools, chunk);
+type ToolIdentity = { id: string; name: string };
+type LastBlockPositions = { text?: number; reasoning?: number };
+type DraftBuilder = { draft: Draft; indices: Map<number, number>; tools: Map<number, ToolIdentity>; last: LastBlockPositions };
+
+function foldChunk(builder: DraftBuilder, chunk: StreamChunk, time: number, mutable = false): void {
+  let { draft } = builder;
+  draft = { ...draft, nextIndex: draft.nextIndex + 1 };
+  if (chunk.type === "usage") { builder.draft = { ...draft, usage: chunk.usage }; return; }
+  if (chunk.type === "finish") { builder.draft = draft; return; }
+  const position = builder.indices.get(chunk.index);
+  const previous = position === undefined ? undefined : draft.blocks[position];
+  if (previous?.closed || (chunk.type === "block-start" && previous)) { builder.draft = draft; return; }
+  const type = chunk.type === "block-start" ? chunk.blockType : chunk.type === "block-end" ? chunk.block.type : chunk.type === "tool-call-delta" ? "tool-call" : chunk.type === "text-delta" ? "text" : "reasoning";
+  if (previous && previous.type !== type) throw new Error("块类型变化");
+  let block: DraftBlock = previous ?? (type === "tool-call"
+    ? { index: chunk.index, type, id: "", name: "", arguments: "", startedAt: time, closed: false }
+    : { index: chunk.index, type, text: "", startedAt: time, closed: false });
+  if (chunk.type === "text-delta" || chunk.type === "reasoning-delta") {
+    if (block.type === "tool-call") throw new Error("块类型变化");
+    block = { ...block, text: block.text + chunk.text };
+    if (chunk.text && draft.firstTokenAt === undefined) draft.firstTokenAt = time;
+    if (position === undefined || position === builder.last[block.type]) {
+      if (chunk.type === "text-delta") draft.text += chunk.text;
+      else draft.reasoning += chunk.text;
+    }
+  } else if (chunk.type === "tool-call-delta") {
+    if (block.type !== "tool-call") throw new Error("块类型变化");
+    const identity = builder.tools.get(chunk.index);
+    if (!identity) {
+      if (!chunk.id || !chunk.name) throw new Error("工具首片缺少标识");
+      if (!mutable) builder.tools = new Map(builder.tools);
+      builder.tools.set(chunk.index, { id: chunk.id, name: chunk.name });
+    } else if ((chunk.id && chunk.id !== identity.id) || (chunk.name && chunk.name !== identity.name)) throw new Error("工具标识变化");
+    const tool = builder.tools.get(chunk.index)!;
+    block = { ...block, id: tool.id, name: tool.name, arguments: block.arguments + chunk.argumentsDelta };
+  } else if (chunk.type === "block-end") {
+    if (chunk.block.type === "tool-call") {
+      const identity = builder.tools.get(chunk.index);
+      if (identity && (identity.id !== chunk.block.id || identity.name !== chunk.block.name)) throw new Error("工具标识变化");
+      block = { index: chunk.index, type: "tool-call", id: chunk.block.id, name: chunk.block.name, arguments: chunk.block.arguments, startedAt: block.startedAt, endedAt: time, closed: true };
+    } else {
+      block = { index: chunk.index, type: chunk.block.type, text: chunk.block.text, startedAt: block.startedAt, endedAt: time, closed: true };
+    }
   }
-  return { text, reasoning, tools };
+  const blocks = mutable ? draft.blocks as DraftBlock[] : draft.blocks.slice();
+  if (position === undefined) {
+    if (!mutable) builder.indices = new Map(builder.indices);
+    builder.indices.set(chunk.index, blocks.length);
+    if (block.type !== "tool-call") builder.last = { ...builder.last, [block.type]: blocks.length };
+    blocks.push(block);
+  }
+  else blocks[position] = block;
+  draft.blocks = blocks;
+  const changedEnd = chunk.type === "block-end" && chunk.block.type !== "tool-call" && (!previous || !("text" in previous) || previous.text !== chunk.block.text);
+  const earlierDelta = (chunk.type === "text-delta" || chunk.type === "reasoning-delta") && position !== undefined && position !== builder.last[type === "text" ? "text" : "reasoning"];
+  if ((changedEnd || earlierDelta) && type !== "tool-call") {
+    const text = blocks.filter((item) => item.type === type).map((item) => "text" in item ? item.text : "").join("");
+    if (type === "text") draft.text = text;
+    else draft.reasoning = text;
+  }
+  builder.draft = draft;
 }
+
 /** 调用方负责连接 SSE 并在 close 时仅释放该连接。 */
 export interface FollowOptions {
   /** 创建一个连接；返回的 close 只释放该连接，不取消远端执行。 */
@@ -159,6 +206,8 @@ export class FollowController {
   private preTurnAgentError?: { message: string; turnStartCount: number };
   /** 当前草稿已登记的工具标识，随帧事务回滚。 */
   private draftTools = new Map<number, ToolIdentity>();
+  private draftIndices = new Map<number, number>();
+  private draftLast: LastBlockPositions = {};
   private state: FollowState = {
     sessionId: null,
     status: "idle",
@@ -204,6 +253,8 @@ export class FollowController {
     this.pending = undefined;
     this.preTurnAgentError = undefined;
     this.draftTools = new Map();
+    this.draftIndices = new Map();
+    this.draftLast = {};
     this.state = {
       sessionId,
       status: sessionId ? "syncing" : "idle",
@@ -262,7 +313,9 @@ export class FollowController {
           const turn = this.turn;
           const step = this.step;
           const preTurnAgentError = this.preTurnAgentError ? { ...this.preTurnAgentError } : undefined;
-          const draftTools = new Map(this.draftTools);
+          const draftTools = this.draftTools;
+          const draftIndices = this.draftIndices;
+          const draftLast = this.draftLast;
           try {
             await this.consume(value, generation, id);
           } catch {
@@ -273,6 +326,8 @@ export class FollowController {
               this.step = step;
               this.preTurnAgentError = preTurnAgentError;
               this.draftTools = draftTools;
+              this.draftIndices = draftIndices;
+              this.draftLast = draftLast;
               this.recover();
             }
           }
@@ -368,21 +423,28 @@ export class FollowController {
         }
       }
       const active = assistantStream.activeAttempt;
+      const expanded = active ? expandAssistantStream(active.stream) : [];
       if (
         active &&
-        (active.nextIndex !== active.chunks.length ||
+        (expanded.length !== active.nextIndex ||
           active.turn !== turn ||
           active.step !== step ||
           assistantStream.revision === 0)
       )
         throw new Error("快照草稿无效");
-      const initial = buildDraftState(active?.chunks ?? []);
+      const initial: DraftBuilder | undefined = active ? {
+        draft: { attemptId: active.attemptId, turn: active.turn, step: active.step, blocks: [], nextIndex: 0, nodeId: active.attemptId, text: "", reasoning: "" },
+        indices: new Map(), tools: new Map(), last: {},
+      } : undefined;
+      if (initial) for (const { chunk, time } of expanded) foldChunk(initial, chunk, time, true);
       await this.options.buildSnapshot?.(frame);
       if (!this.valid(generation, id)) return;
       this.turn = turn;
       this.step = step;
       this.pending = undefined;
-      this.draftTools = initial.tools;
+      this.draftTools = initial?.tools ?? new Map();
+      this.draftIndices = initial?.indices ?? new Map();
+      this.draftLast = initial?.last ?? {};
       this.first = false;
       this.attempts = 0;
       // 首次领取失败触发卸载重连后，冷快照本身不携带 agent/error，若尚未开启新 Turn 则保留该提示。
@@ -398,9 +460,7 @@ export class FollowController {
         cursor,
         inheritedEventCount,
         revision: assistantStream.revision,
-        draft: active
-          ? { ...active, nodeId: active.attemptId, text: initial.text, reasoning: initial.reasoning }
-          : undefined,
+        draft: initial?.draft,
         settledNodeIds: {},
         subagents: frame.subagents ? [...frame.subagents].sort(compareSubagents) : [],
         subagentApprovals: frame.subagentApprovals ? [...frame.subagentApprovals] : [],
@@ -508,13 +568,15 @@ export class FollowController {
         attemptId: stream.attemptId,
         turn: stream.turn,
         step: stream.step,
-        chunks: [],
+        blocks: [],
         nextIndex: 0,
         nodeId: stream.attemptId,
         text: "",
         reasoning: "",
       };
       this.draftTools = new Map();
+      this.draftIndices = new Map();
+      this.draftLast = {};
     } else {
       if (
         this.pending?.outcome ||
@@ -524,15 +586,12 @@ export class FollowController {
       )
         throw new Error("实时分片无效");
       if (stream.type === "chunk") {
-        const chunk = stream.chunk;
-        if (chunk.type === "tool-call-delta") validateToolDelta(this.draftTools, chunk);
-        draft = {
-          ...draft,
-          chunks: [...draft.chunks, chunk],
-          nextIndex: draft.nextIndex + 1,
-          text: chunk.type === "text" ? draft.text + chunk.delta : draft.text,
-          reasoning: chunk.type === "reasoning" ? draft.reasoning + chunk.delta : draft.reasoning,
-        };
+        const builder = { draft, indices: this.draftIndices, tools: this.draftTools, last: this.draftLast };
+        foldChunk(builder, stream.chunk, stream.time);
+        draft = builder.draft;
+        this.draftIndices = builder.indices;
+        this.draftLast = builder.last;
+        this.draftTools = builder.tools;
       } else {
         if (stream.turn !== draft.turn || stream.step !== draft.step)
           throw new Error("结算范围无效");
@@ -541,6 +600,8 @@ export class FollowController {
           this.pending = undefined;
           draft = undefined;
           this.draftTools = new Map();
+          this.draftIndices = new Map();
+          this.draftLast = {};
         } else {
           this.pending ??= { draft };
           this.pending.outcome = stream.outcome;
@@ -576,5 +637,7 @@ export class FollowController {
     };
     this.pending = undefined;
     this.draftTools = new Map();
+    this.draftIndices = new Map();
+    this.draftLast = {};
   }
 }

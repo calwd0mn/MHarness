@@ -1,6 +1,7 @@
 /** Session follow 流的业务帧契约；跨帧顺序由消费者校验。 */
 import { z } from "zod";
 import type { SubagentProfile } from "../subagent-header.ts";
+import { assistantStreamRecordSchema, streamChunkSchema, timedStreamChunkSchema } from "./assistant-stream.ts";
 import { rawSessionEventFrameSchema } from "./raw-history.ts";
 import { sessionParamsSchema } from "./submission.ts";
 
@@ -62,22 +63,10 @@ const subagentApprovalFrameSchema = z.discriminatedUnion("action", [
   }),
 ]);
 
-/** 实时分片；工具调用首片包含标识和名称，后续重带时须保持一致。 */
-export const assistantChunkSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("text"), delta: z.string() }),
-  z.strictObject({ type: z.literal("reasoning"), delta: z.string() }),
-  z.strictObject({
-    type: z.literal("tool-call-delta"),
-    toolIndex: position,
-    argumentsDelta: z.string(),
-    callId: z.string().min(1).optional(),
-    name: z.string().min(1).optional(),
-  }),
-]);
 const activeAttemptSchema = z.strictObject({
   attemptId: z.string().min(1),
   ...scope,
-  chunks: z.array(assistantChunkSchema),
+  stream: z.array(assistantStreamRecordSchema).readonly(),
   nextIndex: position,
 });
 const identity = { attemptId: z.string().min(1), revision: z.int().positive() };
@@ -87,7 +76,8 @@ const streamFrameSchema = z.discriminatedUnion("type", [
     type: z.literal("chunk"),
     ...identity,
     index: position,
-    chunk: assistantChunkSchema,
+    time: timedStreamChunkSchema.shape.time,
+    chunk: streamChunkSchema,
   }),
   z.strictObject({
     type: z.literal("end"),
@@ -151,7 +141,5 @@ export type SubagentStatus = z.infer<typeof subagentStatusSchema>;
 export type SubagentSummary = z.infer<typeof subagentSummarySchema>;
 /** 父会话 follow 流中聚合的活跃子会话未决审批。 */
 export type SubagentPendingApproval = z.infer<typeof subagentPendingApprovalSchema>;
-/** 实时 Assistant 片段。 */
-export type AssistantChunk = z.infer<typeof assistantChunkSchema>;
 /** follow 业务帧，不含 SSE 心跳注释。 */
 export type FollowFrame = z.infer<typeof followFrameSchema>;

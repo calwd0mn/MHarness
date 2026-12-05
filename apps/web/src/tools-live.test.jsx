@@ -165,7 +165,7 @@ test("真实工具流、快照和持久历史一致地呈现参数与结果", as
     do { frame = await source.next(); } while (frame.event?.type !== "turn/end");
     expect(container.textContent).toContain("截断片段"); expect(container.textContent).toContain("已截断");
     expect((await submit("cancel", "取消")).status).toBe(202);
-    do { frame = await source.next(); } while (!(frame.type === "assistant-stream" && JSON.stringify(frame).includes("取消片段")));
+    do { frame = await source.next(); } while (!(frame.type === "assistant-stream" && frame.frame.type === "chunk" && frame.frame.chunk.type === "text-delta" && frame.frame.chunk.text === "取消片段"));
     expect((await nativeFetch(`${base}/api/sessions/${sessionId}/cancel`, { method: "POST" })).status).toBe(202);
     do { frame = await source.next(); } while (frame.event?.type !== "turn/end");
     expect(container.textContent).toContain("取消片段"); expect(container.textContent).toContain("已取消");

@@ -130,13 +130,7 @@ export function messages(state: FollowState): Message[] {
   }
   if (state.draft) {
     const draft = state.draft;
-    // 优先读取 FollowController 增量维护的正文与推理；旧结构（仅 chunks）回退为扫描。
-    const text = typeof draft.text === "string"
-      ? draft.text
-      : draft.chunks.filter((chunk) => chunk.type === "text").map((chunk) => chunk.delta).join("");
-    const reasoning = typeof draft.reasoning === "string"
-      ? draft.reasoning
-      : draft.chunks.filter((chunk) => chunk.type === "reasoning").map((chunk) => chunk.delta).join("");
+    const { text, reasoning } = draft;
     if (text || reasoning)
       result.push({
         key: state.draft.nodeId,

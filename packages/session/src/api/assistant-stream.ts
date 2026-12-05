@@ -30,8 +30,7 @@ export type StreamBlock =
   | Readonly<{ type: "text" | "reasoning"; text: string }>
   | Readonly<{ type: "tool-call"; id: string; name: string; arguments: string }>;
 
-/** 模型分片的结构校验，不检查跨分片状态。 */
-export const streamChunkSchema = z.union([
+const streamChunkStructureSchema = z.union([
   z.looseObject({ type: z.literal("block-start"), index: position, blockType: z.enum(["text", "reasoning", "tool-call"]) }),
   z.looseObject({ type: z.enum(["text-delta", "reasoning-delta"]), index: position, text: z.string() }),
   z.looseObject({ type: z.literal("tool-call-delta"), index: position, id: z.string().min(1).optional(), name: z.string().min(1).optional(), argumentsDelta: z.string() }),
@@ -39,6 +38,15 @@ export const streamChunkSchema = z.union([
   z.looseObject({ type: z.literal("usage"), usage: z.looseObject({ inputTokens: position, outputTokens: position }) }),
   z.looseObject({ type: z.literal("finish"), reason: llmFinishReasonSchema }),
 ]) satisfies z.ZodType<StreamChunk>;
+/** 模型分片的结构校验；保留所有合法会话 JSON 字段，不检查跨分片状态。 */
+export const streamChunkSchema = z.custom<StreamChunk>((value) => {
+  try {
+    snapshotSessionJson(value);
+    return streamChunkStructureSchema.safeParse(value).success;
+  } catch {
+    return false;
+  }
+});
 /** 模型流中一个分片。 */
 export type StreamChunk =
   | Readonly<{ type: "block-start"; index: number; blockType: StreamBlock["type"] }>

@@ -9,7 +9,8 @@ test("共享契约校验终态与诊断边界", () => {
 
 test("完整工具块允许空字段，工具增量身份与计数有边界", () => {
   assert.equal(streamBlockSchema.safeParse({ type: "tool-call", id: "", name: "", arguments: "" }).success, true);
-  for (const id of ["", undefined]) assert.equal(streamChunkSchema.safeParse({ type: "tool-call-delta", index: 0, id, argumentsDelta: "" }).success, id === undefined);
+  assert.equal(streamChunkSchema.safeParse({ type: "tool-call-delta", index: 0, argumentsDelta: "" }).success, true);
+  for (const id of ["", undefined]) assert.equal(streamChunkSchema.safeParse({ type: "tool-call-delta", index: 0, id, argumentsDelta: "" }).success, false);
   for (const index of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.equal(streamChunkSchema.safeParse({ type: "text-delta", index, text: "" }).success, false);
   for (const inputTokens of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.equal(streamChunkSchema.safeParse({ type: "usage", usage: { inputTokens, outputTokens: 0 } }).success, false);
 });

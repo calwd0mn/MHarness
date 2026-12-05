@@ -212,6 +212,7 @@ test("Attempt 提供只读结算视图且内部帧不带展示索引", () => {
   assert.deepEqual(attempt.usage, { inputTokens: 1, outputTokens: 2 });
   assert.deepEqual(attempt.finish, { kind: "tool-calls" });
   assert.deepEqual(expandAssistantStream(attempt.stream).map(entry => entry.chunk), chunks);
+  assert.deepEqual(frames.filter(frame => frame.type === "assistant/chunk").map(frame => ({ time: frame.time, chunk: frame.chunk })), expandAssistantStream(attempt.stream));
   attempt.abandon();
   assert.ok(frames.every(frame => !("index" in frame)));
 });

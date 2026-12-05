@@ -492,7 +492,14 @@ try {
   await a.getByText('正在生成', { exact: true }).waitFor();
   const snapshot = await wait('刷新 follow 快照', () => frames.slice(refreshStart).find(({ window, path, frame }) =>
     window === 'A' && path === follow(streaming) && frame.type === 'snapshot'));
-  assert.equal(snapshot.frame.assistantStream.activeAttempt.attemptId, start.frame.frame.attemptId);
+  const active = snapshot.frame.assistantStream.activeAttempt;
+  assert.equal(active.attemptId, start.frame.frame.attemptId);
+  assert.equal(active.nextIndex, 2);
+  assert.deepEqual(active.stream.map(record => record.type), ['chunk', 'text-chunks']);
+  assert.deepEqual(active.stream[1].texts, [draft]);
+  const delta = await wait('A 收到正文分片', () => frames.slice(marker).find(({ window, path, frame }) =>
+    window === 'A' && path === follow(streaming) && frame.type === 'assistant-stream' && frame.frame.type === 'chunk' && frame.frame.chunk.type === 'text-delta' && frame.frame.chunk.text === draft));
+  assert.equal(delta.frame.frame.time, active.stream[1].time0);
 
   const followBlock = block('A', follow(streaming), [['A', directory], ['B', directory], ['B', follow(streaming)]]);
   await wait('A follow 已断开且开始下一次连接', () => followBlock.blockedAttempts === 1);

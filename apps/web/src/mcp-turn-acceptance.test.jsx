@@ -309,8 +309,8 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     }
     if (scenario.reconnectStream) {
       let chunk;
-      do { chunk = await sources[0].next(); } while (chunk.type !== "assistant-stream" || chunk.frame.type !== "chunk");
-      expect(container.textContent).toContain("验收");
+      do { chunk = await sources[0].next(); } while (chunk.type !== "assistant-stream" || chunk.frame.type !== "chunk" || chunk.frame.chunk.type !== "text-delta");
+      await waitFor(() => container.textContent.includes("验收"));
       const attemptId = chunk.frame.attemptId;
       reconnectedAttemptId = attemptId;
       sources[0].close();
@@ -319,8 +319,8 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       const snapshot = await sources[1].next();
       expect(snapshot.type).toBe("snapshot");
       expect(snapshot.assistantStream.activeAttempt.attemptId).toBe(attemptId);
-      expect(snapshot.assistantStream.activeAttempt.nextIndex).toBe(1);
-      expect(snapshot.assistantStream.activeAttempt.chunks).toEqual([{ type: "text", delta: "验收" }]);
+      expect(snapshot.assistantStream.activeAttempt.nextIndex).toBe(2);
+      expect(snapshot.assistantStream.activeAttempt.stream).toEqual([expect.objectContaining({ type: "chunk", chunk: { type: "block-start", index: 0, blockType: "text" } }), expect.objectContaining({ type: "text-chunks", index: 0, texts: ["验收"] })]);
       expect(container.textContent).toContain("验收");
       releaseStream();
     }
@@ -368,7 +368,8 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     }
     if (scenario.continuation) {
       let frame;
-      do { frame = await sources[0].next(); } while (frame.type !== "assistant-stream" || frame.frame.type !== "chunk" || frame.frame.chunk.type !== "text");
+      do { frame = await sources[0].next(); } while (frame.type !== "assistant-stream" || frame.frame.type !== "chunk" || frame.frame.chunk.type !== "text-delta");
+      await waitFor(() => container.textContent.includes("已结算答案"));
       const node = container.querySelector("article.assistant");
       const assertA = generating => {
         expect(container.querySelector("article.assistant")).toBe(node);
@@ -394,7 +395,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
       const eventIndex = (type, step) => index(item => item.event?.type === type && (step === undefined || item.event.data.step === step));
       const startAIndex = index(item => item.type === "assistant-stream" && item.frame.type === "start");
       const startA = frames[startAIndex].frame;
-      const chunkAIndex = index(item => item.type === "assistant-stream" && item.frame.type === "chunk" && item.frame.attemptId === startA.attemptId && item.frame.chunk.type === "text");
+      const chunkAIndex = index(item => item.type === "assistant-stream" && item.frame.type === "chunk" && item.frame.attemptId === startA.attemptId && item.frame.chunk.type === "text-delta");
       const endAIndex = index(item => item.type === "assistant-stream" && item.frame.type === "end" && item.frame.attemptId === startA.attemptId);
       const ordered = [eventIndex("turn/start"), eventIndex("step/start", 1), startAIndex, chunkAIndex, eventIndex("assistant/message", 1), endAIndex, eventIndex("tool/call", 1), eventIndex("tool/result", 1), eventIndex("step/end", 1), eventIndex("step/start", 2), index(item => item.type === "assistant-stream" && item.frame.type === "start" && item.frame.attemptId === startB.attemptId)];
       expect(ordered.every(position => position >= 0)).toBe(true);
@@ -456,7 +457,7 @@ for (const scenario of scenarios) test(`真实页面和 MCP 闭环：${scenario.
     const events = history.records.map(record => record.event);
     if (scenario.reconnectStream) {
       const stream = activeSource.delivered.filter(frame => frame.type === "assistant-stream").map(frame => frame.frame);
-      expect(stream.filter(frame => frame.type === "chunk").map(frame => [frame.attemptId, frame.index, frame.chunk.delta])).toEqual([[reconnectedAttemptId, 1, "回答"]]);
+      expect(stream.filter(frame => frame.type === "chunk" && frame.chunk.type === "text-delta").map(frame => [frame.attemptId, frame.index, frame.chunk.text])).toEqual([[reconnectedAttemptId, 2, "回答"]]);
       expect(stream.filter(frame => frame.type === "end").map(frame => [frame.attemptId, frame.outcome.kind])).toEqual([[reconnectedAttemptId, "committed"]]);
       expect(events.filter(event => event.type === "assistant/attempt")).toHaveLength(0);
       expect(events.filter(event => event.type === "turn/end")).toHaveLength(1);

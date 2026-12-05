@@ -936,7 +936,7 @@ test("非法工具分片只进入诊断流，所有实时帧和活动快照符�
     const session = new Session({ sessionId: `malformed-${i}`, createdAt: 0 });
       const { valid, delivered } = await observeInvalidStream(session, [...prefix, bad]);
     assert.ok(valid.every(Boolean));
-    assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "chunk").length, i >= 4 ? 1 : 0);
+    assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "chunk").length, prefix.length);
     const attempt = session.snapshot().events.find((e) => e.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");
     assert.equal((attempt?.data.reason as { code?: string }).code, "PROTOCOL");
@@ -991,7 +991,7 @@ test("不可持久化的工具索引以协议失败安全结算", async () => {
       { type: "block-start", index: 0, blockType: "text" }, first, bad,
     ]);
     assert.ok(valid.every(Boolean));
-    assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "chunk").length, 1);
+    assert.equal(delivered.filter((frame) => typeof frame === "object" && frame !== null && "type" in frame && frame.type === "chunk").length, 2);
     const attempt = session.snapshot().events.find((event) => event.type === "assistant/attempt");
     assert.equal(attempt?.data.outcome, "failed");
     assert.equal((attempt?.data.reason as { code?: string }).code, "PROTOCOL");
