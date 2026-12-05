@@ -215,3 +215,23 @@ test("Attempt 提供只读结算视图且内部帧不带展示索引", () => {
   attempt.abandon();
   assert.ok(frames.every(frame => !("index" in frame)));
 });
+
+test("服务端编解码入口复用共享实现", async () => {
+  const shared = await import("@mharness/session/contracts");
+  assert.equal(AssistantStreamAccumulator, shared.AssistantStreamAccumulator);
+  assert.equal(expandAssistantStream, shared.expandAssistantStream);
+});
+
+test("模型终态兼容额外字段和非超时错误中的合法超时阶段", async () => {
+  const { isLlmFinishReason, LlmError } = await import("../model/adapter.ts");
+  assert.equal(isLlmFinishReason({ kind: "stop", extra: true }), true);
+  assert.equal(isLlmFinishReason({ kind: "error", failure: { code: "AUTH", message: "x", timeoutPhase: "idle", extra: true } }), true);
+  assert.deepEqual(new LlmError("AUTH", { timeoutPhase: "idle" }).toFinishReason(), { kind: "error", failure: { code: "AUTH", message: "Provider authentication failed" } });
+});
+
+function checkAttemptDiagnosticType(attempt: AssistantStreamAttempt): void {
+  // @ts-expect-error Attempt 可能保留协议无效的诊断分片。
+  const trusted: readonly import("@mharness/session/contracts").TimedStreamChunk<StreamChunk>[] = expandAssistantStream(attempt.stream);
+  void trusted;
+}
+void checkAttemptDiagnosticType;

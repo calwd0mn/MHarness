@@ -1,4 +1,7 @@
-import { snapshotSessionJson } from "@mharness/session/server";
+import { AssistantStreamAccumulator } from "@mharness/session/contracts";
+import type { SessionAppendInput } from "@mharness/session/server";
+export { AssistantStreamAccumulator, expandAssistantStream } from "@mharness/session/contracts";
+export type { AssistantStreamRecord, TimedStreamChunk } from "@mharness/session/contracts";
 import { isLlmFinishReason, LlmError, type LlmFinishReason } from "../model/adapter.ts";
 
 import type { StreamBlock, StreamChunk } from "../model/stream-types.ts";
@@ -115,127 +118,9 @@ export class BlockAssembler {
   }
 }
 
-/** 按绝对毫秒记录的模型分片。 */
-export type TimedStreamChunk<T = unknown> = { time: number; chunk: T };
-/** 可无损展开的单条分片或连续增量记录。 */
-export type AssistantStreamRecord =
-  | { type: "chunk"; time: number; chunk: StreamChunk }
-  | { type: "text-chunks" | "reasoning-chunks"; time0: number; index: number; dt: number[]; texts: string[] }
-  | { type: "tool-call-chunks"; time0: number; index: number; dt: number[]; id: string; name?: string; args: string[] };
-
-function freezeJson<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    for (const child of Object.values(value)) freezeJson(child);
-    Object.freeze(value);
-  }
-  return value;
-}
-
-function keysMatch(value: object, required: string[], optional: string[] = []): boolean {
-  const keys = Object.keys(value);
-  return required.every((key) => Object.hasOwn(value, key)) && keys.every((key) => required.includes(key) || optional.includes(key));
-}
-
 function validIndex(index: unknown): index is number {
   return Number.isSafeInteger(index) && (index as number) >= 0 && !Object.is(index, -0);
 }
-
-/** 按接收时刻在线保存可无损展开的分片。 */
-export class AssistantStreamAccumulator {
-  readonly #prefix: AssistantStreamRecord[] = [];
-  #tail?: AssistantStreamRecord;
-  #lastTime = 0;
-
-  /**
-   * 保存分片的独立快照；不可无损表示为会话 JSON 的分片不会进入记录。
-   * @param chunk - 调用方交付的模型分片。
-   * @param time - 分片接收的绝对毫秒，默认使用当前时钟。
-   * @returns 包含独立分片快照和接收时刻的记录。
-   * @throws 分片或时间无法无损保存时抛出异常。
-   */
-  push(chunk: StreamChunk, time = Date.now()): TimedStreamChunk<StreamChunk> {
-    if (!Number.isSafeInteger(time) || Object.is(time, -0)) throw new TypeError("无效的分片时间");
-    const copy = freezeJson(snapshotSessionJson(chunk));
-    const gap = time - this.#lastTime;
-    const safeGap = Number.isSafeInteger(gap) && this.#lastTime + gap === time && !Object.is(gap, -0);
-    const tail = this.#tail;
-    if (copy !== null && typeof copy === "object" && (copy.type === "text-delta" || copy.type === "reasoning-delta") && validIndex(copy.index) &&
-        typeof copy.text === "string" && keysMatch(copy, ["type", "index", "text"])) {
-      const type = copy.type === "text-delta" ? "text-chunks" : "reasoning-chunks";
-      if (tail && tail.type === type && tail.index === copy.index && safeGap) {
-        tail.dt.push(gap); tail.texts.push(copy.text); this.#lastTime = time; return { time, chunk: copy };
-      }
-      this.#append({ type, time0: time, index: copy.index, dt: [], texts: [copy.text] }, time);
-    } else if (copy !== null && typeof copy === "object" && copy.type === "tool-call-delta" && validIndex(copy.index) && typeof copy.id === "string" && copy.id.length > 0 &&
-        (!Object.hasOwn(copy, "name") || (typeof copy.name === "string" && copy.name.length > 0)) &&
-        typeof copy.argumentsDelta === "string" && keysMatch(copy, ["type", "index", "id", "argumentsDelta"], ["name"])) {
-      if (tail?.type === "tool-call-chunks" && tail.index === copy.index && tail.id === copy.id &&
-          Object.hasOwn(tail, "name") === Object.hasOwn(copy, "name") && tail.name === copy.name && safeGap) {
-        tail.dt.push(gap); tail.args.push(copy.argumentsDelta); this.#lastTime = time; return { time, chunk: copy };
-      }
-      this.#append({ type: "tool-call-chunks", time0: time, index: copy.index, dt: [], id: copy.id,
-        ...(Object.hasOwn(copy, "name") ? { name: copy.name } : {}), args: [copy.argumentsDelta] }, time);
-    } else this.#append({ type: "chunk", time, chunk: copy }, time);
-    return { time, chunk: copy };
-  }
-
-  #append(record: AssistantStreamRecord, time: number): void {
-    if (this.#tail) this.#prefix.push(freezeJson(this.#tail));
-    this.#tail = record;
-    this.#lastTime = time;
-  }
-
-  /** 返回独立冻结的快照；后续写入不会改变已返回的数据。 */
-  snapshot(): readonly AssistantStreamRecord[] {
-    return Object.freeze(this.#tail ? [...this.#prefix, freezeJson(snapshotSessionJson(this.#tail))] : [...this.#prefix]);
-  }
-}
-
-/**
- * 严格校验并展开新格式诊断流，不对单条分片执行业务协议校验。
- * @param stream - 待展开的紧凑记录数组。
- * @returns 按原顺序恢复的分片和绝对毫秒。
- * @throws 记录结构、时间或 JSON 数据无效时抛出 TypeError。
- */
-export function expandAssistantStream(stream: unknown): readonly TimedStreamChunk[] {
-  const data: unknown = snapshotSessionJson(stream);
-  if (!Array.isArray(data)) throw new TypeError("无效的诊断流");
-  const result: TimedStreamChunk[] = [];
-  for (const item of data as unknown[]) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) throw new TypeError("无效的诊断记录");
-    const record = item as Record<string, unknown>;
-    if (record.type === "chunk") {
-      if (!keysMatch(record, ["type", "time", "chunk"]) || !Number.isSafeInteger(record.time) || Object.is(record.time, -0)) throw new TypeError("无效的单条记录");
-      result.push({ time: record.time as number, chunk: record.chunk });
-      continue;
-    }
-    const tool = record.type === "tool-call-chunks";
-    if (!tool && record.type !== "text-chunks" && record.type !== "reasoning-chunks") throw new TypeError("未知的诊断记录");
-    const field = tool ? "args" : "texts";
-    if (!keysMatch(record, ["type", "time0", "index", "dt", field, ...(tool ? ["id"] : [])], tool ? ["name"] : []) ||
-        !Number.isSafeInteger(record.time0) || Object.is(record.time0, -0) || !validIndex(record.index) ||
-        !Array.isArray(record.dt) || !Array.isArray(record[field]) || record[field].length === 0 ||
-        record.dt.length !== record[field].length - 1 || !record[field].every((value: unknown) => typeof value === "string") ||
-        (tool && (typeof record.id !== "string" || !record.id || (Object.hasOwn(record, "name") && (typeof record.name !== "string" || !record.name))))) throw new TypeError("无效的增量记录");
-    let time = record.time0 as number;
-    for (let index = 0; index < record[field].length; index++) {
-      if (index > 0) {
-        const gap: unknown = record.dt[index - 1];
-        if (!Number.isSafeInteger(gap) || Object.is(gap, -0)) throw new TypeError("无效的分片时差");
-        const next = time + (gap as number);
-        if (!Number.isSafeInteger(next) || next - time !== gap || Object.is(next, -0)) throw new TypeError("无效的分片时间");
-        time = next;
-      }
-      const value = record[field][index] as string;
-      const chunk: StreamChunk = tool
-        ? { type: "tool-call-delta", index: record.index, id: record.id as string, ...(Object.hasOwn(record, "name") ? { name: record.name as string } : {}), argumentsDelta: value }
-        : { type: record.type === "text-chunks" ? "text-delta" : "reasoning-delta", index: record.index, text: value };
-      result.push({ time, chunk });
-    }
-  }
-  return result;
-}
-
 /** 一次模型请求的内部观察帧；展示序号由观察层分配。 */
 export type AssistantStreamFrame =
   | { type: "assistant/start"; attemptId: string; turn: number; step: number }
@@ -278,8 +163,8 @@ export class AssistantStreamAttempt {
   get finish(): LlmFinishReason | undefined { return this.#assembler.finish; }
   /** 返回工具块是否完整且标识唯一。 */
   get completeTools(): boolean { return this.#assembler.completeTools; }
-  /** 返回独立冻结的诊断流快照。 */
-  get stream(): readonly AssistantStreamRecord[] { return this.#accumulator.snapshot(); }
+  /** 返回独立冻结的诊断流快照，单片可能未通过协议校验。 */
+  get stream(): Extract<SessionAppendInput, { type: "assistant/attempt" }>["data"]["stream"] { return this.#accumulator.snapshot(); }
 
   /** 发布开始帧。 */
   start(): void {

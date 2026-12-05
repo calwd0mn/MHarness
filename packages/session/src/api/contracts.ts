@@ -74,3 +74,5 @@ export { inboxActionRequestSchema } from "./inbox.ts";
 export type { InboxActionRequest } from "./inbox.ts";
 export { isSubagentProfile, isSubagentSessionHeader } from "../subagent-header.ts";
 export type { SubagentProfile, SubagentSessionHeader } from "../subagent-header.ts";
+export { llmFinishReasonSchema, streamBlockSchema, streamChunkSchema, timedStreamChunkSchema, assistantStreamRecordSchema, AssistantStreamAccumulator, expandAssistantStream } from "./assistant-stream.ts";
+export type { LlmFinishReason, StreamBlock, StreamChunk, TimedStreamChunk, AssistantStreamRecord } from "./assistant-stream.ts";

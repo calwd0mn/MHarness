@@ -1,4 +1,5 @@
-import type { ImageAttachmentRef } from "@mharness/session/contracts";
+import { llmFinishReasonSchema, type ImageAttachmentRef, type LlmFinishReason } from "@mharness/session/contracts";
+export type { LlmFinishReason } from "@mharness/session/contracts";
 
 /** 可记录的模型路由。endpointId 是后端配置标识。 */
 export type ModelRoute = Readonly<{ provider: string; model: string; endpointId?: string }>;
@@ -70,7 +71,7 @@ const failureMessages = {
   STREAM_CLOSED: "Provider stream ended without a finish event",
   TIMEOUT: "Provider request timed out",
   UNKNOWN: "Unexpected model adapter failure",
-} as const;
+} as const satisfies Record<Extract<LlmFinishReason, { kind: "error" }>['failure']['code'], string>;
 
 /** 取消走独立终态，其余代码用于归类失败。 */
 export type LlmErrorCode = keyof typeof failureMessages | "ABORTED";
@@ -129,12 +130,6 @@ export class LlmError extends Error {
   }
 }
 
-/** 单次模型请求的结束原因。max-tokens 表示模型输出被截断。 */
-export type LlmFinishReason =
-  | Readonly<{ kind: "stop" | "tool-calls" | "max-tokens" }>
-  | Readonly<{ kind: "aborted" }>
-  | Readonly<{ kind: "error"; failure: LlmFailure }>;
-
 /** 模型流格式由 Adapter、Runtime 与 Attempt 共用。 */
 export type { StreamBlock, StreamChunk } from "./stream-types.ts";
 import type { StreamChunk } from "./stream-types.ts";
@@ -144,14 +139,7 @@ import type { StreamChunk } from "./stream-types.ts";
  * @returns 载荷具有已知终态和有效失败字段时返回 true。
  */
 export function isLlmFinishReason(value: unknown): value is LlmFinishReason {
-  if (!value || typeof value !== "object" || Array.isArray(value) || !("kind" in value)) return false;
-  if (value.kind === "stop" || value.kind === "tool-calls" || value.kind === "max-tokens" || value.kind === "aborted") return true;
-  if (value.kind !== "error" || !("failure" in value) || !value.failure || typeof value.failure !== "object" || Array.isArray(value.failure)) return false;
-  const failure = value.failure as Record<string, unknown>;
-  return typeof failure.code === "string" && Object.hasOwn(failureMessages, failure.code) && typeof failure.message === "string" &&
-    (failure.httpStatus === undefined || (Number.isInteger(failure.httpStatus) && (failure.httpStatus as number) >= 100 && (failure.httpStatus as number) <= 599)) &&
-    (failure.retryAfterMs === undefined || (Number.isSafeInteger(failure.retryAfterMs) && (failure.retryAfterMs as number) >= 0)) &&
-    (failure.timeoutPhase === undefined || failure.timeoutPhase === "request" || failure.timeoutPhase === "idle");
+  return llmFinishReasonSchema.safeParse(value).success;
 }
 
 /** Adapter 提供的模型默认值和推理能力。 */
