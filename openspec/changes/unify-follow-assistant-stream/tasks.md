@@ -15,7 +15,7 @@
 
 | Batch ID | Size | Tasks | Prerequisites | Status | Branch | Base Commit | Plan Path | Delivery Commit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `b1` | `M` (2 tasks, ~4 core files) | 1.1, 1.2 | — | `ready-to-merge` | `feat/unify-follow-assistant-stream-b1` | `8889860` | `docs/superpowers/plans/2026-12-05-unify-follow-assistant-stream-b1.md` | — |
+| `b1` | `M` (2 tasks, ~4 core files) | 1.1, 1.2 | — | `delivered (integration)` | `feat/unify-follow-assistant-stream-b1` | `8889860` | `docs/superpowers/plans/2026-12-05-unify-follow-assistant-stream-b1.md` | `39bcd7b` |
 | `b2` | `L` (3 tasks, ~5 core files + 跨包破坏性协议切换与测试适配；因前后端共享 `followFrameSchema`，需原子合入以保持仓库全绿) | 2.1, 2.2, 2.3 | `b1` | `pending` | — | — | — | — |
 
 ## Workflow follow-up
